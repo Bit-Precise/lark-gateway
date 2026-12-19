@@ -115,7 +115,7 @@ func newServer(parent context.Context, c Config, client *http.Client, transport 
 		http.Redirect(w, r, managementPrefix+"/", http.StatusTemporaryRedirect)
 	})
 	s.management()
-	slog.Info("loaded Feishu OpenAPI permissions", "version", permissionSetVersion, "routes", len(openAPIRules))
+	slog.Info("loaded Feishu OpenAPI permissions", "version", permissionSetVersion, "routes", openAPIRouteCount, "event_types", len(eventScopeRules))
 	s.wg.Go(s.writeEventAudit)
 	s.wg.Go(s.maintenance)
 	return s, nil
@@ -259,7 +259,7 @@ func (o *optional[T]) UnmarshalJSON(b []byte) error {
 
 var (
 	appIDPattern  = regexp.MustCompile(`^cli_[0-9a-f]{16}$`)
-	eventPattern  = regexp.MustCompile(`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$`)
+	eventPattern  = regexp.MustCompile(`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$`)
 	chatPattern   = regexp.MustCompile(`^oc_[A-Za-z0-9]+$`)
 	methodPattern = regexp.MustCompile(`^[A-Z]+$`)
 )

@@ -14,9 +14,11 @@ import (
 
 	"github.com/coder/websocket"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
+	larkevent "github.com/larksuite/oapi-sdk-go/v3/event"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 	larkauth "github.com/larksuite/oapi-sdk-go/v3/service/auth/v3"
+	larkdrive "github.com/larksuite/oapi-sdk-go/v3/service/drive/v1"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 )
@@ -104,8 +106,8 @@ func TestFeishuGoSDKCompatibility(t *testing.T) {
 	register(t, g, "enabled")
 	id, secret := addConsumer(t, g, `{
 		"consumer_name":"official SDK",
-		"event_types":["im.message.receive_v1","card.action.trigger"],
-		"scopes":["im:message.p2p_msg:readonly","im:message:send_as_bot","contact:user.employee_id:readonly"],
+		"event_types":["im.message.receive_v1","card.action.trigger","drive.file.edit_v1","approval_instance"],
+		"scopes":["im:message.p2p_msg:readonly","im:message:send_as_bot","contact:user.employee_id:readonly","docs:event.document_edited:read","approval:approval:readonly"],
 		"allow_websocket_response":true
 	}`, 201)
 
@@ -192,12 +194,22 @@ func TestFeishuGoSDKCompatibility(t *testing.T) {
 
 		ready := make(chan struct{})
 		messages := make(chan string, 1)
+		files := make(chan string, 1)
+		approvals := make(chan string, 1)
 		handler := dispatcher.NewEventDispatcher("", "").
 			OnP2MessageReceiveV1(func(_ context.Context, event *larkim.P2MessageReceiveV1) error {
 				select {
 				case messages <- larkcore.StringValue(event.Event.Message.MessageId):
 				default:
 				}
+				return nil
+			}).
+			OnP2FileEditV1(func(_ context.Context, event *larkdrive.P2FileEditV1) error {
+				files <- larkcore.StringValue(event.Event.FileToken)
+				return nil
+			}).
+			OnCustomizedEvent("approval_instance", func(_ context.Context, event *larkevent.EventReq) error {
+				approvals <- string(event.Body)
 				return nil
 			}).
 			OnP2CardActionTrigger(func(_ context.Context, _ *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {
@@ -242,7 +254,7 @@ func TestFeishuGoSDKCompatibility(t *testing.T) {
 			}
 		}
 
-		exchange := func(eventType, eventBody string, sequence uint64) larkws.Response {
+		exchange := func(eventType, payload string, sequence uint64) larkws.Response {
 			t.Helper()
 			wireID := "sdk_" + strconv.FormatUint(sequence, 10)
 			event := larkws.Frame{SeqID: sequence, LogID: 42, Service: serviceID, Method: int32(larkws.FrameTypeData),
@@ -252,8 +264,7 @@ func TestFeishuGoSDKCompatibility(t *testing.T) {
 					{Key: larkws.HeaderSum, Value: "1"},
 					{Key: larkws.HeaderSeq, Value: "0"},
 				},
-				Payload: []byte(`{"schema":"2.0","header":{"app_id":"` + testApp +
-					`","event_type":"` + eventType + `","event_id":"` + wireID + `"},"event":` + eventBody + `}`),
+				Payload: []byte(payload),
 			}
 			raw, err := event.Marshal()
 			if err != nil {
@@ -280,9 +291,14 @@ func TestFeishuGoSDKCompatibility(t *testing.T) {
 			return larkws.Response{}
 		}
 
+		version2 := func(kind, body string) string {
+			return `{"schema":"2.0","header":{"app_id":"` + testApp +
+				`","event_type":"` + kind + `","event_id":"evt_` + kind + `"},"event":` + body + `}`
+		}
+
 		messageBody := `{"sender":{"sender_type":"user"},"message":{"message_id":"` + messageID +
 			`","chat_id":"oc_sdk_test","chat_type":"p2p","message_type":"text","content":"{}"}}`
-		if response := exchange("im.message.receive_v1", messageBody, 1); len(response.Data) != 0 {
+		if response := exchange("im.message.receive_v1", version2("im.message.receive_v1", messageBody), 1); len(response.Data) != 0 {
 			t.Fatal("ordinary SDK acknowledgement unexpectedly contains callback data")
 		}
 		select {
@@ -294,11 +310,32 @@ func TestFeishuGoSDKCompatibility(t *testing.T) {
 			t.Fatal("SDK did not dispatch the incoming message")
 		}
 
-		response := exchange("card.action.trigger", `{"context":{"open_chat_id":"oc_sdk_test"},"action":{"tag":"button"}}`, 2)
+		response := exchange("card.action.trigger", version2("card.action.trigger", `{"context":{"open_chat_id":"oc_sdk_test"},"action":{"tag":"button"}}`), 2)
 		var card callback.CardActionTriggerResponse
 		if json.Unmarshal(response.Data, &card) != nil || card.Toast == nil ||
 			card.Toast.Type != "success" || card.Toast.Content != "SDK callback" {
 			t.Fatal("SDK callback result was not returned to the upstream WebSocket")
+		}
+
+		exchange("drive.file.edit_v1", version2("drive.file.edit_v1", `{"file_type":"docx","file_token":"doc_fixture"}`), 3)
+		select {
+		case got := <-files:
+			if got != "doc_fixture" {
+				t.Fatalf("SDK decoded file token %q", got)
+			}
+		default:
+			t.Fatal("SDK did not dispatch the file editing event")
+		}
+
+		rawApproval := `{"type":"event_callback","uuid":"approval_fixture","event":{"app_id":"` + testApp + `","type":"approval_instance","status":"APPROVED"}}`
+		exchange("approval_instance", rawApproval, 4)
+		select {
+		case got := <-approvals:
+			if got != rawApproval {
+				t.Fatalf("SDK received a modified approval event: %s", got)
+			}
+		default:
+			t.Fatal("SDK did not dispatch the v1 approval event")
 		}
 	})
 }

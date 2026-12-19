@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-var openAPIPathPattern = regexp.MustCompile(`^/open-apis/[A-Za-z0-9_./~-]+$`)
+var openAPIPathPattern = regexp.MustCompile(`^/open-apis/[A-Za-z0-9_./@+:=~-]+$`)
 
 func canonicalPath(r *http.Request) (string, error) {
 	p := r.URL.Path
@@ -29,10 +29,10 @@ func canonicalPath(r *http.Request) (string, error) {
 		return "", errInvalid
 	}
 	clean := path.Clean(p)
-	if clean != p && p != "/open-apis/bot/v3/info/" {
+	if clean != strings.TrimSuffix(p, "/") {
 		return "", errInvalid
 	}
-	return clean, nil
+	return p, nil
 }
 
 func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
@@ -123,12 +123,12 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	record["path_template"] = route.template
-	if !hasScopes(consumer.Scopes, route.groups) {
-		reject(errForbidden, "scope_denied")
-		return
-	}
 	if route.ownApp && p != "/open-apis/application/v6/applications/"+app.AppID {
 		reject(errForbidden, "app_mismatch")
+		return
+	}
+	if !route.allows(consumer.Scopes, p, app.AppID) {
+		reject(errForbidden, "scope_denied")
 		return
 	}
 	record["authorization"] = "allowed"
@@ -178,6 +178,10 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		up.Header.Del(header)
 	}
 	up.Header.Set("Authorization", "Bearer "+upstreamToken)
+	if route.ownApp {
+		up.Header.Set("Accept-Encoding", "identity")
+		up.Header.Del("Range")
+	}
 	if _, ok := up.Header["User-Agent"]; !ok {
 		up.Header["User-Agent"] = nil
 	}
@@ -191,6 +195,14 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	if upstreamID := response.Header.Get("X-Tt-Logid"); upstreamID != "" {
 		record["upstream_request_id"] = upstreamID
 	}
+	var body io.Reader = response.Body
+	if route.ownApp && upstreamStatus == http.StatusOK {
+		body, err = applicationDetailsBody(response)
+		if err != nil {
+			reject(errUnavailable, "upstream_application_details")
+			return
+		}
+	}
 	stripHopHeaders(response.Header)
 	for k, values := range response.Header {
 		if strings.EqualFold(k, "X-Request-Id") || strings.EqualFold(k, "Set-Cookie") {
@@ -203,9 +215,52 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Content-Security-Policy", "sandbox; default-src 'none'")
 	status = response.StatusCode
 	w.WriteHeader(status)
-	if _, err := io.Copy(w, response.Body); err != nil {
+	if _, err := io.Copy(w, body); err != nil {
 		reason = "stream_interrupted"
 	}
+}
+
+// The application model can contain credential fields, so the proxy
+// only exposes its metadata. Business responses use the streaming path above.
+func applicationDetailsBody(response *http.Response) (io.Reader, error) {
+	if encoding := response.Header.Get("Content-Encoding"); !amongst(encoding, "", "identity") {
+		return nil, errUnavailable
+	}
+	const limit = 2 << 20
+	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if err != nil || len(body) > limit {
+		return nil, errUnavailable
+	}
+	var result map[string]json.RawMessage
+	if decodeJSON(body, &result) != nil || result == nil {
+		return nil, errUnavailable
+	}
+	var data map[string]json.RawMessage
+	if raw := result["data"]; raw != nil && json.Unmarshal(raw, &data) != nil {
+		return nil, errUnavailable
+	}
+	var app map[string]json.RawMessage
+	if raw := data["app"]; raw != nil && json.Unmarshal(raw, &app) != nil {
+		return nil, errUnavailable
+	}
+	scrubbed := false
+	for key := range app {
+		switch strings.ToLower(key) {
+		case "secret", "app_secret", "encryption":
+			delete(app, key)
+			scrubbed = true
+		}
+	}
+	if !scrubbed {
+		return bytes.NewReader(body), nil
+	}
+	data["app"], _ = json.Marshal(app)
+	result["data"], _ = json.Marshal(data)
+	body, err = json.Marshal(result)
+	for _, header := range []string{"Content-Length", "Content-Md5", "Content-Digest", "Digest", "ETag"} {
+		response.Header.Del(header)
+	}
+	return bytes.NewReader(body), err
 }
 
 func stripHopHeaders(header http.Header) {

@@ -19,7 +19,8 @@ info:
     allow_websocket_response 决定消费者能否为实际收到的事件向飞书回 ACK 或同步回调结果。
     飞书业务 OpenAPI 根据 HTTP 方法和路径查权限，通过后原样流式转发。
     例如 POST /open-apis/im/v1/messages 对应 im:message:send_as_bot 等发消息权限。
-    未收录在权限表里的路由默认拒绝。业务参数和响应见飞书官方接口目录。
+    权限表使用飞书公开文档和官方 CLI 定义，覆盖支持 tenant_access_token 且具备权限定义的业务路由。
+    未收录的路由默认拒绝。业务参数和响应见飞书官方接口目录。
 externalDocs:
   description: 飞书开放平台接口目录
   url: https://open.feishu.cn/api-explorer/
@@ -144,10 +145,14 @@ x-authorization:
     通过鉴权后，消费者使用真实应用在该路由上的数据范围。
     飞书继续用真实应用身份执行自己的原生权限。网关的 chat_ids 只限制 WebSocket。
 
-    WebSocket 独立使用消费者的订阅、scope 和 chat_ids，按整帧授权。
+    WebSocket 使用飞书官方文档和 SDK 目录中的 event_type、订阅 scope 和字段权限，
+    结合消费者配置的 event_types、scopes 和 chat_ids 按整帧授权。
+    支持飞书事件 1.0 的 event.type 与 2.0 的 header.event_type。
     im.message.receive_v1 按飞书的私聊、群聊 @、群聊全量及发送者类型规则分发。
     敏感字段需要对应权限。业务类型、会话范围或完整字段可见性无法核验时，
     对该消费者拒绝投递。订阅只表达消费者想接收的事件。
+    仅支持用户身份订阅的事件不在第一期投递范围内。需要对具体资源订阅时，
+    例如云文档和审批定义，需先按飞书要求完成资源订阅。
   references:
     - https://open.feishu.cn/document/ukTMukTMukTM/uMTNz4yM1MjLzUzM
     - https://open.feishu.cn/document/home/introduction-to-scope-and-authorization/configure-app-data-permissions
@@ -182,7 +187,7 @@ x-upstream-proxy:
     飞书业务码和重定向响应。OpenAPI 审计只记录 HTTP 元数据，业务结果由调用方从正文判断。
 
     网关优先处理自身的凭据端点。其他签发或交换上游凭据的路由、以及变更上游应用
-    凭据和授权的管理路由由网关保留。应用资料和 scope 查询经授权后原样返回上游结果。
+    凭据和授权的管理路由由网关保留。应用详情响应会移除上游凭据字段。
     消费者的事件流包含获授权的 WebSocket 下行原始帧和其他消费者的合法回包副本。
 
 x-audit:
@@ -617,6 +622,28 @@ paths:
         '404':
           $ref: '#/components/responses/GatewayNotFound'
 
+  /lark-gateway/v1/apps/{appId}/options:
+    get:
+      tags: [Apps]
+      operationId: getConsumerOptions
+      summary: 获取消费者的飞书权限和事件候选项
+      security:
+        - userOidc: [openid]
+      x-rbac: appRead
+      parameters:
+        - $ref: '#/components/parameters/AppId'
+      responses:
+        '200':
+          $ref: '#/components/responses/ConsumerOptions'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+
   /lark-gateway/v1/apps/{appId}/consumers:
     parameters:
       - $ref: '#/components/parameters/AppId'
@@ -946,7 +973,7 @@ paths:
         '503':
           $ref: '#/components/responses/GatewayUnavailable'
 
-  /lark-gateway/v1/apps/{appId}/openapi:
+  /lark-gateway/v1/apps/{appId}/requests:
     parameters:
       - $ref: '#/components/parameters/AppId'
     get:
@@ -1243,6 +1270,28 @@ paths:
           $ref: '#/components/responses/GatewayNotFound'
         '409':
           $ref: '#/components/responses/AppHasUndeletedConsumers'
+
+  /lark-gateway/v1/admin/apps/{appId}/options:
+    get:
+      tags: [Admin]
+      operationId: adminGetConsumerOptions
+      summary: 获取消费者的飞书权限和事件候选项
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      parameters:
+        - $ref: '#/components/parameters/AppId'
+      responses:
+        '200':
+          $ref: '#/components/responses/ConsumerOptions'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
 
   /lark-gateway/v1/admin/apps/{appId}/consumers:
     parameters:
@@ -1895,6 +1944,19 @@ components:
                 status: deleted
                 upstream_state: disabled
                 deleted_at: '2026-12-19T09:00:00Z'
+    ConsumerOptions:
+      description: |
+        从飞书应用信息或租户授权状态读取应用身份权限。飞书权限列表暂不可用时 scopes 为 null。
+        事件候选项仅含网关支持的类型。飞书应用信息或已发布版本未提供事件或回调列表时，
+        对缺失的类别使用网关支持的类型作为候选。
+        该接口提供候选项，消费者配置 API 仍接受已有的 scopes 和 event_types。
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ConsumerOptions'
     ConsumerList:
       description: 消费者列表
       content:
@@ -2173,6 +2235,28 @@ components:
           schema:
             $ref: '#/components/schemas/FeishuError'
   schemas:
+    ConsumerOption:
+      type: object
+      required: [value]
+      properties:
+        value:
+          type: string
+        label:
+          type: string
+        description:
+          type: string
+    ConsumerOptions:
+      type: object
+      required: [scopes, event_types]
+      properties:
+        scopes:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/ConsumerOption'
+        event_types:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConsumerOption'
     UserId:
       type: string
       format: uuid
@@ -2461,12 +2545,12 @@ components:
       description: 网关生成的高熵 Secret，仅在签发和轮换响应中出现。
     EventType:
       type: string
-      pattern: '^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$'
+      pattern: '^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$'
       example: im.message.receive_v1
     EventSelectors:
       type: array
       uniqueItems: true
-      description: 为此消费者订阅的事件。空数组表示未订阅，显式填写 * 匹配所有类型。
+      description: 为此消费者订阅的飞书事件。空数组表示未订阅，填写 * 匹配网关支持的所有类型，投递仍校验授权。
       items:
         anyOf:
           - $ref: '#/components/schemas/EventType'

@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useState,
   type FormEvent,
   type ReactNode,
@@ -31,6 +32,7 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
   DialogContent,
@@ -47,8 +49,17 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-import { Field, FieldLabel } from "@/components/ui/field"
+import {
+  Field,
+  FieldContent,
+  FieldDescription,
+  FieldGroup,
+  FieldLabel,
+  FieldLegend,
+  FieldSet,
+} from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
+import { ScrollArea } from "@/components/ui/scroll-area"
 import {
   Select,
   SelectContent,
@@ -95,6 +106,7 @@ import {
   type App,
   type Audit,
   type Consumer,
+  type ConsumerOption,
   type Member,
   type Page,
   type Profile,
@@ -306,12 +318,353 @@ function Collection<T>({
   )
 }
 
+type Choice = {
+  value: string
+  label: ReactNode
+  description?: ReactNode
+}
+
+function ChoiceList({
+  options,
+  selected,
+  onChange,
+}: {
+  options: Choice[]
+  selected: string[]
+  onChange: (value: string, checked: boolean) => void
+}) {
+  const id = useId()
+  if (options.length === 0) return null
+  return (
+    <ScrollArea className="h-32 rounded-md border">
+      <FieldGroup className="gap-3 p-3">
+        {options.map(({ value, label, description }, index) => {
+          const row = `${id}-${index}`
+          return (
+            <Field orientation="horizontal" key={value}>
+              <Checkbox
+                id={row}
+                checked={selected.includes(value)}
+                onCheckedChange={(checked) => onChange(value, checked === true)}
+                aria-describedby={
+                  description ? row + "-description" : undefined
+                }
+              />
+              <FieldContent>
+                <FieldLabel htmlFor={row}>{label}</FieldLabel>
+                {description && (
+                  <FieldDescription
+                    id={row + "-description"}
+                    className="wrap-anywhere"
+                  >
+                    {description}
+                  </FieldDescription>
+                )}
+              </FieldContent>
+            </Field>
+          )
+        })}
+      </FieldGroup>
+    </ScrollArea>
+  )
+}
+
+function SearchInput({
+  label,
+  query,
+  onChange,
+}: {
+  label: string
+  query: string
+  onChange: (value: string) => void
+}) {
+  return (
+    <Input
+      type="search"
+      aria-label={label}
+      placeholder={label}
+      value={query}
+      onChange={(event) => onChange(event.target.value)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+          event.preventDefault()
+        }
+      }}
+    />
+  )
+}
+
+function PermissionChoices({
+  name,
+  label,
+  options,
+  initial = [],
+  loading,
+  warning,
+}: {
+  name: string
+  label: string
+  options: ConsumerOption[]
+  initial?: string[]
+  loading: boolean
+  warning?: string
+}) {
+  const [query, setQuery] = useState("")
+  const [selected, setSelected] = useState<ConsumerOption[]>(() =>
+    initial.map((value) => ({ value, description: "已配置" }))
+  )
+  const term = query.trim().toLowerCase()
+  const byValue = new Map(options.map((option) => [option.value, option]))
+  for (const value of initial) {
+    if (!byValue.has(value))
+      byValue.set(value, { value, description: "已配置" })
+  }
+  for (const option of selected) {
+    if (!byValue.has(option.value)) byValue.set(option.value, option)
+  }
+  const selectedValues = selected.map((option) => option.value)
+  const candidates = [...byValue.values()]
+  const matches = candidates.filter(({ value, label, description }) =>
+    [value, label, description].some((part) =>
+      part?.toLowerCase().includes(term)
+    )
+  )
+  const rows = [
+    ...selected.map((option) => byValue.get(option.value) ?? option),
+    ...matches.filter((option) => !selectedValues.includes(option.value)),
+  ].map(({ value, label, description }) => ({
+    value,
+    label: <span className="wrap-anywhere">{label ?? value}</span>,
+    description: label
+      ? [value, description].filter(Boolean).join(" · ")
+      : description,
+  }))
+  return (
+    <FieldSet className="gap-2">
+      <FieldLegend variant="label">{label}</FieldLegend>
+      <SearchInput label={`搜索${label}`} query={query} onChange={setQuery} />
+      {loading && (
+        <Skeleton aria-label={`正在读取${label}`} className="h-9 w-full" />
+      )}
+      {warning && <FieldDescription role="status">{warning}</FieldDescription>}
+      {!loading && !warning && matches.length === 0 && (
+        <FieldDescription>
+          {term ? "没有匹配的候选项" : "暂无候选项"}
+        </FieldDescription>
+      )}
+      <ChoiceList
+        options={rows}
+        selected={selectedValues}
+        onChange={(value, checked) =>
+          setSelected((previous) =>
+            checked
+              ? [...previous, byValue.get(value) ?? { value }]
+              : previous.filter((item) => item.value !== value)
+          )
+        }
+      />
+      {selectedValues.map((value) => (
+        <input key={value} type="hidden" name={name} value={value} />
+      ))}
+    </FieldSet>
+  )
+}
+
+function ConsumerPermissions({
+  api,
+  admin,
+  appId,
+  consumer,
+}: {
+  api: API
+  admin: boolean
+  appId: string
+  consumer?: Consumer
+}) {
+  const [revision, setRevision] = useState(0)
+  const load = useCallback(
+    (signal: AbortSignal) =>
+      api(admin ? "adminGetConsumerOptions" : "getConsumerOptions", {
+        path: { appId },
+        signal,
+      }),
+    [api, admin, appId]
+  )
+  const result = useData(load, revision)
+  const options = result?.value
+  const scopesUnavailable = options?.scopes === null || result?.error
+  return (
+    <>
+      <PermissionChoices
+        name="scopes"
+        label="飞书 scopes"
+        options={options?.scopes ?? []}
+        initial={consumer?.scopes}
+        loading={!result}
+        warning={
+          scopesUnavailable
+            ? "暂时无法读取飞书权限，已选项仍可保存。"
+            : undefined
+        }
+      />
+      <PermissionChoices
+        name="events"
+        label="事件类型"
+        options={[
+          { value: "*", label: "所有可转发的事件与回调" },
+          ...(options?.event_types ?? []),
+        ]}
+        initial={consumer?.event_types}
+        loading={!result}
+      />
+      {scopesUnavailable && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => setRevision((value) => value + 1)}
+        >
+          重新读取飞书候选项
+        </Button>
+      )}
+    </>
+  )
+}
+
+function MaintainerChoices({ load }: { load: SearchPage<User> }) {
+  const [query, setQuery] = useState("")
+  const [search, setSearch] = useState("")
+  const [page, setPage] = useState(1)
+  const [revision, setRevision] = useState(0)
+  const [selected, setSelected] = useState<User[]>([])
+  useEffect(() => {
+    const next = query.trim()
+    if (search === next) return
+    const timer = window.setTimeout(() => {
+      setSearch(next)
+      setPage(1)
+    }, 250)
+    return () => window.clearTimeout(timer)
+  }, [query, search])
+  const request = useCallback(
+    (signal: AbortSignal) =>
+      load({ page, page_size: 10 }, { query: search || undefined }, signal),
+    [load, page, search]
+  )
+  const state = useData(request, revision)
+  const result = query.trim() === search ? state : undefined
+  const value = result?.value
+  const visible = [
+    ...selected.filter(
+      (user) => !value?.data.some((item) => item.user_id === user.user_id)
+    ),
+    ...(value?.data ?? []),
+  ]
+  const pages = Math.max(
+    1,
+    Math.ceil((value?.total ?? 0) / (value?.page_size ?? 10))
+  )
+  return (
+    <FieldSet className="gap-2">
+      <FieldLegend variant="label">初始维护者</FieldLegend>
+      <FieldDescription>留空时由创建者担任维护者。</FieldDescription>
+      <SearchInput
+        label="按昵称或邮箱搜索用户"
+        query={query}
+        onChange={setQuery}
+      />
+      {!result && <Skeleton aria-label="正在搜索用户" className="h-9 w-full" />}
+      {result?.error && (
+        <>
+          <ErrorAlert message={result.error} />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setRevision((next) => next + 1)}
+          >
+            重试用户搜索
+          </Button>
+        </>
+      )}
+      {value?.data.length === 0 && (
+        <FieldDescription>没有匹配的用户</FieldDescription>
+      )}
+      <ChoiceList
+        options={visible.map((person) => ({
+          value: person.user_id,
+          label: (
+            <>
+              <Avatar size="sm">
+                <AvatarImage
+                  src={person.picture}
+                  referrerPolicy="no-referrer"
+                />
+                <AvatarFallback>
+                  {(person.nickname ?? person.email ?? "U").slice(0, 1)}
+                </AvatarFallback>
+              </Avatar>
+              <span className="wrap-anywhere">
+                {person.nickname || person.email || person.user_id}
+              </span>
+            </>
+          ),
+          description: person.nickname && person.email,
+        }))}
+        selected={selected.map((person) => person.user_id)}
+        onChange={(id, checked) => {
+          const person = visible.find((item) => item.user_id === id)
+          if (!person) return
+          setSelected((previous) =>
+            checked
+              ? [...previous, person]
+              : previous.filter((item) => item.user_id !== id)
+          )
+        }}
+      />
+      {pages > 1 && (
+        <div className="flex items-center justify-between gap-2">
+          <FieldDescription>
+            第 {page} / {pages} 页
+          </FieldDescription>
+          <div className="flex gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-sm"
+              aria-label="用户上一页"
+              disabled={page <= 1}
+              onClick={() => setPage(page - 1)}
+            >
+              <ChevronLeft />
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-sm"
+              aria-label="用户下一页"
+              disabled={page >= pages}
+              onClick={() => setPage(page + 1)}
+            >
+              <ChevronRight />
+            </Button>
+          </div>
+        </div>
+      )}
+      {selected.map(({ user_id }) => (
+        <input key={user_id} type="hidden" name="maintainers" value={user_id} />
+      ))}
+    </FieldSet>
+  )
+}
+
 type Editor = {
   title: string
   description?: string
   fields?: ReactNode
   button?: string
   destructive?: boolean
+  wide?: boolean
   run: (data: FormData) => Promise<{ app_secret?: string } | undefined>
 }
 
@@ -351,7 +704,13 @@ function EditDialog({
         if (!open && !saving) onClose()
       }}
     >
-      <DialogContent className="max-h-[90svh] overflow-y-auto">
+      <DialogContent
+        className={
+          editor.wide && !secret
+            ? "max-h-[90svh] overflow-y-auto sm:max-w-xl"
+            : "max-h-[90svh] overflow-y-auto"
+        }
+      >
         <DialogHeader>
           <DialogTitle>
             {secret ? "消费者 App Secret" : editor.title}
@@ -1071,6 +1430,7 @@ export default function Console({
   function consumerEditor(edit?: Consumer) {
     setEditor({
       title: edit ? "修改消费者" : "创建消费者",
+      wide: true,
       fields: (
         <>
           <TextField
@@ -1080,17 +1440,11 @@ export default function Console({
             required
           />
           {statusField(edit?.status)}
-          <TextField
-            name="scopes"
-            label="飞书 scopes（每行一项）"
-            value={edit?.scopes.join("\n")}
-            multiline
-          />
-          <TextField
-            name="events"
-            label="事件类型（每行一项）"
-            value={edit?.event_types.join("\n")}
-            multiline
+          <ConsumerPermissions
+            api={api}
+            admin={admin}
+            appId={appId!}
+            consumer={edit}
           />
           <TextField
             name="chats"
@@ -1114,28 +1468,22 @@ export default function Console({
             />
             <FieldLabel htmlFor="respond">允许 WebSocket 回包</FieldLabel>
           </Field>
-          {!edit && (
-            <TextField
-              name="maintainers"
-              label="初始维护者 UUID（可选，每行一项）"
-              multiline
-            />
-          )}
+          {!edit && <MaintainerChoices load={loadUsers} />}
         </>
       ),
       run: async (data) => {
         const policy = {
           consumer_name: String(data.get("name")),
           status: selectedStatus(data),
-          scopes: list(data.get("scopes")),
-          event_types: list(data.get("events")),
+          scopes: data.getAll("scopes").map(String),
+          event_types: data.getAll("events").map(String),
           allow_websocket_response: data.get("respond") === "on",
         }
         const chats =
           data.get("restrictChats") === "on"
             ? list(data.get("chats"))
             : undefined
-        const maintainers = list(data.get("maintainers"))
+        const maintainers = data.getAll("maintainers").map(String)
         if (!edit) {
           return api("createConsumer", {
             path: { appId: appId! },

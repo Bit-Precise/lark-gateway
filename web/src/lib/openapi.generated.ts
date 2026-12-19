@@ -83,6 +83,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/lark-gateway/v1/apps/{appId}/options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 获取消费者的飞书权限和事件候选项 */
+        get: operations["getConsumerOptions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/lark-gateway/v1/apps/{appId}/consumers": {
         parameters: {
             query?: never;
@@ -275,7 +292,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/lark-gateway/v1/apps/{appId}/openapi": {
+    "/lark-gateway/v1/apps/{appId}/requests": {
         parameters: {
             query?: never;
             header?: never;
@@ -409,6 +426,23 @@ export interface paths {
          *     清除缓存的上游 token，并为启用的应用重新建立上游连接。
          */
         patch: operations["updateApp"];
+        trace?: never;
+    };
+    "/lark-gateway/v1/admin/apps/{appId}/options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 获取消费者的飞书权限和事件候选项 */
+        get: operations["adminGetConsumerOptions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/lark-gateway/v1/admin/apps/{appId}/consumers": {
@@ -633,6 +667,15 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        ConsumerOption: {
+            value: string;
+            label?: string;
+            description?: string;
+        };
+        ConsumerOptions: {
+            scopes: components["schemas"]["ConsumerOption"][] | null;
+            event_types: components["schemas"]["ConsumerOption"][];
+        };
         /**
          * Format: uuid
          * @description 网关为可信 OIDC issuer 和 subject 的组合分配的稳定用户标识。
@@ -853,7 +896,7 @@ export interface components {
         ConsumerSecret: string;
         /** @example im.message.receive_v1 */
         EventType: string;
-        /** @description 为此消费者订阅的事件。空数组表示未订阅，显式填写 * 匹配所有类型。 */
+        /** @description 为此消费者订阅的飞书事件。空数组表示未订阅，填写 * 匹配网关支持的所有类型，投递仍校验授权。 */
         EventSelectors: (components["schemas"]["EventType"] | "*")[];
         /**
          * @description 允许为实际投递的在途事件向飞书发送上行响应消息。同一应用至多一个消费者可设为 true。
@@ -1053,6 +1096,21 @@ export interface components {
             };
             content: {
                 "application/json": components["schemas"]["App"];
+            };
+        };
+        /**
+         * @description 从飞书应用信息或租户授权状态读取应用身份权限。飞书权限列表暂不可用时 scopes 为 null。
+         *     事件候选项仅含网关支持的类型。飞书应用信息或已发布版本未提供事件或回调列表时，
+         *     对缺失的类别使用网关支持的类型作为候选。
+         *     该接口提供候选项，消费者配置 API 仍接受已有的 scopes 和 event_types。
+         */
+        ConsumerOptions: {
+            headers: {
+                "Cache-Control": components["headers"]["NoStore"];
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ConsumerOptions"];
             };
         };
         /** @description 消费者列表 */
@@ -1482,6 +1540,24 @@ export interface operations {
         requestBody?: never;
         responses: {
             200: components["responses"]["AppDetails"];
+            401: components["responses"]["GatewayUnauthenticated"];
+            403: components["responses"]["GatewayForbidden"];
+            404: components["responses"]["GatewayNotFound"];
+        };
+    };
+    getConsumerOptions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                appId: components["parameters"]["AppId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["ConsumerOptions"];
+            400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
@@ -2059,6 +2135,24 @@ export interface operations {
             409: components["responses"]["GatewayConflict"];
         };
     };
+    adminGetConsumerOptions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                appId: components["parameters"]["AppId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["ConsumerOptions"];
+            400: components["responses"]["GatewayBadRequest"];
+            401: components["responses"]["GatewayUnauthenticated"];
+            403: components["responses"]["GatewayForbidden"];
+            404: components["responses"]["GatewayNotFound"];
+        };
+    };
     adminListConsumers: {
         parameters: {
             query?: {
@@ -2517,6 +2611,7 @@ export const operationsById = {
   getCurrentUser: ["get", "/lark-gateway/v1/me"],
   listApps: ["get", "/lark-gateway/v1/apps"],
   getApp: ["get", "/lark-gateway/v1/apps/{appId}"],
+  getConsumerOptions: ["get", "/lark-gateway/v1/apps/{appId}/options"],
   listConsumers: ["get", "/lark-gateway/v1/apps/{appId}/consumers"],
   getConsumer: ["get", "/lark-gateway/v1/apps/{appId}/consumers/{consumerId}"],
   updateConsumer: ["patch", "/lark-gateway/v1/apps/{appId}/consumers/{consumerId}"],
@@ -2528,7 +2623,7 @@ export const operationsById = {
   updateConsumerMember: ["patch", "/lark-gateway/v1/apps/{appId}/consumers/{consumerId}/members/{userId}"],
   deleteConsumerMember: ["delete", "/lark-gateway/v1/apps/{appId}/consumers/{consumerId}/members/{userId}"],
   listEventAudit: ["get", "/lark-gateway/v1/apps/{appId}/events"],
-  listOpenApiAudit: ["get", "/lark-gateway/v1/apps/{appId}/openapi"],
+  listOpenApiAudit: ["get", "/lark-gateway/v1/apps/{appId}/requests"],
   adminListUsers: ["get", "/lark-gateway/v1/admin/users"],
   adminGetUser: ["get", "/lark-gateway/v1/admin/users/{userId}"],
   adminListApps: ["get", "/lark-gateway/v1/admin/apps"],
@@ -2536,6 +2631,7 @@ export const operationsById = {
   adminGetApp: ["get", "/lark-gateway/v1/admin/apps/{appId}"],
   updateApp: ["patch", "/lark-gateway/v1/admin/apps/{appId}"],
   deleteApp: ["delete", "/lark-gateway/v1/admin/apps/{appId}"],
+  adminGetConsumerOptions: ["get", "/lark-gateway/v1/admin/apps/{appId}/options"],
   adminListConsumers: ["get", "/lark-gateway/v1/admin/apps/{appId}/consumers"],
   createConsumer: ["post", "/lark-gateway/v1/admin/apps/{appId}/consumers"],
   adminGetConsumer: ["get", "/lark-gateway/v1/admin/apps/{appId}/consumers/{consumerId}"],

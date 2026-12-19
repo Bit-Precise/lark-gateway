@@ -29,35 +29,6 @@ type delivery struct {
 	delivered  chan struct{}
 }
 
-type larkEvent struct {
-	Header struct {
-		AppID string `json:"app_id"`
-		Type  string `json:"event_type"`
-		ID    string `json:"event_id"`
-	} `json:"header"`
-	Event struct {
-		Type       string `json:"type"`
-		ChatID     string `json:"chat_id"`
-		OpenChatID string `json:"open_chat_id"`
-		Sender     struct {
-			Type string `json:"sender_type"`
-		} `json:"sender"`
-		Message struct {
-			ChatID   string `json:"chat_id"`
-			ChatType string `json:"chat_type"`
-			Mentions []struct {
-				ID struct {
-					OpenID string `json:"open_id"`
-				} `json:"id"`
-			} `json:"mentions"`
-		} `json:"message"`
-		Context struct {
-			ChatID string `json:"open_chat_id"`
-		} `json:"context"`
-	} `json:"event"`
-	UUID string `json:"uuid"`
-}
-
 func decodeJSON(data []byte, out any) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	if err := decoder.Decode(out); err != nil {
@@ -126,107 +97,6 @@ func subscribed(c consumerView, event string) bool {
 	return event != "" && (slices.Contains(c.EventTypes, event) || slices.Contains(c.EventTypes, "*"))
 }
 
-func eventAllowed(c consumerView, ev larkEvent, kind, botID string, payload []byte) bool {
-	chat := ev.Event.Message.ChatID
-	if chat == "" {
-		chat = ev.Event.Context.ChatID
-	}
-	if chat == "" {
-		chat = ev.Event.ChatID
-	}
-	if chat == "" {
-		chat = ev.Event.OpenChatID
-	}
-	if c.ChatIDs != nil && (chat == "" || !slices.Contains(*c.ChatIDs, chat)) {
-		return false
-	}
-	has := func(scope string) bool { return slices.Contains(c.Scopes, scope) }
-	if !fieldsAllowed(c.Scopes, payload) {
-		return false
-	}
-	switch kind {
-	case "im.message.receive_v1":
-		switch ev.Event.Message.ChatType {
-		case "p2p":
-			return ev.Event.Sender.Type == "user" && (has("im:message.p2p_msg:readonly") || has("im:message.p2p_msg"))
-		case "group":
-			if ev.Event.Sender.Type != "user" && ev.Event.Sender.Type != "app" && ev.Event.Sender.Type != "bot" {
-				return false
-			}
-			if has("im:message.group_msg.include_bot:read") || ev.Event.Sender.Type == "user" && (has("im:message.group_msg") || has("im:message.group_msg:readonly")) {
-				return true
-			}
-			if botID == "" || !slices.ContainsFunc(ev.Event.Message.Mentions, func(m struct {
-				ID struct {
-					OpenID string `json:"open_id"`
-				} `json:"id"`
-			}) bool {
-				return m.ID.OpenID == botID
-			}) {
-				return false
-			}
-			if ev.Event.Sender.Type == "user" {
-				return has("im:message.group_at_msg:readonly") || has("im:message.group_at_msg") || has("im:message.group_at_msg.include_bot:readonly")
-			}
-			return has("im:message.group_at_msg.include_bot:readonly")
-		}
-	case "im.message.updated_v1", "im.message.recalled_v1":
-		return chat != "" && (has("im:message") || has("im:message:readonly")) && has("im:message.group_msg")
-	case "im.message.reaction.created_v1", "im.message.reaction.deleted_v1":
-		return has("im:message.reactions:read")
-	case "im.chat.member.bot.added_v1", "im.chat.member.bot.deleted_v1":
-		return has("im:chat.members:bot_access") || has("im:chat:readonly") || has("im:chat")
-	case "im.chat.member.user.added_v1", "im.chat.member.user.deleted_v1":
-		return has("im:chat.members:read") || has("im:chat:readonly") || has("im:chat")
-	case "card.action.trigger":
-		return true
-	case "url.preview.get":
-		return true
-	}
-	return false
-}
-
-func fieldsAllowed(scopes []string, raw []byte) bool {
-	var data any
-	if decodeJSON(raw, &data) != nil {
-		return false
-	}
-	return allowFields(scopes, data, 0)
-}
-
-func allowFields(scopes []string, value any, depth int) bool {
-	if depth > 48 {
-		return false
-	}
-	switch x := value.(type) {
-	case map[string]any:
-		for key, field := range x {
-			scope := ""
-			switch key {
-			case "user_id", "operator_user_id", "sender_user_id", "employee_id":
-				scope = "contact:user.employee_id:readonly"
-			case "email", "enterprise_email":
-				scope = "contact:user.email:readonly"
-			case "mobile", "phone", "mobile_phone":
-				scope = "contact:user.phone:readonly"
-			}
-			if scope != "" && field != nil && field != "" && !slices.Contains(scopes, scope) {
-				return false
-			}
-			if !allowFields(scopes, field, depth+1) {
-				return false
-			}
-		}
-	case []any:
-		for _, field := range x {
-			if !allowFields(scopes, field, depth+1) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 	if !amongst(f.get("type"), "event", "card") || f.get("biz_rt") != "" || f.service != c.service {
 		return
@@ -239,21 +109,31 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 	if f.encoding != "" && f.encoding != "identity" {
 		return
 	}
-	var ev larkEvent
-	if decodeJSON(payload, &ev) != nil {
+	var envelope map[string]any
+	if decodeJSON(payload, &envelope) != nil {
 		return
 	}
-	kind := ev.Header.Type
+	event := objectField(envelope, "event")
+	header := objectField(envelope, "header")
+	if id := header["app_id"]; id != nil && id != "" && id != c.owner.a.AppID {
+		return
+	}
+	kind := stringField(header, "event_type")
 	if kind == "" {
-		kind = ev.Event.Type
+		// Version 1.0 uses the event object for its type and app ID.
+		if id := event["app_id"]; id != nil && id != "" && id != c.owner.a.AppID {
+			return
+		}
+		kind = stringField(event, "type")
 	}
-	if !eventPattern.MatchString(kind) || (ev.Header.AppID != "" && ev.Header.AppID != c.owner.a.AppID) {
+	if !eventPattern.MatchString(kind) {
 		return
 	}
-	eventID := ev.Header.ID
+	eventID := stringField(header, "event_id")
 	if eventID == "" {
-		eventID = ev.UUID
+		eventID = stringField(envelope, "uuid")
 	}
+	rule, supported := eventScopeRules[kind]
 	audit := auditEvent{c.owner.a, newID(), kind, eventID, f.get("message_id"), f.get("trace_id")}
 	d := &delivery{event: audit, frame: f, deadline: group.first.Add(ackWindow - 70*time.Millisecond), delivered: make(chan struct{})}
 	if !time.Now().Before(d.deadline) {
@@ -285,7 +165,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 		if !subscribed(consumer, kind) {
 			continue
 		}
-		if consumer.AllowResponse {
+		if supported && consumer.AllowResponse {
 			registeredResponder = true
 		}
 		down := c.owner.clients[consumer.ID]
@@ -294,7 +174,9 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 			reason = "consumer_disabled"
 		} else if down == nil || down.ctx.Err() != nil {
 			reason = "consumer_offline"
-		} else if !eventAllowed(consumer, ev, kind, c.owner.botID, payload) {
+		} else if !supported {
+			reason = "unsupported_event_type"
+		} else if !eventAllowed(consumer, rule, envelope, event, c.owner.botID) {
 			reason = "scope_denied"
 		}
 		if reason != "" {
@@ -336,7 +218,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 	c.pendingMu.Unlock()
 	u.mu.Unlock()
 	if d.responder == nil {
-		if registeredResponder || kind == "card.action.trigger" || kind == "url.preview.get" {
+		if registeredResponder || rule.Callback {
 			c.localACK(u, d, 500, "no_available_responder")
 		} else {
 			c.localACK(u, d, 200, "")
@@ -458,7 +340,7 @@ func replyDataAllowed(event string, scopes []string, raw []byte) bool {
 			return false
 		}
 		switch {
-		case key == "toast" && event == "card.action.trigger":
+		case key == "toast" && event == cardActionCallback:
 			for name := range nested {
 				if !amongst(name, "type", "content", "i18n") {
 					return false
@@ -470,7 +352,7 @@ func replyDataAllowed(event string, scopes []string, raw []byte) bool {
 			if len(nested) != 2 || decodeJSON(nested["type"], &kind) != nil || !amongst(kind, "raw", "template") || decodeJSON(nested["data"], &data) != nil || data == nil {
 				return false
 			}
-		case key == "inline" && event == "url.preview.get":
+		case key == "inline" && event == urlPreviewCallback:
 			// The inline preview follows the documented JSON object structure;
 			// field authorization above covers its nested data as well.
 		default:

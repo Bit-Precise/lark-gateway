@@ -27,7 +27,7 @@ func (s *Server) management() {
 	s.route("GET "+admin+"/events", true, s.audit(true, true))
 	s.route("GET "+admin+"/requests", true, s.audit(true, false))
 	s.route("GET "+api+"/apps/{appId}/events", false, s.audit(false, true))
-	s.route("GET "+api+"/apps/{appId}/openapi", false, s.audit(false, false))
+	s.route("GET "+api+"/apps/{appId}/requests", false, s.audit(false, false))
 	for _, base := range []string{api, admin} {
 		restricted := base == admin
 		apps := base + "/apps"
@@ -38,6 +38,7 @@ func (s *Server) management() {
 		member := members + "/{userId}"
 		s.route("GET "+apps, restricted, s.listApps)
 		s.route("GET "+app, restricted, s.getApp)
+		s.route("GET "+app+"/options", restricted, s.getConsumerOptions)
 		s.route("GET "+consumers, restricted, s.listConsumers)
 		s.route("GET "+consumer, restricted, s.getConsumer)
 		s.route("PATCH "+consumer, restricted, s.updateConsumer)

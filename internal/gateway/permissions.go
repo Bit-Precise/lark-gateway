@@ -2,20 +2,24 @@ package gateway
 
 import (
 	"context"
-	"net/url"
+	_ "embed"
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
 )
 
 const employeeID = "contact:user.employee_id:readonly"
-const permissionSetVersion = "2026-12-19"
+const permissionSetVersion = "feishu-docs-2026-12-19"
 
 type routeRule struct {
 	method, template string
 	groups           [][]string
 	fields           []string
 	ownApp           bool
+	trailingSlash    bool
+	segments         []string
+	specificity      string
 }
 
 func rule(method, template string, scopes ...string) routeRule {
@@ -32,8 +36,9 @@ func fields(rule routeRule, scopes ...string) routeRule {
 }
 
 // API contracts: https://open.feishu.cn/llms.txt
-// Rules cover tenant access only. Routes absent from this table are denied.
-var openAPIRules = []routeRule{
+// Preserve local security rules and SDK compatibility where the general policy
+// from the public docs is insufficient.
+var openAPIOverrides = []routeRule{
 	fields(rule("POST", "/open-apis/im/v1/messages", "im:message:send_as_bot", "im:message", "im:message:send"), employeeID),
 	{method: "GET", template: "/open-apis/im/v1/messages", groups: [][]string{
 		{"im:message", "im:message.group_msg"}, {"im:message:readonly", "im:message.group_msg"}, {"im:message.history:readonly", "im:message.group_msg"},
@@ -75,6 +80,7 @@ var openAPIRules = []routeRule{
 	rule("POST", "/open-apis/interactive/v1/card/update", "im:message:send_as_bot", "im:message", "im:message:update"),
 	{method: "GET", template: "/open-apis/bot/v3/info", groups: [][]string{{}}},
 	rule("GET", "/open-apis/application/v6/scopes", "application:application:self_manage"),
+	fields(rule("POST", "/open-apis/application/v6/app_badge/set", "application:application:self_manage"), employeeID),
 	{method: "GET", template: "/open-apis/application/v6/applications/{app_id}", ownApp: true,
 		groups: [][]string{{"application:application:self_manage"}, {"admin:app.info:readonly"}},
 		fields: []string{employeeID}},
@@ -104,62 +110,140 @@ func exposesDeniedFields(fields, granted, consumer []string) bool {
 func (u *upstreams) grantedScopes(ctx context.Context, a appRow, token string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	var result struct {
-		Code *int
-		Data struct {
-			App struct {
-				ID     string `json:"app_id"`
-				Scopes *[]struct {
-					Name  string   `json:"scope"`
-					Types []string `json:"token_types"`
-				}
-			}
-		}
-	}
-	err := u.s.feishuJSON(ctx, "GET", "/open-apis/application/v6/applications/"+a.AppID, url.Values{"lang": {"zh_cn"}}, token, nil, &result)
-	if err != nil || result.Code == nil || *result.Code != 0 || result.Data.App.ID != a.AppID || result.Data.App.Scopes == nil {
+	app, err := u.s.readFeishuApp(ctx, a.AppID, token)
+	if err != nil || app.Scopes == nil {
 		return nil, errUnavailable
 	}
 	scopes := []string{}
-	for _, item := range *result.Data.App.Scopes {
-		if len(item.Types) == 0 || slices.Contains(item.Types, "tenant") {
+	for _, item := range app.Scopes {
+		if item.tenant() {
 			scopes = append(scopes, item.Name)
 		}
 	}
 	return scopes, nil
 }
 
-func openAPIRule(method, p string) *routeRule {
-	parts := strings.Split(p, "/")
-	var best *routeRule
-	var rank string
-	for i := range openAPIRules {
-		entry := &openAPIRules[i]
-		if entry.method != method {
-			continue
-		}
-		segments := strings.Split(entry.template, "/")
-		if len(segments) != len(parts) {
-			continue
-		}
-		points := make([]byte, len(parts))
-		match := true
-		for j, segment := range segments {
-			switch {
-			case segment == parts[j]:
-				points[j] = '1'
-			case strings.HasPrefix(segment, "{") && parts[j] != "":
-				points[j] = '0'
-			default:
-				match = false
+//go:embed feishu_permissions.json
+var feishuPermissionJSON []byte
+
+type routeBucket struct {
+	method, family string
+	count          int
+}
+
+var openAPIRoutes, openAPIRouteCount = buildOpenAPIRoutes()
+
+func buildOpenAPIRoutes() (map[routeBucket][]routeRule, int) {
+	var catalog []struct {
+		Method        string
+		Path          string
+		Scopes        [][]string
+		Fields        []string
+		TrailingSlash bool `json:"trailing_slash"`
+	}
+	if err := json.Unmarshal(feishuPermissionJSON, &catalog); err != nil {
+		panic("load Feishu OpenAPI policy: " + err.Error())
+	}
+	shape := func(method, template string) string {
+		parts := strings.Split(template, "/")
+		for i, part := range parts {
+			if strings.HasPrefix(part, "{") {
+				parts[i] = "{}"
 			}
 		}
-		if match && string(points) > rank {
-			rank = string(points)
-			best = entry
+		return method + " " + strings.Join(parts, "/")
+	}
+	rules := make(map[string]routeRule, len(catalog))
+	for _, row := range catalog {
+		rules[shape(row.Method, row.Path)] = routeRule{
+			method: row.Method, template: row.Path, groups: row.Scopes,
+			fields: row.Fields, trailingSlash: row.TrailingSlash,
 		}
 	}
-	return best
+	for _, entry := range openAPIOverrides {
+		key := shape(entry.method, entry.template)
+		official := rules[key]
+		entry.trailingSlash = official.trailingSlash || entry.template == "/open-apis/bot/v3/info"
+		entry.fields = slices.Concat(entry.fields, official.fields)
+		slices.Sort(entry.fields)
+		entry.fields = slices.Compact(entry.fields)
+		rules[key] = entry
+	}
+
+	buckets := make(map[routeBucket][]routeRule)
+	allowed := 0
+	for _, entry := range rules {
+		entry.segments = strings.Split(entry.template, "/")
+		if len(entry.segments) < 4 || entry.segments[1] != "open-apis" || strings.HasPrefix(entry.segments[2], "{") {
+			panic("invalid Feishu OpenAPI route: " + entry.template)
+		}
+		var rank strings.Builder
+		for _, part := range entry.segments {
+			if strings.HasPrefix(part, "{") {
+				rank.WriteByte('0')
+			} else {
+				rank.WriteByte('1')
+			}
+		}
+		entry.specificity = rank.String()
+		key := routeBucket{entry.method, entry.segments[2], len(entry.segments)}
+		buckets[key] = append(buckets[key], entry)
+		if len(entry.groups) > 0 {
+			allowed++
+		}
+	}
+	for key, entries := range buckets {
+		slices.SortFunc(entries, func(a, b routeRule) int {
+			return strings.Compare(b.specificity, a.specificity)
+		})
+		buckets[key] = entries
+	}
+	return buckets, allowed
+}
+
+func openAPIRule(method, p string) *routeRule {
+	if p == "" {
+		return nil
+	}
+	normalized := strings.TrimSuffix(p, "/")
+	parts := strings.Split(normalized, "/")
+	if len(parts) < 4 || parts[1] != "open-apis" {
+		return nil
+	}
+	entries := openAPIRoutes[routeBucket{method, parts[2], len(parts)}]
+	for i := range entries {
+		entry := &entries[i]
+		matching := true
+		for j, part := range entry.segments {
+			if part != parts[j] && !strings.HasPrefix(part, "{") {
+				matching = false
+				break
+			}
+		}
+		if matching {
+			// A documented user-only or credential route may overlap a
+			// parameterized business route. Its literal segments take priority.
+			if len(entry.groups) == 0 || (normalized != p && !entry.trailingSlash) {
+				return nil
+			}
+			return entry
+		}
+	}
+	return nil
+}
+
+func (r *routeRule) allows(scopes []string, p, appID string) bool {
+	// self_manage authorizes the caller's own app only. Keep any tenant-wide
+	// alternatives on the route available for other app IDs.
+	if strings.HasPrefix(r.template, "/open-apis/application/v6/applications/{app_id}/") {
+		target := strings.SplitN(p, "/", 7)[5]
+		if !amongst(target, appID, "me") {
+			scopes = slices.DeleteFunc(slices.Clone(scopes), func(scope string) bool {
+				return scope == "application:application:self_manage"
+			})
+		}
+	}
+	return hasScopes(scopes, r.groups)
 }
 
 func hasScopes(scopes []string, groups [][]string) bool {

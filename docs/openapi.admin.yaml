@@ -353,6 +353,29 @@ paths:
           $ref: '#/components/responses/GatewayNotFound'
         '409':
           $ref: '#/components/responses/AppHasUndeletedConsumers'
+  /lark-gateway/v1/admin/apps/{appId}/options:
+    get:
+      tags:
+      - Admin
+      operationId: adminGetConsumerOptions
+      summary: 获取消费者的飞书权限和事件候选项
+      security:
+      - userOidc:
+        - openid
+      x-rbac: globalAdmin
+      parameters:
+      - $ref: '#/components/parameters/AppId'
+      responses:
+        '200':
+          $ref: '#/components/responses/ConsumerOptions'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
   /lark-gateway/v1/admin/apps/{appId}/consumers:
     parameters:
     - $ref: '#/components/parameters/AppId'
@@ -1155,6 +1178,19 @@ components:
             total: 1
             page: 1
             page_size: 50
+    ConsumerOptions:
+      description: |
+        从飞书应用信息或租户授权状态读取应用身份权限。飞书权限列表暂不可用时 scopes 为 null。
+        事件候选项仅含网关支持的类型。飞书应用信息或已发布版本未提供事件或回调列表时，
+        对缺失的类别使用网关支持的类型作为候选。
+        该接口提供候选项，消费者配置 API 仍接受已有的 scopes 和 event_types。
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ConsumerOptions'
     AppHasUndeletedConsumers:
       description: 应用仍有未软删除的消费者，包括停用的消费者。
       content:
@@ -1433,7 +1469,7 @@ components:
         reply_copy 是向一个消费者复制合法回包。
     EventType:
       type: string
-      pattern: ^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$
+      pattern: ^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$
       example: im.message.receive_v1
     ConsumerWebSocketStatus:
       type: object
@@ -1644,7 +1680,7 @@ components:
     EventSelectors:
       type: array
       uniqueItems: true
-      description: 为此消费者订阅的事件。空数组表示未订阅，显式填写 * 匹配所有类型。
+      description: 为此消费者订阅的飞书事件。空数组表示未订阅，填写 * 匹配网关支持的所有类型，投递仍校验授权。
       items:
         anyOf:
         - $ref: '#/components/schemas/EventType'
@@ -1709,6 +1745,33 @@ components:
             $ref: '#/components/schemas/ResourceStatus'
             default: enabled
       unevaluatedProperties: false
+    ConsumerOptions:
+      type: object
+      required:
+      - scopes
+      - event_types
+      properties:
+        scopes:
+          type:
+          - array
+          - 'null'
+          items:
+            $ref: '#/components/schemas/ConsumerOption'
+        event_types:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConsumerOption'
+    ConsumerOption:
+      type: object
+      required:
+      - value
+      properties:
+        value:
+          type: string
+        label:
+          type: string
+        description:
+          type: string
     App:
       type: object
       additionalProperties: false

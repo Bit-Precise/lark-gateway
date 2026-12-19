@@ -60,11 +60,17 @@ Chart 使用单副本、`Recreate` 和持久卷。网关将内部应用 UUID、�
 ## 接入
 
 1. 在飞书开放平台启用长连接订阅，发布应用的事件、回调和 scopes。网关为每个注册应用向飞书发起长连接。
-2. 在控制台注册应用，创建消费者，填写 `event_types` 和飞书 `scopes`。同一应用只有一个未删除的消费者可开启 `allow_websocket_response`。
+2. 在控制台注册应用，创建消费者，勾选飞书 scopes 和事件，按昵称或邮箱搜索初始维护者。同一应用只有一个未删除的消费者可开启 `allow_websocket_response`。
 3. 将飞书 App ID、消费者的 App Secret 和网关域名配置为 botmux 的 `larkAppId`、`larkAppSecret` 和 `openApiBaseUrl`。同一进程中并用多个消费者时，为每个身份配置独立的 SDK token 缓存。
 4. 使用原始 WebSocket 客户端读取其他消费者的回包副本时，先按 pbbp2 的 `biz_rt` 和响应体识别回包。
 
-网关按版本化权限表放行业务路由。代理请求和响应原样流式传输，未知路由或无法证明字段权限的请求会被拒绝。遇到带字段权限的路由，如果消费者缺少部分字段 scope，网关读取真实应用的有效 scopes 以判断这些字段是否可见。真实应用读取自身资料可能需要 `application:application:self_manage`。
+网关从飞书公开文档和官方 CLI 定义生成[应用身份路由权限表](internal/gateway/feishu_permissions.json)，覆盖日历、云文档、云空间、多维表格和即时消息等模块。请求使用消费者的 tenant token，网关按方法、路径和 scopes 授权，再携带真实应用 token 流式转发原始请求与响应。需要字段权限的接口会检查真实应用是否能够返回消费者无权访问的字段。凭据签发和应用授权管理由网关单独处理，用户身份专用或缺少权限定义的业务路由返回 403。
+
+WebSocket 按[飞书事件权限表](internal/gateway/feishu_events.json)授权投递，覆盖即时消息、云文档、任务、通讯录、审批和企业会议等可通过应用身份订阅的事件。支持两版事件格式。消费者需订阅对应 event type，并具备该事件和实际载荷字段所要求的 scopes。日历变更、邮箱通知等只支持用户身份订阅的事件排除在第一期范围内。按资源订阅的事件仍需按飞书要求完成资源订阅。
+
+运行 `python3 scripts/build-feishu-permissions.py --cache /tmp/lark-gateway-feishu-docs` 更新两份权限表。生成结果保留官方来源及排除原因。应用内嵌该快照，部署后自动使用随构建发布的规则。复核新增规则时需检查身份专用权限、组合权限和字段权限。
+
+消费者表单读取飞书应用的权限和订阅。读取应用详情或版本信息可能需要 `application:application:self_manage`。当订阅详情缺失时，事件候选会使用网关支持的类型。
 
 ## 本地开发与发布
 
