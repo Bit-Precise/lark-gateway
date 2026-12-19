@@ -1,0 +1,513 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+const testApp = "cli_0123456789abcdef"
+const testIssuer = "https://idp.example.com"
+
+type testGateway struct {
+	*Server
+	http *httptest.Server
+}
+
+func startTest(t *testing.T, upstream http.Handler, path string) *testGateway {
+	t.Helper()
+	remote := httptest.NewServer(upstream)
+	t.Cleanup(remote.Close)
+	if path == "" {
+		path = filepath.Join(t.TempDir(), "gateway.db")
+	}
+	origin, _ := url.Parse(remote.URL)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableCompression = true
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	c := Config{Database: path, EncryptionKey: make([]byte, 32), FeishuURL: origin, Admins: []AdminIdentity{{testIssuer, "admin"}},
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32"), netip.MustParsePrefix("10.0.0.0/8")},
+	}
+	s, err := newServer(context.Background(), c, client, transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.verify = func(r *http.Request, _ bool) (identity, error) {
+		subject := bearer(r)
+		if !amongst(subject, "admin", "maintainer", "developer", "other") {
+			return identity{}, errUnauthenticated
+		}
+		return identity{testIssuer, subject, subject, "https://idp.example.com/avatar.png", subject + "@example.com"}, nil
+	}
+	httpServer := httptest.NewServer(s)
+	c.PublicURL, _ = url.Parse(httpServer.URL)
+	s.config.PublicURL = c.PublicURL
+	t.Cleanup(func() { httpServer.Close(); s.Close() })
+	return &testGateway{s, httpServer}
+}
+
+func call(t *testing.T, g *testGateway, method, path, token, body string, want int) map[string]any {
+	t.Helper()
+	r, err := http.NewRequest(method, g.http.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	if body != "" {
+		r.Header.Set("Content-Type", "application/json")
+	}
+	response, err := g.http.Client().Do(r)
+	if err != nil {
+		t.Fatal(method, path, err)
+	}
+	defer response.Body.Close()
+	payload, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != want {
+		t.Fatalf("%s %s: want %d, got %d %s", method, path, want, response.StatusCode, payload)
+	}
+	if want == 204 {
+		return nil
+	}
+	var result map[string]any
+	if err := json.Unmarshal(payload, &result); err != nil {
+		t.Fatalf("%s: %v (%s)", path, err, payload)
+	}
+	return result
+}
+
+func register(t *testing.T, g *testGateway, enabled string) {
+	t.Helper()
+	call(t, g, "POST", api+"/admin/apps", "admin", jsonText(map[string]string{
+		"app_id": testApp, "upstream_app_secret": "real-feishu-secret", "status": enabled,
+	}), 201)
+}
+func addConsumer(t *testing.T, g *testGateway, body string, want int) (string, string) {
+	t.Helper()
+	res := call(t, g, "POST", api+"/admin/apps/"+testApp+"/consumers", "admin", body, want)
+	if want != 201 {
+		return "", ""
+	}
+	return res["consumer"].(map[string]any)["consumer_id"].(string), res["app_secret"].(string)
+}
+
+func TestManagementLifecycle(t *testing.T) {
+	g := startTest(t, http.NotFoundHandler(), "")
+	register(t, g, "disabled")
+	plain, _ := os.ReadFile(g.config.Database)
+	if bytes.Contains(plain, []byte("real-feishu-secret")) {
+		t.Fatal("upstream secret persisted in plaintext")
+	}
+	maintainer := call(t, g, "GET", api+"/me", "maintainer", "", 200)["user_id"].(string)
+	developer := call(t, g, "GET", api+"/me", "developer", "", 200)["user_id"].(string)
+	before := call(t, g, "GET", api+"/apps", "other", "", 200)
+	if before["total"] != float64(0) {
+		t.Fatal(before)
+	}
+	addConsumer(t, g, `{"consumer_name":"rollback","event_types":[],"scopes":[],"maintainer_user_ids":["`+newID()+`"]}`, 404)
+	addConsumer(t, g, `{"consumer_name":"invalid","event_types":[],"scopes":[],"allow_websocket_response":null}`, 400)
+	id, _ := addConsumer(t, g, `{"consumer_name":"responder","event_types":[],"scopes":[],"allow_websocket_response":true,"maintainer_user_ids":["`+maintainer+`"]}`, 201)
+	addConsumer(t, g, `{"consumer_name":"second","status":"disabled","event_types":[],"scopes":[],"allow_websocket_response":true}`, 409)
+	ordinary := api + "/apps/" + testApp + "/consumers/" + id
+	admin := api + "/admin/apps/" + testApp + "/consumers/" + id
+	call(t, g, "GET", admin, "maintainer", "", 403)
+	members := call(t, g, "GET", ordinary+"/members", "maintainer", "", 200)
+	if members["data"].([]any)[0].(map[string]any)["email"] != "maintainer@example.com" {
+		t.Fatal(members)
+	}
+	call(t, g, "POST", admin+"/members", "admin", `{"user_id":"`+developer+`","role":"developer"}`, 201)
+	call(t, g, "POST", ordinary+"/members", "developer", `{"user_id":"`+developer+`","role":"maintainer"}`, 403)
+	call(t, g, "PATCH", ordinary, "developer", `{"consumer_name":"new name","chat_ids":null}`, 200)
+	secret := call(t, g, "POST", admin+"/rotate-secret", "admin", "", 200)
+	if len(secret) != 1 || len(secret["app_secret"].(string)) < 32 {
+		t.Fatal("rotation response did not contain exactly one secret")
+	}
+	call(t, g, "DELETE", api+"/admin/apps/"+testApp, "admin", "", 409)
+	call(t, g, "DELETE", admin+"/members/"+developer, "admin", "", 204)
+	call(t, g, "DELETE", admin+"/members/"+developer, "admin", "", 204)
+	call(t, g, "GET", ordinary, "developer", "", 403)
+	call(t, g, "DELETE", admin, "admin", "", 204)
+	call(t, g, "DELETE", api+"/admin/apps/"+testApp, "admin", "", 204)
+	call(t, g, "DELETE", api+"/admin/apps/"+testApp, "admin", "", 204)
+	deleted := call(t, g, "GET", ordinary, "maintainer", "", 200)
+	if deleted["status"] != "deleted" || deleted["deleted_at"] == nil {
+		t.Fatal(deleted)
+	}
+	call(t, g, "POST", admin+"/rotate-secret", "admin", "", 404)
+	call(t, g, "POST", api+"/admin/apps", "admin", `{"app_id":"`+testApp+`","upstream_app_secret":"different"}`, 409)
+}
+
+func TestProxyPreservesWireAndAudits(t *testing.T) {
+	payload := []byte{0, 1, 2, 0xff}
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			writeJSON(w, 200, map[string]any{"code": 0, "tenant_access_token": "upstream-token", "expire": 7200})
+		case "/open-apis/application/v6/applications/" + testApp:
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"app": map[string]any{"app_id": testApp, "scopes": []string{}}}})
+		case "/open-apis/im/v1/messages":
+			data, _ := io.ReadAll(r.Body)
+			if !bytes.Equal(data, payload) || r.Header.Get("Authorization") != "Bearer upstream-token" || r.URL.RawQuery != "receive_id_type=chat_id&x=%2B" {
+				t.Errorf("proxy changed request: %s, %x", r.URL, data)
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("X-Tt-Logid", "feishu-log")
+			w.WriteHeader(206)
+			w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	g := startTest(t, upstream, "")
+	register(t, g, "enabled")
+	id, secret := addConsumer(t, g, `{"consumer_name":"bot","event_types":[],"scopes":["im:message:send_as_bot"]}`, 201)
+	credentials := jsonText(map[string]string{"app_id": testApp, "app_secret": secret})
+	issued := call(t, g, "POST", "/open-apis/auth/v3/tenant_access_token/internal", "", credentials, 200)
+	token := issued["tenant_access_token"].(string)
+	r, _ := http.NewRequest("POST", g.http.URL+"/open-apis/im/v1/messages?receive_id_type=chat_id&x=%2B", bytes.NewReader(payload))
+	r.Header.Set("Authorization", "Bearer "+token)
+	r.Header.Set("Content-Type", "application/octet-stream")
+	r.Header.Set("X-Forwarded-For", "203.0.113.80, 10.0.0.2")
+	r.Header.Set("User-Agent", "test consumer")
+	response, err := g.http.Client().Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(response.Body)
+	response.Body.Close()
+	requestID := response.Header.Get("X-Request-Id")
+	if response.StatusCode != 206 || !bytes.Equal(body, payload) || !validUUID(requestID) {
+		t.Fatalf("response: %d %x", response.StatusCode, body)
+	}
+	call(t, g, "GET", "/open-apis/im/v1/messages", token, "", 403)
+	call(t, g, "POST", "/open-apis/im/v1/foo/../messages", token, "{}", 400)
+	call(t, g, "POST", "/open-apis/auth/v3/app_access_token/internal", token, "{}", 403)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		result := call(t, g, "GET", api+"/admin/requests?request_id="+requestID, "admin", "", 200)
+		if result["total"] == float64(1) {
+			row := result["data"].([]any)[0].(map[string]any)
+			if row["status"] == "completed" {
+				if row["client_ip"] != "203.0.113.80" || row["user_agent"] != "test consumer" || row["upstream_request_id"] != "feishu-log" {
+					t.Fatal(row)
+				}
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("audit did not complete")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	call(t, g, "POST", api+"/admin/apps/"+testApp+"/consumers/"+id+"/rotate-secret", "admin", "", 200)
+	call(t, g, "POST", "/open-apis/im/v1/messages", token, "{}", 401)
+	if got := call(t, g, "POST", "/open-apis/auth/v3/tenant_access_token/internal", "", credentials, 200)["code"]; got == float64(0) {
+		t.Fatal("old secret still works")
+	}
+}
+
+func TestWebSocketFramesAndRevocation(t *testing.T) {
+	upstreamClients := make(chan *websocket.Conn, 2)
+	upstreamFrames := make(chan []byte, 16)
+	done := make(chan struct{})
+	var origin string
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/callback/ws/endpoint":
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"URL": strings.Replace(origin, "http", "ws", 1) + "/mock-ws?device_id=upstream&service_id=1001", "ClientConfig": clientConfig{30, -1, 5, 3}}})
+		case "/mock-ws":
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			upstreamClients <- conn
+			for {
+				_, frame, err := conn.Read(t.Context())
+				if err != nil {
+					return
+				}
+				select {
+				case upstreamFrames <- frame:
+				case <-done:
+					return
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	g := startTest(t, upstream, "")
+	defer close(done)
+	origin = g.config.FeishuURL.String()
+	register(t, g, "enabled")
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	var peer *websocket.Conn
+	select {
+	case peer = <-upstreamClients:
+	case <-ctx.Done():
+		t.Fatal("upstream not connected")
+	}
+	config := `{"consumer_name":"target","event_types":["im.message.receive_v1","card.action.trigger"],"scopes":["im:message.p2p_msg:readonly"],"allow_websocket_response":true}`
+	id, secret := addConsumer(t, g, config, 201)
+	_, observerSecret := addConsumer(t, g, strings.Replace(config, "true", "false", 1), 201)
+	connect := func(secret string) (*websocket.Conn, string) {
+		t.Helper()
+		var endpoint string
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			info := call(t, g, "POST", "/callback/ws/endpoint", "", jsonText(map[string]string{"AppID": testApp, "AppSecret": secret}), 200)
+			if info["code"] == float64(0) {
+				endpoint = info["data"].(map[string]any)["URL"].(string)
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal(info)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		headers := http.Header{"User-Agent": {"botmux-test"}, "X-Forwarded-For": {"2001:db8::11, 10.0.0.1"}}
+		conn, _, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{HTTPHeader: headers})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.CloseNow() })
+		return conn, endpoint
+	}
+	responder, ticket := connect(secret)
+	if _, resp, err := websocket.Dial(ctx, ticket, nil); err == nil || resp == nil || resp.StatusCode != 401 {
+		t.Fatal("ticket could be reused")
+	}
+	observer, _ := connect(observerSecret)
+	read := func(conn *websocket.Conn) []byte {
+		t.Helper()
+		_, body, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	write := func(conn *websocket.Conn, body []byte) {
+		t.Helper()
+		if err := conn.Write(ctx, websocket.MessageBinary, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ping := frame{service: 1001, headers: []header{{"type", "ping"}}}
+	write(observer, ping.bytes())
+	pong, err := decodeFrame(read(observer))
+	if err != nil || pong.get("type") != "pong" {
+		t.Fatal(pong, err)
+	}
+	select {
+	case <-upstreamFrames:
+		t.Fatal("downstream ping forwarded")
+	default:
+	}
+	frameWire, err := base64.StdEncoding.DecodeString("CCkQZRjpByABKg0KBHR5cGUSBWV2ZW50KhYKCm1lc3NhZ2VfaWQSCHdpcmVfMDAxKhUKCHRyYWNlX2lkEgl0cmFjZV8wMDEqCAoDc3VtEgExKggKA3NlcRIBMA==")
+	if err != nil {
+		t.Fatal(err)
+	}
+	event, err := decodeFrame(frameWire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event.payload = []byte(`{"schema":"2.0","header":{"app_id":"` + testApp + `","event_type":"im.message.receive_v1","event_id":"evt"},"event":{"sender":{"sender_type":"user"},"message":{"chat_type":"p2p","chat_id":"oc_test"}}}`)
+	raw := event.bytes()
+	write(peer, raw)
+	if !bytes.Equal(read(responder), raw) || !bytes.Equal(read(observer), raw) {
+		t.Fatal("event frames were changed")
+	}
+	ack := event
+	ack.payload = []byte(`{"code":200}`)
+	ack.headers = append(ack.headers, header{"biz_rt", "-1"})
+	write(observer, ack.bytes())
+	select {
+	case <-upstreamFrames:
+		t.Fatal("standby ACK was forwarded")
+	case <-time.After(40 * time.Millisecond):
+	}
+	write(responder, ack.bytes())
+	select {
+	case wire := <-upstreamFrames:
+		if !bytes.Equal(wire, ack.bytes()) {
+			t.Fatal("ACK changed")
+		}
+	case <-ctx.Done():
+		t.Fatal("ACK did not reach upstream")
+	}
+	if !bytes.Equal(read(observer), ack.bytes()) {
+		t.Fatal("ACK copy changed")
+	}
+	callback := event
+	callback.headers = append([]header(nil), event.headers...)
+	callback.headers[1].value = "wire_callback"
+	callback.payload = []byte(`{"schema":"2.0","header":{"app_id":"` + testApp + `","event_type":"card.action.trigger"},"event":{"context":{"open_chat_id":"oc_test"}}}`)
+	write(peer, callback.bytes())
+	read(responder)
+	read(observer)
+	callback.headers = append(callback.headers, header{"biz_rt", "5"})
+	callback.payload = []byte(jsonText(responsePayload{Code: 200, Data: []byte(`{"toast":{"type":"success","content":"ok"}}`)}))
+	write(responder, callback.bytes())
+	select {
+	case wire := <-upstreamFrames:
+		if !bytes.Equal(wire, callback.bytes()) {
+			t.Fatal("callback response changed")
+		}
+	case <-ctx.Done():
+		t.Fatal("callback response did not reach upstream")
+	}
+	if !bytes.Equal(read(observer), callback.bytes()) {
+		t.Fatal("callback response copy changed")
+	}
+	path := api + "/apps/" + testApp + "/consumers/" + id + "/websockets"
+	detail := call(t, g, "GET", path, "admin", "", 200)
+	meta := detail["connection"].(map[string]any)
+	if meta["client_ip"] != "2001:db8::11" || meta["user_agent"] != "botmux-test" {
+		t.Fatal(meta)
+	}
+	list := call(t, g, "GET", api+"/admin/websockets?consumer_id="+id, "admin", "", 200)
+	if list["total"] != float64(1) {
+		t.Fatal(list)
+	}
+	event.headers[1].value = "wire_late"
+	write(peer, event.bytes())
+	read(responder)
+	read(observer)
+	call(t, g, "PATCH", api+"/admin/apps/"+testApp, "admin", `{"status":"disabled"}`, 200)
+	if _, _, err := responder.Read(ctx); err == nil {
+		t.Fatal("socket survived app disable")
+	}
+	call(t, g, "GET", path, "admin", "", 200)
+}
+
+func TestRestartMarksUnfinishedAuditsUnknown(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "persistent.db")
+	s, err := openStore(path, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openStore(path, make([]byte, 32)); err == nil {
+		t.Fatal("database can be opened by two gateway instances")
+	}
+	id := newID()
+	if _, err := s.Exec("INSERT INTO request_audit(id,ts,data) VALUES(?,?,?)", id, time.Now().UnixNano(), `{"status":"pending"}`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	reopened, err := openStore(path, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	var state string
+	if err := reopened.QueryRow("SELECT json_extract(data,'$.status') FROM request_audit WHERE id=?", id).Scan(&state); err != nil || state != "unknown" {
+		t.Fatal(fmt.Sprint(state, err))
+	}
+}
+
+func TestFieldPermissionAndConcurrentRevocation(t *testing.T) {
+	var exposeEmployeeID atomic.Bool
+	var blockScopeRead atomic.Bool
+	var businessRequests atomic.Int64
+	scopeRead := make(chan struct{}, 1)
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			writeJSON(w, 200, map[string]any{"code": 0, "tenant_access_token": "upstream-token", "expire": 7200})
+		case "/open-apis/application/v6/applications/" + testApp:
+			// The profile refresh does not need to enter this test barrier.
+			if blockScopeRead.Load() {
+				select {
+				case scopeRead <- struct{}{}:
+				default:
+				}
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			scopes := []map[string]any{}
+			if exposeEmployeeID.Load() {
+				scopes = append(scopes, map[string]any{"scope": employeeID, "token_types": []string{"tenant"}})
+			}
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"app": map[string]any{"app_id": testApp, "scopes": scopes}}})
+		case "/open-apis/im/v1/messages":
+			businessRequests.Add(1)
+			writeJSON(w, 200, map[string]int{"code": 0})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	g := startTest(t, upstream, "")
+	register(t, g, "enabled")
+	id, secret := addConsumer(t, g, `{"consumer_name":"bot","event_types":[],"scopes":["im:message:send_as_bot"]}`, 201)
+	token := call(t, g, "POST", "/open-apis/auth/v3/tenant_access_token/internal", "", jsonText(map[string]string{"app_id": testApp, "app_secret": secret}), 200)["tenant_access_token"].(string)
+
+	exposeEmployeeID.Store(true)
+	call(t, g, "POST", "/open-apis/im/v1/messages", token, "{}", 403)
+	if businessRequests.Load() != 0 {
+		t.Fatal("request exposed upstream-only field permissions")
+	}
+	exposeEmployeeID.Store(false)
+	blockScopeRead.Store(true)
+	request, err := http.NewRequestWithContext(t.Context(), "POST", g.http.URL+"/open-apis/im/v1/messages", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	result := make(chan int, 1)
+	go func() {
+		response, err := g.http.Client().Do(request)
+		if err != nil {
+			result <- 0
+			return
+		}
+		defer response.Body.Close()
+		result <- response.StatusCode
+	}()
+	select {
+	case <-scopeRead:
+	case <-time.After(2 * time.Second):
+		t.Fatal("permission read did not start")
+	}
+	call(t, g, "PATCH", api+"/admin/apps/"+testApp+"/consumers/"+id, "admin", `{"scopes":[]}`, 200)
+	close(release)
+	select {
+	case status := <-result:
+		if status != 403 || businessRequests.Load() != 0 {
+			t.Fatalf("revoked request forwarded: %d", status)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("request did not complete")
+	}
+}

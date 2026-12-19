@@ -1,0 +1,134 @@
+package gateway
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/mail"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+	"golang.org/x/oauth2"
+)
+
+type identity struct {
+	Issuer, Subject          string
+	Nickname, Picture, Email string
+}
+type user struct {
+	ID       string `json:"user_id"`
+	Nickname string `json:"nickname,omitempty"`
+	Picture  string `json:"picture,omitempty"`
+	Email    string `json:"email,omitempty"`
+	Admin    bool   `json:"is_global_admin"`
+}
+
+func oidcVerifier(provider *oidc.Provider, audience string, client *http.Client) func(*http.Request, bool) (identity, error) {
+	verificationClient := *client
+	verificationClient.Timeout = 8 * time.Second
+	verifier := provider.VerifierContext(oidc.ClientContext(context.Background(), &verificationClient), &oidc.Config{ClientID: audience})
+	type claims struct {
+		Nickname  string `json:"nickname"`
+		Picture   string `json:"picture"`
+		Email     string `json:"email"`
+		Type      string `json:"typ"`
+		NotBefore int64  `json:"nbf"`
+	}
+	return func(r *http.Request, profile bool) (identity, error) {
+		raw := bearer(r)
+		if raw == "" {
+			return identity{}, errUnauthenticated
+		}
+		ctx, cancel := context.WithTimeout(oidc.ClientContext(r.Context(), client), 8*time.Second)
+		defer cancel()
+		token, err := verifier.Verify(ctx, raw)
+		if err != nil || token.Subject == "" {
+			return identity{}, errUnauthenticated
+		}
+		var c claims
+		if err := token.Claims(&c); err != nil {
+			return identity{}, errUnauthenticated
+		}
+		first, _, _ := strings.Cut(raw, ".")
+		body, err := base64.RawURLEncoding.DecodeString(first)
+		var header struct {
+			Type string `json:"typ"`
+		}
+		if err != nil || json.Unmarshal(body, &header) != nil {
+			return identity{}, errUnauthenticated
+		}
+		isAccessToken := strings.EqualFold(header.Type, "at+jwt") || strings.EqualFold(header.Type, "application/at+jwt") || strings.EqualFold(c.Type, "Bearer")
+		if !isAccessToken || c.NotBefore > time.Now().Unix() {
+			return identity{}, errUnauthenticated
+		}
+		id := identity{token.Issuer, token.Subject, c.Nickname, c.Picture, c.Email}
+		if profile {
+			info, err := provider.UserInfo(ctx, oauth2.StaticTokenSource(&oauth2.Token{AccessToken: raw, TokenType: "Bearer"}))
+			if err == nil {
+				if info.Subject != token.Subject {
+					return identity{}, errUnauthenticated
+				}
+				var fresh claims
+				if err := info.Claims(&fresh); err == nil {
+					id.Nickname, id.Picture, id.Email = fresh.Nickname, fresh.Picture, fresh.Email
+				}
+			}
+		}
+		return id, nil
+	}
+}
+
+func (s *Server) isAdmin(issuer, subject string) bool {
+	for _, admin := range s.config.Admins {
+		if admin.Issuer == issuer && admin.Subject == subject {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) authenticate(r *http.Request, profile bool) (user, error) {
+	id, err := s.verify(r, profile)
+	if err != nil {
+		return user{}, err
+	}
+	u := user{Admin: s.isAdmin(id.Issuer, id.Subject)}
+	ctx := r.Context()
+	if !profile {
+		err = s.db.QueryRowContext(ctx, `SELECT id,nickname,picture,email FROM users WHERE issuer=? AND subject=?`, id.Issuer, id.Subject).Scan(&u.ID, &u.Nickname, &u.Picture, &u.Email)
+		if err == nil {
+			return u, nil
+		}
+		if err != sql.ErrNoRows {
+			return u, err
+		}
+		id, err = s.verify(r, true)
+		if err != nil {
+			return u, err
+		}
+	}
+	if id.Picture != "" {
+		if pic, err := url.Parse(id.Picture); err != nil || pic.Host == "" || (pic.Scheme != "https" && pic.Scheme != "http") {
+			id.Picture = ""
+		}
+	}
+	if id.Email != "" {
+		if addr, err := mail.ParseAddress(id.Email); err != nil || addr.Address != id.Email {
+			id.Email = ""
+		}
+	}
+	stmt := `INSERT INTO users(id,issuer,subject,nickname,picture,email) VALUES(?,?,?,?,?,?)
+	ON CONFLICT(issuer,subject) DO UPDATE SET nickname=excluded.nickname,picture=excluded.picture,email=excluded.email
+	RETURNING id,nickname,picture,email`
+	if !profile {
+		stmt = `INSERT INTO users(id,issuer,subject,nickname,picture,email) VALUES(?,?,?,?,?,?)
+		ON CONFLICT(issuer,subject) DO UPDATE SET subject=excluded.subject
+		RETURNING id,nickname,picture,email`
+	}
+	err = s.db.QueryRowContext(ctx, stmt, newID(), id.Issuer, id.Subject, id.Nickname, id.Picture, id.Email).Scan(&u.ID, &u.Nickname, &u.Picture, &u.Email)
+	return u, err
+}

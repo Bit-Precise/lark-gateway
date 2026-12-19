@@ -1,0 +1,1256 @@
+import { useEffect, useState, type FormEvent, type ReactNode } from "react"
+import {
+  ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
+  CircleAlert,
+  Plus,
+  RefreshCw,
+} from "lucide-react"
+import { Alert, AlertDescription } from "@/components/ui/alert"
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import { Field, FieldLabel } from "@/components/ui/field"
+import { Input } from "@/components/ui/input"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import { Skeleton } from "@/components/ui/skeleton"
+import { Switch } from "@/components/ui/switch"
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table"
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Textarea } from "@/components/ui/textarea"
+import {
+  list,
+  pageURL,
+  type API,
+  type App,
+  type Audit,
+  type Consumer,
+  type Member,
+  type Page,
+  type Profile,
+  type Socket,
+  type User,
+} from "@/lib/api"
+
+function useData<T>(api: API, url: string | undefined, revision: number) {
+  const [result, setResult] = useState<{
+    url: string
+    revision: number
+    value?: T
+    error?: string
+  }>()
+  useEffect(() => {
+    if (!url) return
+    const controller = new AbortController()
+    api<T>(url, "GET", undefined, controller.signal)
+      .then((value) => {
+        if (!controller.signal.aborted) setResult({ url, revision, value })
+      })
+      .catch((error: Error) => {
+        if (!controller.signal.aborted)
+          setResult({ url, revision, error: error.message })
+      })
+    return () => controller.abort()
+  }, [api, url, revision])
+  return url && result?.url === url && result.revision === revision
+    ? result
+    : undefined
+}
+
+function ErrorAlert({ message }: { message: string }) {
+  return (
+    <Alert variant="destructive">
+      <CircleAlert />
+      <AlertDescription>{message}</AlertDescription>
+    </Alert>
+  )
+}
+
+function Status({ value }: { value: string }) {
+  const labels: Record<string, string> = {
+    enabled: "启用",
+    disabled: "停用",
+    deleted: "已删除",
+    connected: "已连接",
+    connecting: "连接中",
+    disconnected: "离线",
+    maintainer: "维护者",
+    developer: "开发者",
+  }
+  return (
+    <Badge
+      variant={
+        ["enabled", "connected", "maintainer"].includes(value)
+          ? "default"
+          : "secondary"
+      }
+    >
+      {labels[value] ?? value}
+    </Badge>
+  )
+}
+
+function Person({ person }: { person: Profile }) {
+  return (
+    <div className="flex items-center gap-3">
+      <Avatar>
+        <AvatarImage src={person.picture} referrerPolicy="no-referrer" />
+        <AvatarFallback>{person.nickname?.slice(0, 1) ?? "U"}</AvatarFallback>
+      </Avatar>
+      <div>
+        <div className="font-medium">
+          {person.nickname ?? person.email ?? person.user_id}
+        </div>
+        <div className="text-xs text-muted-foreground">
+          {person.email ?? person.user_id}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+type Column<T> = { title: string; render: (item: T) => ReactNode }
+function Collection<T>({
+  api,
+  path,
+  revision,
+  columns,
+  rowKey,
+  filters,
+}: {
+  api: API
+  path: string
+  revision: number
+  columns: Column<T>[]
+  rowKey: (row: T) => string
+  filters?: Record<string, string>
+}) {
+  const [page, setPage] = useState(1)
+  const result = useData<Page<T>>(api, pageURL(path, page, filters), revision)
+  const value = result?.value
+  const pages = value
+    ? Math.max(1, Math.ceil(value.total / value.page_size))
+    : 1
+  function jump(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const target = Number(new FormData(event.currentTarget).get("page"))
+    if (Number.isInteger(target) && target >= 1 && target <= pages)
+      setPage(target)
+  }
+  return (
+    <div className="space-y-3">
+      {result?.error && <ErrorAlert message={result.error} />}
+      <div className="rounded-md border">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              {columns.map((column) => (
+                <TableHead key={column.title}>{column.title}</TableHead>
+              ))}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {value?.data.map((row) => (
+              <TableRow key={rowKey(row)}>
+                {columns.map((column) => (
+                  <TableCell key={column.title}>{column.render(row)}</TableCell>
+                ))}
+              </TableRow>
+            ))}
+            {!value && !result?.error && (
+              <TableRow>
+                <TableCell colSpan={columns.length}>
+                  <Skeleton className="h-9 w-full" />
+                </TableCell>
+              </TableRow>
+            )}
+            {value?.data.length === 0 && (
+              <TableRow>
+                <TableCell
+                  colSpan={columns.length}
+                  className="h-24 text-center text-muted-foreground"
+                >
+                  暂无记录
+                </TableCell>
+              </TableRow>
+            )}
+          </TableBody>
+        </Table>
+      </div>
+      {value && (
+        <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-muted-foreground">
+          <span>
+            共 {value.total} 条 · 第 {value.page} / {pages} 页
+          </span>
+          <form onSubmit={jump} className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-sm"
+              disabled={page <= 1}
+              onClick={() => setPage(page - 1)}
+              aria-label="上一页"
+            >
+              <ChevronLeft />
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-sm"
+              disabled={page >= pages}
+              onClick={() => setPage(page + 1)}
+              aria-label="下一页"
+            >
+              <ChevronRight />
+            </Button>
+            <Input
+              key={page}
+              type="number"
+              name="page"
+              min="1"
+              max={pages}
+              defaultValue={page}
+              className="w-20"
+              aria-label="页码"
+            />
+            <Button type="submit" variant="outline" size="sm">
+              跳转
+            </Button>
+          </form>
+        </div>
+      )}
+    </div>
+  )
+}
+
+type Editor = {
+  title: string
+  description?: string
+  fields?: ReactNode
+  button?: string
+  destructive?: boolean
+  run: (data: FormData) => Promise<{ app_secret?: string } | undefined>
+}
+
+function EditDialog({
+  editor,
+  onClose,
+  updated,
+}: {
+  editor: Editor
+  onClose: () => void
+  updated: () => void
+}) {
+  const [error, setError] = useState("")
+  const [saving, setSaving] = useState(false)
+  const [secret, setSecret] = useState("")
+  const [copied, setCopied] = useState(false)
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
+    setSaving(true)
+    setError("")
+    try {
+      const result = await editor.run(data)
+      updated()
+      if (result?.app_secret) setSecret(result.app_secret)
+      else onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "操作失败")
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !saving) onClose()
+      }}
+    >
+      <DialogContent className="max-h-[90svh] overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle>
+            {secret ? "消费者 App Secret" : editor.title}
+          </DialogTitle>
+          <DialogDescription>
+            {secret
+              ? "请现在复制并安全保存。关闭后可通过轮换生成新凭据。"
+              : (editor.description ?? "填写后提交。")}
+          </DialogDescription>
+        </DialogHeader>
+        {secret ? (
+          <div className="space-y-3">
+            <Input
+              readOnly
+              value={secret}
+              aria-label="App Secret"
+              className="font-mono"
+            />
+            <DialogFooter>
+              <Button variant="outline" onClick={onClose}>
+                关闭
+              </Button>
+              <Button
+                onClick={() =>
+                  void navigator.clipboard
+                    .writeText(secret)
+                    .then(() => setCopied(true))
+                    .catch(() => setError("复制失败，请手动复制"))
+                }
+              >
+                {copied ? "已复制" : "复制"}
+              </Button>
+            </DialogFooter>
+            {error && <ErrorAlert message={error} />}
+          </div>
+        ) : (
+          <form className="space-y-4" onSubmit={save}>
+            {editor.fields}
+            {error && <ErrorAlert message={error} />}
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={saving}
+                onClick={onClose}
+              >
+                取消
+              </Button>
+              <Button
+                type="submit"
+                variant={editor.destructive ? "destructive" : "default"}
+                disabled={saving}
+              >
+                {saving ? "提交中…" : (editor.button ?? "保存")}
+              </Button>
+            </DialogFooter>
+          </form>
+        )}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function TextField({
+  name,
+  label,
+  value,
+  required,
+  type = "text",
+  multiline,
+}: {
+  name: string
+  label: string
+  value?: string
+  required?: boolean
+  type?: string
+  multiline?: boolean
+}) {
+  const id = "field-" + name
+  return (
+    <Field>
+      <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      {multiline ? (
+        <Textarea id={id} name={name} defaultValue={value} rows={3} />
+      ) : (
+        <Input
+          id={id}
+          name={name}
+          defaultValue={value}
+          required={required}
+          type={type}
+        />
+      )}
+    </Field>
+  )
+}
+function Options({
+  name,
+  label,
+  value,
+  options,
+}: {
+  name: string
+  label: string
+  value: string
+  options: [string, string][]
+}) {
+  const id = "field-" + name
+  return (
+    <Field>
+      <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      <Select name={name} defaultValue={value}>
+        <SelectTrigger id={id}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {options.map(([key, text]) => (
+            <SelectItem key={key} value={key}>
+              {text}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </Field>
+  )
+}
+
+function statusField(value = "enabled") {
+  return (
+    <Options
+      name="status"
+      label="状态"
+      value={value}
+      options={[
+        ["enabled", "启用"],
+        ["disabled", "停用"],
+      ]}
+    />
+  )
+}
+function roleField(value = "developer") {
+  return (
+    <Options
+      name="role"
+      label="角色"
+      value={value}
+      options={[
+        ["maintainer", "维护者"],
+        ["developer", "开发者"],
+      ]}
+    />
+  )
+}
+const date = (value?: string | number | null) =>
+  typeof value === "string" ? new Date(value).toLocaleString() : "—"
+
+function SocketCard({ socket }: { socket: Socket }) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center justify-between">
+          WebSocket <Status value={socket.state} />
+        </CardTitle>
+      </CardHeader>
+      <CardContent>
+        <dl className="grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-3">
+          {[
+            ["连接 ID", socket.connection?.connection_id],
+            ["客户端 IP", socket.connection?.client_ip],
+            ["User-Agent", socket.connection?.user_agent],
+            ["建立时间", date(socket.connection?.connected_at)],
+            ["最近心跳", date(socket.connection?.last_ping_at)],
+            ["最近断开", date(socket.last_disconnected_at)],
+          ].map(([key, value]) => (
+            <div key={key}>
+              <dt className="text-muted-foreground">{key}</dt>
+              <dd className="break-all">{value || "—"}</dd>
+            </div>
+          ))}
+        </dl>
+      </CardContent>
+    </Card>
+  )
+}
+
+function SearchTable<T>({
+  api,
+  path,
+  revision,
+  fields,
+  columns,
+  rowKey,
+  fixed,
+}: {
+  api: API
+  path: string
+  revision: number
+  fields: [string, string][]
+  columns: Column<T>[]
+  rowKey: (t: T) => string
+  fixed?: Record<string, string>
+}) {
+  const [filters, setFilters] = useState<Record<string, string>>({})
+  return (
+    <div className="space-y-4">
+      <form
+        className="flex flex-wrap items-end gap-3"
+        onSubmit={(event) => {
+          event.preventDefault()
+          setFilters(
+            Object.fromEntries(
+              [...new FormData(event.currentTarget)].map(([key, value]) => [
+                key,
+                String(value),
+              ])
+            )
+          )
+        }}
+      >
+        {fields.map(([field, label]) => (
+          <div className="w-44" key={field}>
+            <TextField name={field} label={label} />
+          </div>
+        ))}
+        <Button type="submit" variant="outline">
+          筛选
+        </Button>
+      </form>
+      <Collection
+        key={JSON.stringify(filters)}
+        api={api}
+        path={path}
+        revision={revision}
+        filters={{ ...filters, ...fixed }}
+        columns={columns}
+        rowKey={rowKey}
+      />
+    </div>
+  )
+}
+
+function Audits({
+  api,
+  path,
+  events,
+  revision,
+  crossApp,
+  appID,
+}: {
+  api: API
+  path: string
+  events: boolean
+  revision: number
+  crossApp: boolean
+  appID?: string
+}) {
+  const type = events ? "event" : "request"
+  const fields: [string, string][] = [
+    ...(crossApp && !appID ? [["app_id", "应用 ID"] as const] : []),
+    ["consumer_id", "消费者 ID"],
+    ["from", "起始时间 (RFC3339)"],
+    ["to", "截止时间 (RFC3339)"],
+  ].map(([a, b]) => [a, b])
+  if (events)
+    fields.push(
+      ["event_type", "事件类型"],
+      ["delivery_id", "投递 ID"],
+      ["stage", "处理环节"]
+    )
+  else
+    fields.push(
+      ["request_id", "请求 ID"],
+      ["method", "HTTP 方法"],
+      ["path_template", "路径模板"],
+      ["authorization", "鉴权结果"]
+    )
+  return (
+    <SearchTable<Audit>
+      api={api}
+      path={path}
+      revision={revision}
+      fields={fields}
+      fixed={appID && crossApp ? { app_id: appID } : undefined}
+      rowKey={(row) => String(row[events ? "audit_id" : "request_id"])}
+      columns={[
+        {
+          title: "时间",
+          render: (row) => date(row[events ? "occurred_at" : "started_at"]),
+        },
+        {
+          title: events ? "事件" : "请求",
+          render: (row) =>
+            events
+              ? row.event_type
+              : `${row.method} ${row.path_template ?? ""}`,
+        },
+        {
+          title: "结果",
+          render: (row) => (
+            <Status value={String(row[events ? "result" : "status"])} />
+          ),
+        },
+        {
+          title: "应用 / 消费者",
+          render: (row) => (
+            <div className="text-xs">
+              <div>{row.app_id}</div>
+              <div className="text-muted-foreground">
+                {row.consumer_id ?? "—"}
+              </div>
+            </div>
+          ),
+        },
+        {
+          title: "详情",
+          render: (row) => (
+            <details>
+              <summary className="cursor-pointer text-sm underline underline-offset-4">
+                查看
+              </summary>
+              <pre className="max-w-96 overflow-auto text-xs whitespace-pre-wrap">
+                {JSON.stringify({ type, ...row }, null, 2)}
+              </pre>
+            </details>
+          ),
+        },
+      ]}
+    />
+  )
+}
+
+export function Console({ api, profile }: { api: API; profile: User }) {
+  const [tab, setTab] = useState("apps")
+  const [app, setApp] = useState<App>()
+  const [selected, setSelected] = useState<Consumer>()
+  const [section, setSection] = useState("consumers")
+  const [revision, setRevision] = useState(0)
+  const [editor, setEditor] = useState<Editor>()
+  const refresh = () => setRevision((value) => value + 1)
+  const admin = profile.is_global_admin
+  const base = admin ? "/admin/apps" : "/apps"
+  const appPath = app ? base + "/" + app.app_id : undefined
+  const consumerPath =
+    appPath && selected
+      ? appPath + "/consumers/" + selected.consumer_id
+      : undefined
+  const currentApp = useData<App>(api, appPath, revision)?.value ?? app
+  const currentConsumer =
+    useData<Consumer>(api, consumerPath, revision)?.value ?? selected
+  const socketPath =
+    app && selected
+      ? "/apps/" +
+        app.app_id +
+        "/consumers/" +
+        selected.consumer_id +
+        "/websockets"
+      : undefined
+  const socket = useData<Socket>(api, socketPath, revision)
+  const [membership, setMembership] = useState<{
+    path: string
+    revision: number
+    role?: Member["role"]
+  }>()
+  useEffect(() => {
+    if (!consumerPath || admin) return
+    const controller = new AbortController()
+    const path = consumerPath
+    async function ownRole() {
+      for (let page = 1; !controller.signal.aborted; page++) {
+        const result = await api<Page<Member>>(
+          path + "/members?page=" + page + "&page_size=100",
+          "GET",
+          undefined,
+          controller.signal
+        )
+        const own = result.data.find(
+          (member) => member.user_id === profile.user_id
+        )
+        if (own || page * result.page_size >= result.total) {
+          if (!controller.signal.aborted)
+            setMembership({ path, revision, role: own?.role })
+          return
+        }
+      }
+    }
+    void ownRole().catch(() => {
+      /* The members table reports request errors. */
+    })
+    return () => controller.abort()
+  }, [admin, api, consumerPath, profile.user_id, revision])
+  const canManageMembers =
+    admin ||
+    (membership?.path === consumerPath &&
+      membership?.revision === revision &&
+      membership.role === "maintainer")
+  const selectApp = (entry: App) => {
+    setApp(entry)
+    setSelected(undefined)
+    setSection("consumers")
+  }
+  const confirm = (title: string, description: string, run: Editor["run"]) =>
+    setEditor({ title, description, button: "确认", destructive: true, run })
+
+  function appEditor(edit?: App) {
+    setEditor({
+      title: edit ? "修改飞书应用" : "注册飞书应用",
+      fields: (
+        <>
+          {!edit && <TextField name="app_id" label="飞书 App ID" required />}
+          <TextField
+            name="secret"
+            label={edit ? "上游 App Secret（可选）" : "上游 App Secret"}
+            type="password"
+            required={!edit}
+          />
+          {statusField(edit?.status)}
+        </>
+      ),
+      run: async (data) => {
+        const payload: Record<string, string> = {
+          status: String(data.get("status")),
+        }
+        const secret = String(data.get("secret") ?? "")
+        if (secret) payload.upstream_app_secret = secret
+        if (!edit) payload.app_id = String(data.get("app_id"))
+        await api(
+          edit ? base + "/" + edit.app_id : base,
+          edit ? "PATCH" : "POST",
+          payload
+        )
+        return undefined
+      },
+    })
+  }
+
+  function consumerEditor(edit?: Consumer) {
+    setEditor({
+      title: edit ? "修改消费者" : "创建消费者",
+      fields: (
+        <>
+          <TextField
+            name="name"
+            label="消费者名称"
+            value={edit?.consumer_name}
+            required
+          />
+          {statusField(edit?.status)}
+          <TextField
+            name="scopes"
+            label="飞书 scopes（每行一项）"
+            value={edit?.scopes.join("\n")}
+            multiline
+          />
+          <TextField
+            name="events"
+            label="事件类型（每行一项）"
+            value={edit?.event_types.join("\n")}
+            multiline
+          />
+          <TextField
+            name="chats"
+            label="限定会话 ID（每行一项）"
+            value={edit?.chat_ids?.join("\n")}
+            multiline
+          />
+          <Field orientation="horizontal">
+            <Switch
+              name="restrictChats"
+              defaultChecked={edit?.chat_ids !== undefined}
+              id="restrictChats"
+            />
+            <FieldLabel htmlFor="restrictChats">启用会话限制</FieldLabel>
+          </Field>
+          <Field orientation="horizontal">
+            <Switch
+              name="respond"
+              defaultChecked={edit?.allow_websocket_response}
+              id="respond"
+            />
+            <FieldLabel htmlFor="respond">允许 WebSocket 回包</FieldLabel>
+          </Field>
+          {!edit && (
+            <TextField
+              name="maintainers"
+              label="初始维护者 UUID（可选，每行一项）"
+              multiline
+            />
+          )}
+        </>
+      ),
+      run: async (data) => {
+        const payload: Record<string, unknown> = {
+          consumer_name: data.get("name"),
+          status: data.get("status"),
+          scopes: list(data.get("scopes")),
+          event_types: list(data.get("events")),
+          allow_websocket_response: data.get("respond") === "on",
+        }
+        if (data.get("restrictChats") === "on")
+          payload.chat_ids = list(data.get("chats"))
+        else if (edit) payload.chat_ids = null
+        const maintainers = list(data.get("maintainers"))
+        if (!edit && maintainers.length)
+          payload.maintainer_user_ids = maintainers
+        if (!edit)
+          return api<{ app_secret: string }>(
+            appPath + "/consumers",
+            "POST",
+            payload
+          )
+        await api(consumerPath!, "PATCH", payload)
+        return undefined
+      },
+    })
+  }
+
+  function memberEditor(edit?: Member) {
+    setEditor({
+      title: edit ? "修改成员角色" : "添加成员",
+      fields: (
+        <>
+          {!edit && <TextField name="user_id" label="用户 UUID" required />}
+          {roleField(edit?.role)}
+        </>
+      ),
+      run: async (data) => {
+        const payload: Record<string, unknown> = { role: data.get("role") }
+        if (!edit) payload.user_id = data.get("user_id")
+        await api(
+          consumerPath + "/members" + (edit ? "/" + edit.user_id : ""),
+          edit ? "PATCH" : "POST",
+          payload
+        )
+        return undefined
+      },
+    })
+  }
+
+  const actions = (right: ReactNode) => (
+    <div className="flex flex-wrap items-center gap-2">{right}</div>
+  )
+  return (
+    <main className="mx-auto max-w-7xl space-y-5 p-4 sm:p-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Tabs value={tab} onValueChange={setTab}>
+          <TabsList>
+            <TabsTrigger value="apps">飞书应用</TabsTrigger>
+            {admin && (
+              <>
+                <TabsTrigger value="sockets">连接</TabsTrigger>
+                <TabsTrigger value="events">事件审计</TabsTrigger>
+                <TabsTrigger value="requests">请求审计</TabsTrigger>
+                <TabsTrigger value="users">用户</TabsTrigger>
+              </>
+            )}
+          </TabsList>
+        </Tabs>
+        <Button variant="outline" size="sm" onClick={refresh}>
+          <RefreshCw /> 刷新
+        </Button>
+      </div>
+
+      {tab === "apps" && !app && (
+        <>
+          <div className="flex items-center justify-between">
+            <h1 className="text-xl font-semibold">飞书应用</h1>
+            {admin && (
+              <Button onClick={() => appEditor()}>
+                <Plus /> 注册应用
+              </Button>
+            )}
+          </div>
+          <Collection<App>
+            api={api}
+            path={base}
+            revision={revision}
+            rowKey={(a) => a.app_id}
+            columns={[
+              {
+                title: "应用",
+                render: (a) => (
+                  <Button
+                    variant="link"
+                    className="px-0"
+                    onClick={() => selectApp(a)}
+                  >
+                    <Avatar>
+                      <AvatarImage
+                        src={a.avatar_url}
+                        referrerPolicy="no-referrer"
+                      />
+                      <AvatarFallback>飞</AvatarFallback>
+                    </Avatar>
+                    {a.app_name ?? a.app_id}
+                  </Button>
+                ),
+              },
+              { title: "App ID", render: (a) => <code>{a.app_id}</code> },
+              { title: "状态", render: (a) => <Status value={a.status} /> },
+              {
+                title: "上游连接",
+                render: (a) => <Status value={a.upstream_state} />,
+              },
+            ]}
+          />
+        </>
+      )}
+
+      {tab === "apps" && app && !selected && currentApp && (
+        <>
+          <Button variant="ghost" size="sm" onClick={() => setApp(undefined)}>
+            <ArrowLeft /> 飞书应用
+          </Button>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h1 className="text-xl font-semibold">
+                {currentApp.app_name ?? currentApp.app_id}
+              </h1>
+              <p className="text-sm text-muted-foreground">
+                {currentApp.app_id}
+              </p>
+            </div>
+            {actions(
+              <>
+                <Status value={currentApp.upstream_state} />
+                {admin && (
+                  <>
+                    <Button
+                      variant="outline"
+                      onClick={() => appEditor(currentApp)}
+                    >
+                      修改应用
+                    </Button>
+                    <Button
+                      variant="destructive"
+                      onClick={() =>
+                        confirm(
+                          "软删除应用",
+                          "应用下的消费者需要先软删除。",
+                          async () => {
+                            await api(appPath!, "DELETE")
+                            setApp(undefined)
+                            return undefined
+                          }
+                        )
+                      }
+                    >
+                      删除应用
+                    </Button>
+                  </>
+                )}
+              </>
+            )}
+          </div>
+          <Tabs value={section} onValueChange={setSection}>
+            <TabsList>
+              <TabsTrigger value="consumers">消费者</TabsTrigger>
+              <TabsTrigger value="events">事件审计</TabsTrigger>
+              <TabsTrigger value="requests">请求审计</TabsTrigger>
+            </TabsList>
+          </Tabs>
+          {section === "consumers" && (
+            <>
+              {admin && (
+                <Button onClick={() => consumerEditor()}>
+                  <Plus /> 创建消费者
+                </Button>
+              )}
+              <Collection<Consumer>
+                key={appPath}
+                api={api}
+                path={appPath + "/consumers"}
+                revision={revision}
+                rowKey={(c) => c.consumer_id}
+                columns={[
+                  {
+                    title: "消费者",
+                    render: (c) => (
+                      <Button
+                        variant="link"
+                        className="px-0"
+                        onClick={() => setSelected(c)}
+                      >
+                        {c.consumer_name}
+                      </Button>
+                    ),
+                  },
+                  { title: "状态", render: (c) => <Status value={c.status} /> },
+                  {
+                    title: "WebSocket 回包",
+                    render: (c) =>
+                      c.allow_websocket_response ? "允许" : "关闭",
+                  },
+                  {
+                    title: "消费者 UUID",
+                    render: (c) => <code>{c.consumer_id}</code>,
+                  },
+                ]}
+              />
+            </>
+          )}
+          {section === "events" && (
+            <Audits
+              key={app.app_id + "events"}
+              api={api}
+              path={admin ? "/admin/events" : "/apps/" + app.app_id + "/events"}
+              events
+              revision={revision}
+              crossApp={admin}
+              appID={app.app_id}
+            />
+          )}
+          {section === "requests" && (
+            <Audits
+              key={app.app_id + "requests"}
+              api={api}
+              path={
+                admin ? "/admin/requests" : "/apps/" + app.app_id + "/openapi"
+              }
+              events={false}
+              revision={revision}
+              crossApp={admin}
+              appID={app.app_id}
+            />
+          )}
+        </>
+      )}
+
+      {tab === "apps" && currentConsumer && selected && (
+        <>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setSelected(undefined)}
+          >
+            <ArrowLeft /> 消费者
+          </Button>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h1 className="text-xl font-semibold">
+                {currentConsumer.consumer_name}
+              </h1>
+              <p className="text-sm text-muted-foreground">
+                {currentConsumer.consumer_id}
+              </p>
+            </div>
+            {actions(
+              <>
+                <Status value={currentConsumer.status} />
+                <Button
+                  variant="outline"
+                  onClick={() => consumerEditor(currentConsumer)}
+                >
+                  修改配置
+                </Button>
+                <Button
+                  variant="outline"
+                  onClick={() =>
+                    confirm(
+                      "轮换 App Secret",
+                      "新凭据签发后，旧凭据及连接立即失效。",
+                      async () =>
+                        api<{ app_secret: string }>(
+                          consumerPath + "/rotate-secret",
+                          "POST"
+                        )
+                    )
+                  }
+                >
+                  轮换 Secret
+                </Button>
+                <Button
+                  variant="destructive"
+                  onClick={() =>
+                    confirm(
+                      "软删除消费者",
+                      "删除会撤销该消费者的凭据并关闭连接。",
+                      async () => {
+                        await api(consumerPath!, "DELETE")
+                        setSelected(undefined)
+                        return undefined
+                      }
+                    )
+                  }
+                >
+                  删除消费者
+                </Button>
+              </>
+            )}
+          </div>
+          {socket?.error && <ErrorAlert message={socket.error} />}
+          {socket?.value && <SocketCard socket={socket.value} />}
+          <Card>
+            <CardHeader>
+              <CardTitle>订阅和权限</CardTitle>
+            </CardHeader>
+            <CardContent className="grid gap-4 text-sm sm:grid-cols-3">
+              <div>
+                <div className="text-muted-foreground">事件类型</div>
+                <div>{currentConsumer.event_types.join("、") || "—"}</div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">飞书 scopes</div>
+                <div className="break-all">
+                  {currentConsumer.scopes.join("、") || "—"}
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">WebSocket 回包</div>
+                <div>
+                  {currentConsumer.allow_websocket_response ? "允许" : "关闭"}
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+          <div className="flex items-center justify-between">
+            <h2 className="font-semibold">成员</h2>
+            {canManageMembers && (
+              <Button size="sm" onClick={() => memberEditor()}>
+                <Plus /> 添加成员
+              </Button>
+            )}
+          </div>
+          <Collection<Member>
+            key={consumerPath}
+            api={api}
+            path={consumerPath + "/members"}
+            revision={revision}
+            rowKey={(member) => member.user_id}
+            columns={[
+              { title: "成员", render: (member) => <Person person={member} /> },
+              {
+                title: "角色",
+                render: (member) => <Status value={member.role} />,
+              },
+              {
+                title: "用户 UUID",
+                render: (member) => <code>{member.user_id}</code>,
+              },
+              ...(canManageMembers
+                ? [
+                    {
+                      title: "操作",
+                      render: (member: Member) =>
+                        actions(
+                          <>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => memberEditor(member)}
+                            >
+                              修改角色
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() =>
+                                confirm(
+                                  "移除成员",
+                                  "移除后立即撤销该成员的权限。",
+                                  async () => {
+                                    await api(
+                                      consumerPath +
+                                        "/members/" +
+                                        member.user_id,
+                                      "DELETE"
+                                    )
+                                    return undefined
+                                  }
+                                )
+                              }
+                            >
+                              移除
+                            </Button>
+                          </>
+                        ),
+                    },
+                  ]
+                : []),
+            ]}
+          />
+        </>
+      )}
+
+      {tab === "sockets" && admin && (
+        <SearchTable<Socket>
+          api={api}
+          path="/admin/websockets"
+          revision={revision}
+          fields={[
+            ["app_id", "应用 ID"],
+            ["consumer_id", "消费者 ID"],
+            ["state", "状态"],
+          ]}
+          rowKey={(row) => row.consumer_id}
+          columns={[
+            { title: "App ID", render: (row) => row.app_id },
+            { title: "消费者", render: (row) => row.consumer_id },
+            { title: "状态", render: (row) => <Status value={row.state} /> },
+            {
+              title: "客户端 IP",
+              render: (row) => row.connection?.client_ip ?? "—",
+            },
+            {
+              title: "User-Agent",
+              render: (row) => row.connection?.user_agent ?? "—",
+            },
+            {
+              title: "最近心跳",
+              render: (row) => date(row.connection?.last_ping_at),
+            },
+          ]}
+        />
+      )}
+      {tab === "events" && admin && (
+        <Audits
+          key="admin-events"
+          api={api}
+          path="/admin/events"
+          events
+          revision={revision}
+          crossApp
+        />
+      )}
+      {tab === "requests" && admin && (
+        <Audits
+          key="admin-requests"
+          api={api}
+          path="/admin/requests"
+          events={false}
+          revision={revision}
+          crossApp
+        />
+      )}
+      {tab === "users" && admin && (
+        <SearchTable<User>
+          api={api}
+          path="/admin/users"
+          revision={revision}
+          fields={[["query", "昵称、邮箱或用户 UUID"]]}
+          rowKey={(row) => row.user_id}
+          columns={[
+            { title: "用户", render: (row) => <Person person={row} /> },
+            { title: "用户 UUID", render: (row) => <code>{row.user_id}</code> },
+            {
+              title: "权限",
+              render: (row) =>
+                row.is_global_admin ? <Badge>全局管理员</Badge> : "普通用户",
+            },
+          ]}
+        />
+      )}
+      {editor && (
+        <EditDialog
+          editor={editor}
+          onClose={() => setEditor(undefined)}
+          updated={refresh}
+        />
+      )}
+    </main>
+  )
+}

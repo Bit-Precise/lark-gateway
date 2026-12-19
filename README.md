@@ -1,0 +1,78 @@
+# lark-gateway
+
+lark-gateway 为每个飞书自建应用维护一条上游 WebSocket。消费者共享飞书 App ID，各自使用网关签发的 App Secret。网关按消费者的事件订阅、飞书 scopes 和回包授权分发消息，再按 method 和 path 授权业务 OpenAPI 请求。管理控制台使用 OIDC 和 shadcn/ui。
+
+- [完整 OpenAPI](openapi.yaml) · [普通用户 API](docs/openapi.user.yaml) · [管理员 API](docs/openapi.admin.yaml)
+- [代理路由与授权规则](internal/gateway/permissions.go) · [WebSocket 事件规则](internal/gateway/events.go)
+
+## 部署
+
+请在身份提供方注册一个公开客户端，使用 Authorization Code + PKCE，回调地址为 `https://gateway.example.org/lark-gateway/`。向网关签发 JWT access token，`aud` 要与网关配置一致，JWT 头的 `typ` 使用 `at+jwt`，也支持身份提供方的 `typ: Bearer` claim。浏览器请求 `openid profile email` 和网关的 resource。身份提供方需允许该控制台源访问 browser OAuth 端点。
+
+创建网关自己的数据库加密密钥。管理员在控制台注册飞书应用时直接填写应用的 App Secret。
+
+```bash
+kubectl create namespace lark-gateway
+kubectl -n lark-gateway create secret generic lark-gateway-encryption \
+  --from-literal=encryption-key="$(openssl rand -base64 32)"
+```
+
+以下是 `values.production.yaml` 示例。将 issuer、audience、client ID、管理员的 OIDC subject、Ingress 和镜像地址改为部署值。
+
+```yaml
+configuration:
+  publicURL: https://gateway.example.org
+  oidcIssuer: https://idp.example.org
+  oidcAudience: https://gateway.example.org
+  oidcClientID: lark-gateway
+  admins:
+    - issuer: https://idp.example.org
+      subject: "<管理员在 OIDC 中的 sub>"
+  trustedProxies: []
+ingress:
+  enabled: true
+  className: nginx
+  host: gateway.example.org
+  tlsSecret: gateway-tls
+storage:
+  size: 10Gi
+```
+
+从源码目录部署。
+
+```bash
+helm upgrade --install lark-gateway deploy/helm/lark-gateway \
+  -n lark-gateway -f values.production.yaml
+```
+
+仓库发布后可用 OCI chart 部署。私有制品需要先登录 GHCR，私有镜像可通过 `pullSecrets` 引用集群中的镜像拉取凭据。
+
+```bash
+printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io --username "$GHCR_USER" --password-stdin
+helm upgrade --install lark-gateway oci://ghcr.io/<组织>/charts/lark-gateway \
+  --version <版本> -n lark-gateway -f values.production.yaml
+```
+
+Chart 使用单副本、`Recreate` 和持久卷。网关将内部应用 UUID、消费凭据、成员关系和审计保存在 SQLite 中。升级会重建连接。备份数据库和对应的加密密钥。入口代理应支持 WebSocket 升级和流式响应，保留根域名下的 `/callback/ws/endpoint`、`/ws/v2` 和 `/open-apis/`，并在访问日志中省略握手票据。配置 `trustedProxies` 后，网关仅信任由这些代理传入的客户端地址链。
+
+## 接入
+
+1. 在飞书开放平台启用长连接订阅，发布应用的事件、回调和 scopes。网关为每个注册应用向飞书发起长连接。
+2. 在控制台注册应用，创建消费者，填写 `event_types` 和飞书 `scopes`。同一应用只有一个未删除的消费者可开启 `allow_websocket_response`。
+3. 将飞书 App ID、消费者的 App Secret 和网关域名配置为 botmux 的 `larkAppId`、`larkAppSecret` 和 `openApiBaseUrl`。同一进程中并用多个消费者时，为每个身份配置独立的 SDK token 缓存。
+4. 使用原始 WebSocket 客户端读取其他消费者的回包副本时，先按 pbbp2 的 `biz_rt` 和响应体识别回包。
+
+网关按版本化权限表放行业务路由。代理请求和响应原样流式传输，未知路由或无法证明字段权限的请求会被拒绝。遇到带字段权限的路由，如果消费者缺少部分字段 scope，网关读取真实应用的有效 scopes 以判断这些字段是否可见。真实应用读取自身资料可能需要 `application:application:self_manage`。
+
+## 本地开发与发布
+
+```bash
+npm ci --prefix web
+npm run build --prefix web
+go test -race ./...
+go run ./cmd/lark-gateway
+```
+
+启动时配置 `LARK_GATEWAY_OIDC_ISSUER`、`LARK_GATEWAY_OIDC_AUDIENCE`、`LARK_GATEWAY_OIDC_CLIENT_ID`、`LARK_GATEWAY_ADMINS` 和 `LARK_GATEWAY_ENCRYPTION_KEY`。本地默认入口为 `http://localhost:8080/lark-gateway/`。其余环境变量见 [配置定义](internal/gateway/config.go)。
+
+GitHub Actions 在 PR 和 main 上验证 Go、Web、Helm 和生成文档。推送版本标签如 `v0.1.0` 后，发布流程构建 amd64/arm64 镜像，发布 GHCR 镜像及 Helm OCI chart，并将 chart 附加到 GitHub Release。

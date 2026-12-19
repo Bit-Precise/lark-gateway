@@ -1,0 +1,88 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "lark-gateway.name" . }}
+  labels:
+    {{- include "lark-gateway.selector" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "lark-gateway.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "lark-gateway.selector" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.pullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: {{ printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: LARK_GATEWAY_DB
+              value: /data/gateway.db
+            - name: LARK_GATEWAY_PUBLIC_URL
+              value: {{ .Values.configuration.publicURL | quote }}
+            - name: LARK_GATEWAY_FEISHU_URL
+              value: {{ .Values.configuration.feishuURL | quote }}
+            - name: LARK_GATEWAY_OIDC_ISSUER
+              value: {{ .Values.configuration.oidcIssuer | quote }}
+            - name: LARK_GATEWAY_OIDC_AUDIENCE
+              value: {{ .Values.configuration.oidcAudience | quote }}
+            - name: LARK_GATEWAY_OIDC_CLIENT_ID
+              value: {{ .Values.configuration.oidcClientID | quote }}
+            - name: LARK_GATEWAY_ADMINS
+              value: {{ .Values.configuration.admins | toJson | quote }}
+            - name: LARK_GATEWAY_TRUSTED_PROXIES
+              value: {{ .Values.configuration.trustedProxies | join "," | quote }}
+            - name: LARK_GATEWAY_AUDIT_DAYS
+              value: {{ .Values.configuration.auditDays | quote }}
+            - name: LARK_GATEWAY_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "encryption.existingSecret is required" .Values.encryption.existingSecret | quote }}
+                  key: {{ .Values.encryption.key | quote }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          resources: {{ toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: database
+              mountPath: /data
+      volumes:
+        - name: database
+          persistentVolumeClaim:
+            claimName: {{ default (include "lark-gateway.name" .) .Values.storage.existingClaim | quote }}

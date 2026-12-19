@@ -1,0 +1,35 @@
+image:
+  repository: ghcr.io/bit-precise/lark-gateway
+  tag: ""
+  pullPolicy: IfNotPresent
+pullSecrets: []
+configuration:
+  publicURL: https://lark-gateway.example.com
+  feishuURL: https://open.feishu.cn
+  oidcIssuer: https://idp.example.com
+  oidcAudience: https://lark-gateway.example.com
+  oidcClientID: lark-gateway
+  admins: []
+  trustedProxies: []
+  auditDays: 30
+encryption:
+  existingSecret: lark-gateway-encryption
+  key: encryption-key
+storage:
+  size: 10Gi
+  className: ""
+  existingClaim: ""
+service:
+  port: 8080
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  host: lark-gateway.example.com
+  tlsSecret: ""
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi

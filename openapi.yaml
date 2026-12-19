@@ -1,0 +1,2723 @@
+openapi: 3.1.0
+info:
+  title: lark-gateway
+  version: 0.5.24-draft
+  description: |
+    每个飞书自建应用由网关维持一条上游 WebSocket。下游共享真实 App ID，
+    每个消费者使用自己的网关 App Secret。botmux 3.81.0 将 App ID、消费者 Secret
+    和网关域名分别填入 larkAppId、larkAppSecret 和 openApiBaseUrl。
+    管理员通过 HTTPS 提交真实飞书 App Secret 注册应用，网关加密持久化凭据。
+
+    网关管理接口位于 /lark-gateway 下。用户通过 /lark-gateway/v1/apps
+    查看自己可访问的应用、管理所属消费者和查询审计。
+    /lark-gateway/v1/admin 提供全局 admin 的管理与审计入口。
+    普通用户和全局管理员的独立 OpenAPI 文档位于 docs/openapi.user.yaml
+    和 docs/openapi.admin.yaml，由 python3 docs/build-openapi-views.py 从本文件生成。
+    真人通过 OIDC 认证。全局 admin 管理应用和创建消费者。消费者成员分为
+    maintainer 和 developer，两者都能管理所属消费者。maintainer 和全局 admin 可管理成员。
+    所有消费者使用同一套 SDK 握手及 pbbp2 二进制协议。event_types 决定订阅哪些事件，
+    allow_websocket_response 决定消费者能否为实际收到的事件向飞书回 ACK 或同步回调结果。
+    飞书业务 OpenAPI 根据 HTTP 方法和路径查权限，通过后原样流式转发。
+    例如 POST /open-apis/im/v1/messages 对应 im:message:send_as_bot 等发消息权限。
+    未收录在权限表里的路由默认拒绝。业务参数和响应见飞书官方接口目录。
+externalDocs:
+  description: 飞书开放平台接口目录
+  url: https://open.feishu.cn/api-explorer/
+servers:
+  - url: https://lark-gateway.example.com
+    description: 部署时替换为网关域名
+tags:
+  - name: SDK
+    description: 官方飞书 SDK 兼容接口
+  - name: Identity
+    description: 当前 OIDC 用户身份
+  - name: Apps
+    description: 按成员权限查询应用、管理消费者和查看审计
+  - name: Admin
+    description: 全局 admin 管理应用、消费者及其成员，查询用户、连接状态和应用审计
+
+x-rbac:
+  description: |
+    用户以可信 OIDC 发行方的 issuer 和 subject 标识。网关为该组合分配稳定的 user_id。
+    首次通过认证时自动登记用户。当前用户可调用 GET /lark-gateway/v1/me 获取自己的 user_id。
+    登录客户端请求 openid、profile 和 email。网关在首次认证和查询本人资料时同步
+    OIDC 的 nickname、picture、email。使用 UserInfo 时，响应的 sub 必须与
+    已认证用户的 sub 一致。发行方未提供的资料字段省略。
+    管理 API 使用签发给网关的用户 JWT access token。网关校验签名、issuer、audience、
+    有效期和用户 subject。
+    全局 admin 由部署配置中的 issuer 和 subject 指定。
+
+    - 全局 admin 可通过管理端接口管理所有应用和消费者，无需消费者成员身份。
+      可创建、修改及软删除消费者、轮换其 App Secret，并管理消费者成员。
+    - maintainer 可管理所属消费者的配置、凭据、软删除和成员，并查看审计。
+    - developer 可管理所属消费者的配置、凭据和软删除，并查看审计及成员列表。
+      成员的添加、角色修改和移除由 maintainer 或全局 admin 执行。
+    - 成员可读取所属应用的信息。应用列表和消费者列表只返回调用方可访问的记录。
+    - /lark-gateway/v1/admin 下的接口均要求全局 admin。
+    - 全局 admin 通过 /lark-gateway/v1/admin/users 查询已登记用户，获取分配成员所需的 user_id。
+
+    创建消费者时，在同一事务中添加所有初始 maintainer，可指定多名已登记用户，默认由创建者担任。
+    消费者没有 maintainer 时，仍可由全局 admin 管理成员。
+    管理操作按当前成员名单授权，消费端继续使用 App Secret 和飞书 scopes。
+  access:
+    authenticated: 已认证用户
+    visible: 已认证用户，列表按当前可见权限筛选
+    globalAdmin: 全局 admin
+    appRead: 全局 admin 或应用下任一未删除消费者的当前成员
+    appDetail: 全局 admin 或应用下任一消费者的当前成员，含保留的历史成员关系
+    consumerMember: 全局 admin 或该消费者的 maintainer、developer
+    consumerMaintainer: 全局 admin 或该消费者的 maintainer
+    appAudit: 应用下消费者的当前成员，仅查询有成员身份的消费者记录
+  references:
+    - https://openid.net/specs/openid-connect-core-1_0.html#ClaimStability
+    - https://openid.net/specs/openid-connect-core-1_0.html#UserInfoResponse
+    - https://openid.net/specs/openid-connect-core-1_0.html#ScopeClaims
+    - https://www.rfc-editor.org/rfc/rfc9068.html
+
+x-resource-lifecycle:
+  description: |
+    管理接口的 DELETE 一律使用软删除。网关保留记录，将 status 标记为 deleted，
+    并记录首次删除时间 deleted_at。重复 DELETE 已删除的记录返回 HTTP 204。
+    列表只返回未删除的记录。有权限的用户可用原 ID 获取已删除应用和消费者的详情。
+    已删除的应用和消费者继续占用原标识。创建同标识返回 HTTP 409，
+    修改已删除的资源或轮换其凭据返回 HTTP 404。
+    删除应用前须将其全部消费者软删除。存在未删除的消费者时返回 HTTP 409。
+    网关在同一事务中检查消费者和标记应用，以协调并发创建消费者的请求。
+    已删除的应用和消费者退出机器凭据鉴权、连接和事件分发。保留其成员关系以授权历史详情
+    及审计查询。软删除成员关系仅撤销该用户在该消费者上的权限。
+    业务 OpenAPI 中的 DELETE 按飞书原接口语义执行。
+
+x-identifiers:
+  description: |
+    应用表 apps 的主键 id 是网关注册应用时生成的 UUID，应用存续期间保持固定。
+    apps.app_id 单独保存飞书分配的 App ID，设唯一约束，软删除后继续占用该值。
+    消费者和审计记录在存储层通过 UUID 外键关联 apps.id。
+    管理路径中的 appId、请求与响应中的 app_id 以及飞书 SDK 的 App ID 均使用飞书值。
+    consumer_id 和 user_id 是网关生成的 UUID 主键。创建消费者时提交 consumer_name，
+    网关在响应中返回 consumer_id。consumer_name 是可修改的显示名称，允许重名。
+    成员关系用内部 UUID 区分各次记录，API 以 consumer_id 和 user_id 定位当前关系。
+    事件审计以 audit_id 为 UUID 主键。OpenAPI 请求审计使用网关生成的 UUID request_id，
+    同一个 ID 用于响应头 X-Request-Id 和审计查询。
+    connection_id、delivery_id 用于链路关联。飞书的 event_id、message_id、trace_id
+    和 upstream_request_id 沿用上游格式。
+
+x-routing:
+  description: |
+    业务事件按 event_types 分发给在线且获授权的消费者。SDK 心跳和 WebSocket 控制帧
+    由各连接本地处理。
+    飞书 Go SDK 将业务回包称为「上行响应消息」（Response），放在 Frame.Payload 中。
+    同一应用的未删除消费者中，至多一个可配置 allow_websocket_response=true，停用或离线仍计入该限制。
+    创建和更新消费者时，网关原子校验此约束，冲突返回 HTTP 409。
+    对普通事件，应用尚未配置允许上行的消费者，或该消费者的 event_types 未匹配该事件时，
+    网关自行向飞书 ACK，并按订阅分发。允许上行的消费者已订阅该事件，但离线、停用、
+    缺少权限或回包超时时，网关向飞书返回失败，由飞书决定是否重推。
+    同步回调（card.action.trigger 和 url.preview.get）需要允许上行的消费者提供响应。
+    该消费者未配置、未订阅或无法回包时，网关向飞书返回失败。
+    飞书的 ACK 窗口为 3 秒。计时从收到第一个业务分片开始，网关在预算内
+    将合格的回包原样写回。其他订阅者的处理进度不参与 ACK。
+    网关在上游断开时清除该连接代次的分片及在途 ACK，关闭该应用的下游连接，
+    使客户端感知断线并重新握手。
+  references:
+    - https://github.com/larksuite/oapi-sdk-go/blob/v3_main/ws/model.go#L63-L68
+    - https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-/request-url-configuration-case
+    - https://open.feishu.cn/document/uAjLw4CM/ukzMukzMukzM/feishu-cards/handle-card-callbacks
+    - https://open.feishu.cn/document/uAjLw4CM/ukzMukzMukzM/development-link-preview/pull-link-preview-data-callback-structure
+x-authorization:
+  description: |
+    网关每次检查消费者 token 的应用、身份、有效期和凭据版本，再读取该消费者的当前权限。
+    网关用 HTTP 方法及路径模板查询版本化权限表，按当前 token 身份类型检查
+    消费者的 scopes。这版的 token 类型为 tenant，业务 OpenAPI 与 WebSocket 回包配置独立。
+    同一个 scope 可用于事件授权，也可满足一个或多个 HTTP 接口的权限要求。
+    每组权限可以要求全部 scope，多个组之间满足一组即可。
+    权限表使用飞书路径模板。例如 POST /open-apis/im/v1/messages
+    允许 im:message:send_as_bot、im:message
+    或 im:message:send。GET 同一路径是查询历史，使用另一条规则。
+
+    同一路由的 scope 随资源类别或请求参数变化时，权限表要求满足所有可经该路由到达的
+    适用场景。例如 GET /open-apis/im/v1/messages 既可读单聊也可读群聊，
+    因此要求消息读取权限和 im:message.group_msg。
+    同一接口可返回由额外 scope 控制的敏感字段时，放行前也要覆盖真实应用在该接口
+    可返回的相应字段权限。无法用方法、路径与当前权限可靠表达的规则默认拒绝。
+    通过鉴权后，消费者使用真实应用在该路由上的数据范围。
+    飞书继续用真实应用身份执行自己的原生权限。网关的 chat_ids 只限制 WebSocket。
+
+    WebSocket 独立使用消费者的订阅、scope 和 chat_ids，按整帧授权。
+    im.message.receive_v1 按飞书的私聊、群聊 @、群聊全量及发送者类型规则分发。
+    敏感字段需要对应权限。业务类型、会话范围或完整字段可见性无法核验时，
+    对该消费者拒绝投递。订阅只表达消费者想接收的事件。
+  references:
+    - https://open.feishu.cn/document/ukTMukTMukTM/uMTNz4yM1MjLzUzM
+    - https://open.feishu.cn/document/home/introduction-to-scope-and-authorization/configure-app-data-permissions
+    - https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/events/receive
+    - https://open.feishu.cn/document/server-docs/im-v1/message/create
+    - https://open.feishu.cn/document/server-docs/im-v1/message/list
+  examples:
+    - method: POST
+      pathTemplate: /open-apis/im/v1/messages
+      tokenType: tenant
+      anyOf:
+        - allOf: ['im:message:send_as_bot']
+        - allOf: ['im:message']
+        - allOf: ['im:message:send']
+    - method: GET
+      pathTemplate: /open-apis/im/v1/messages
+      tokenType: tenant
+      anyOf:
+        - allOf: ['im:message', 'im:message.group_msg']
+        - allOf: ['im:message:readonly', 'im:message.group_msg']
+        - allOf: ['im:message.history:readonly', 'im:message.group_msg']
+x-upstream-proxy:
+  prefix: /open-apis/
+  description: |
+    按 HTTP 方法和飞书规范路径匹配权限。固定路段优先于路径参数，
+    转发保留原路径和查询。
+    路径有歧义、没有命中规则或缺少授权时拒绝。
+    网关从该消费者绑定的应用确定固定飞书上游，并把 Authorization 换成真实上游 token。
+    请求与响应正文按字节流转发，保留方法、路径、查询、上游状态码及 Content-Type、
+    Content-Encoding、Range、Content-Range 等端到端头。网关负责目标 Host 和逐跳头。
+    JSON、multipart、文件和错误正文统一按流传输。网关保留飞书幂等参数，返回原始
+    飞书业务码和重定向响应。OpenAPI 审计只记录 HTTP 元数据，业务结果由调用方从正文判断。
+
+    网关优先处理自身的凭据端点。其他签发或交换上游凭据的路由、以及变更上游应用
+    凭据和授权的管理路由由网关保留。应用资料和 scope 查询经授权后原样返回上游结果。
+    消费者的事件流包含获授权的 WebSocket 下行原始帧和其他消费者的合法回包副本。
+
+x-audit:
+  description: |
+    网关持久化审计元数据，默认保留 30 天。应用和消费者软删除后，已有记录保留至到期。
+    /lark-gateway/v1/apps 下的审计按路径中的 appId 和调用方当前的消费者成员关系筛选。
+    该组接口对未知 App ID 返回 HTTP 404。
+    全局 admin 通过 /lark-gateway/v1/admin/events 和 /lark-gateway/v1/admin/requests
+    跨应用查询审计，包括未归属消费者的记录。可用 query 参数 app_id 限定应用。
+    两组接口均可按消费者和时间筛选。应用软删除后，仍可按原 App ID 查询历史审计。
+    使用从 1 开始的 page 和 page_size 分页。客户端可直接请求任意有效页码，
+    例如 page=3&page_size=20。每次查询先按当前权限和筛选条件计算 total，再取该页数据。
+    页码超出结果范围时返回空 data 和当前 total。无效分页参数返回 HTTP 400。
+    各页独立查询。新增或过期记录及权限变更可能改变后续页面的数据和 total。
+    WebSocket 审计记录业务事件的接收、消费者投递、消费者回包、写回飞书和回包副本。
+    每次飞书投递都有独立的 delivery_id，同一次投递的各环节共用该 ID。
+    OpenAPI 审计在业务代理入口生成 request_id，随响应头 X-Request-Id 返回。
+    记录客户端 IP、User-Agent、鉴权结论、匹配的路由、上下游 HTTP 状态及耗时。
+    默认使用请求的直接对端 IP。仅当直接对端是部署侧配置的受信代理时，才使用转发头，
+    从右向左跳过受信代理以确定客户端 IP。转发头缺失或无效时使用直接对端 IP。
+    请求未提供 User-Agent 时记录 null。鉴权失败时，能确认应用归属的记录
+    可在该应用的审计接口查询，无法确认应用归属的记录仅保留在网关内部审计中。
+    HTTP 200 表示收到上游 HTTP 响应，飞书业务码仍在原样透传的响应正文中。
+    审计只保存技术元数据。凭据、查询字符串、业务正文、附件及 WebSocket 原始帧均不入库。
+
+paths:
+  /lark-gateway/v1/me:
+    get:
+      tags: [Identity]
+      operationId: getCurrentUser
+      summary: 查询当前 OIDC 用户
+      description: |
+        通过 GET /lark-gateway/v1/me 返回当前用户及从 OIDC 同步的资料。
+        user_id 可用于添加消费者成员。
+        授权请求使用 openid profile email。取到的 nickname、picture、email
+        作为用户资料保存。成员权限仍以 issuer 和 subject 对应的用户身份为准。
+      security:
+        - userOidc: [openid]
+      x-rbac: authenticated
+      responses:
+        '200':
+          description: 当前用户及全局 admin 标记
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+              example:
+                user_id: 7ac8731e-cddf-4ab4-b0ef-45d737962c63
+                nickname: 小林
+                picture: 'https://idp.example.com/avatars/example.png'
+                email: lin@example.com
+                is_global_admin: false
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+
+  /callback/ws/endpoint:
+    post:
+      tags: [SDK]
+      operationId: createSdkWebSocketTicket
+      summary: 用消费者凭据获取 SDK 长连接地址
+      security: []
+      description: |
+        接受官方 SDK 的 AppID 和 AppSecret 字段。Secret 只匹配该应用下的消费者。
+        返回该消费者的 WSS URL，票据 60 秒内有效，且只能成功兑换一次。
+        事件订阅和回包权限来自网关的消费者配置。
+        后续 HTTP 调用通过另一个取票端点获得 Bearer token。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SdkCredentials'
+      responses:
+        '200':
+          description: SDK 握手发现结果。错误沿用 SDK 的 HTTP 200 业务码协议。
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/SdkEndpoint'
+                  - $ref: '#/components/schemas/SdkEndpointError'
+              examples:
+                ready:
+                  value:
+                    code: 0
+                    msg: ok
+                    data:
+                      URL: 'wss://lark-gateway.example.com/ws/v2?ticket=example-ticket&device_id=example-device&service_id=1001'
+                      ClientConfig:
+                        PingInterval: 30
+                        ReconnectCount: -1
+                        ReconnectInterval: 5
+                        ReconnectNonce: 3
+                denied:
+                  value:
+                    code: 514
+                    msg: authentication failed
+                    data: {}
+        '400':
+          $ref: '#/components/responses/InvalidFeishuRequest'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /ws/v2:
+    get:
+      tags: [SDK]
+      operationId: connectSdkWebSocket
+      summary: 建立消费者的 SDK 二进制 WebSocket
+      security:
+        - sdkTicket: []
+      description: |
+        客户端连接握手返回的完整 URL。ticket 绑定应用、消费者、当前凭据版本、
+        上游连接代次和 URL 中的 device_id、service_id。service_id 沿用上游连接的值。
+        每个消费者同一时间只有一条有效连接，新连接成功升级后替换旧连接。
+        网关将本次 HTTP 升级请求的客户端 IP 和 User-Agent 记录在新连接上。
+        消费者收到授权的原始事件帧及其他消费者的合法回包副本。
+        事件流只包含在线期间的数据。x-websocket 中提供解码结构及 Base64 样本。
+
+        **按消费者订阅分发。** 在消费者的 event_types 列出需要处理的事件。
+        同一飞书应用至多一个消费者可设置 allow_websocket_response=true。
+        该消费者可以为网关投递给它的在途事件回 ACK 或同步回调结果，回包复用原帧的传输类型和 message_id。
+        普通事件没有匹配的上行订阅时由网关 ACK。
+        飞书 Go SDK 将这种回包称为「上行响应消息」。[SDK 定义](https://github.com/larksuite/oapi-sdk-go/blob/v3_main/ws/model.go#L63-L68)
+
+        **心跳按连接处理。** 每个应用的上游由网关主动向飞书发 ping 并处理 pong。
+        每条下游连接独立保活，网关只向发出 ping 的消费者应答 pong。
+        心跳和 WebSocket 控制帧由发起心跳的连接处理。
+
+        | 方向 | 帧 | Protobuf 字段 |
+        | --- | --- | --- |
+        | 飞书 → gateway → 获授权的订阅者 | 消息事件 | method=1，headers.type=event，payload.header.event_type=im.message.receive_v1 |
+        | 允许上行的消费者 → gateway → 飞书，副本 → 其他订阅者 | ACK | method=1，保留传输 headers，追加 biz_rt，payload 为 `{"code":200}` |
+        | 消费者 → gateway | SDK 心跳 | method=0，headers.type=ping |
+        | gateway → 同一客户端 | SDK 心跳响应 | method=0，headers.type=pong，payload 为心跳和重连配置 |
+
+        **事件与 ACK 解码示例**
+
+        ```text
+        事件  method=1  type=event  message_id=wire_001  sum=1  seq=0
+              payload.header.event_type = "im.message.receive_v1"
+              payload.event.message.message_id = "om_001"
+        ACK   method=1  type=event  message_id=wire_001  sum=1  seq=0  biz_rt=-12
+              payload = {"code":200}
+        ```
+
+        卡片回调同样使用 ACK 帧。需要弹 Toast 时，`payload.data` 放入回调结果
+        JSON 的 Base64，解码后例如 `{"toast":{"type":"success","content":"已处理"}}`。
+      parameters:
+        - name: device_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: service_id
+          in: query
+          required: true
+          schema:
+            type: integer
+      responses:
+        '101':
+          description: 升级为官方 SDK 兼容的二进制 WebSocket
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
+      x-websocket:
+        messageFormat: 每个 WebSocket 二进制消息承载一个 Protobuf pbbp2.Frame。
+        heartbeat:
+          upstream: |
+            网关按飞书返回的 ClientConfig 在该应用的上游连接主动发送 pbbp2 ping。
+            飞书返回的 pong 只更新该上游连接的保活状态和连接配置。上游心跳超时
+            由该应用的重连流程处理。
+          downstream: |
+            每条消费者连接使用下游握手返回的 ClientConfig 和独立的保活状态。
+            消费者发出的 pbbp2 ping 由网关在原连接应答 pong。
+            下游心跳超时只关闭对应消费者连接。上游和其他消费者继续独立保活。
+          dispatch: |
+            pbbp2 控制帧（method=0）先交给当前连接的控制处理器。
+            WebSocket 协议层的 Ping、Pong 和 Close 也在各自连接处理。
+            这些帧只用于连接控制。
+        gatewayToConsumer: |
+          网关收齐分片后读取事件类型和授权范围，再按原到达顺序投递原始二进制分片。
+          获授权的订阅者均收到事件。网关将已接纳的合法回包复制给已收到该事件的
+          其他订阅者，并核查回包自身的敏感数据权限。副本保留原始 pbbp2 字节，
+          在该消费者连接的事件分片之后发送。客户端用传输标识关联上下行。
+        consumerToGateway: |
+          只有 allow_websocket_response=true 的消费者可以为网关实际投递给该连接的在途事件发 ACK
+          或同步回调结果。
+          网关按应用、上游连接代次、事件帧标识、下游连接和当前授权校验回包。
+          在途事件的回包归属在首次投递时确定。网关丢弃并计数无上行权限的有效格式回包，
+          以兼容 SDK 的自动 ACK。读取其他消费者回包副本时，客户端在原始 WebSocket
+          消息层解码，并在交给 SDK 事件分发器前拦下 ACK，因为它也带 type=event。
+        correlation: |
+          pbbp2 headers.message_id 是传输标识，与 payload.event.message.message_id
+          属于不同字段。事件分片用传输 message_id、sum 和 seq 组装。ACK 用同一次
+          投递的传输标识关联，保留原帧字段，payload 为 UTF-8 JSON。
+          消费者收到带 biz_rt 且 payload 为有效回包 JSON 的帧时，先按 ACK
+          处理。ACK 的 payload 自身完整，沿用原事件的 sum 与 seq。其余业务帧按事件
+          分片组装，然后读取 v2 的 payload.header.event_type 或 v1 的 payload.event.type。
+        examples:
+          messageEvent:
+            description: 飞书 → gateway → 获授权的订阅者
+            decoded:
+              SeqID: 41
+              LogID: 101
+              service: 1001
+              method: 1
+              headers:
+                - {key: type, value: event}
+                - {key: message_id, value: wire_001}
+                - {key: trace_id, value: trace_001}
+                - {key: sum, value: '1'}
+                - {key: seq, value: '0'}
+              payload:
+                schema: '2.0'
+                header:
+                  event_id: evt_001
+                  event_type: im.message.receive_v1
+                  create_time: '1797660000000'
+                  app_id: cli_0123456789abcdef
+                  tenant_key: tenant_example
+                event:
+                  sender:
+                    sender_id:
+                      open_id: ou_example
+                    sender_type: user
+                    tenant_key: tenant_example
+                  message:
+                    message_id: om_001
+                    chat_id: oc_example
+                    chat_type: p2p
+                    message_type: text
+                    create_time: '1797660000000'
+                    content: '{"text":"你好"}'
+            binaryBase64: CCkQZRjpByABKg0KBHR5cGUSBWV2ZW50KhYKCm1lc3NhZ2VfaWQSCHdpcmVfMDAxKhUKCHRyYWNlX2lkEgl0cmFjZV8wMDEqCAoDc3VtEgExKggKA3NlcRIBMEK/A3sic2NoZW1hIjoiMi4wIiwiaGVhZGVyIjp7ImV2ZW50X2lkIjoiZXZ0XzAwMSIsImV2ZW50X3R5cGUiOiJpbS5tZXNzYWdlLnJlY2VpdmVfdjEiLCJjcmVhdGVfdGltZSI6IjE3OTc2NjAwMDAwMDAiLCJhcHBfaWQiOiJjbGlfMDEyMzQ1Njc4OWFiY2RlZiIsInRlbmFudF9rZXkiOiJ0ZW5hbnRfZXhhbXBsZSJ9LCJldmVudCI6eyJzZW5kZXIiOnsic2VuZGVyX2lkIjp7Im9wZW5faWQiOiJvdV9leGFtcGxlIn0sInNlbmRlcl90eXBlIjoidXNlciIsInRlbmFudF9rZXkiOiJ0ZW5hbnRfZXhhbXBsZSJ9LCJtZXNzYWdlIjp7Im1lc3NhZ2VfaWQiOiJvbV8wMDEiLCJjaGF0X2lkIjoib2NfZXhhbXBsZSIsImNoYXRfdHlwZSI6InAycCIsIm1lc3NhZ2VfdHlwZSI6InRleHQiLCJjcmVhdGVfdGltZSI6IjE3OTc2NjAwMDAwMDAiLCJjb250ZW50Ijoie1widGV4dFwiOlwi5L2g5aW9XCJ9In19fQ==
+          eventAck:
+            description: 允许上行的消费者 → gateway → 飞书，同一二进制消息复制给其他获授权的订阅者
+            decoded:
+              SeqID: 41
+              LogID: 101
+              service: 1001
+              method: 1
+              headers:
+                - {key: type, value: event}
+                - {key: message_id, value: wire_001}
+                - {key: trace_id, value: trace_001}
+                - {key: sum, value: '1'}
+                - {key: seq, value: '0'}
+                - {key: biz_rt, value: '-12'}
+              payload:
+                code: 200
+            binaryBase64: CCkQZRjpByABKg0KBHR5cGUSBWV2ZW50KhYKCm1lc3NhZ2VfaWQSCHdpcmVfMDAxKhUKCHRyYWNlX2lkEgl0cmFjZV8wMDEqCAoDc3VtEgExKggKA3NlcRIBMCoNCgZiaXpfcnQSAy0xMkIMeyJjb2RlIjoyMDB9
+          cardAck:
+            description: 对 card.action.trigger 的同步回包，payload.data 编码了 Toast JSON
+            decoded:
+              SeqID: 42
+              LogID: 102
+              service: 1001
+              method: 1
+              headers:
+                - {key: type, value: event}
+                - {key: message_id, value: wire_002}
+                - {key: trace_id, value: trace_002}
+                - {key: sum, value: '1'}
+                - {key: seq, value: '0'}
+                - {key: biz_rt, value: '-20'}
+              payload:
+                code: 200
+                data: eyJ0b2FzdCI6eyJ0eXBlIjoic3VjY2VzcyIsImNvbnRlbnQiOiLlt7LlpITnkIYifX0=
+            decodedCallbackData:
+              toast:
+                type: success
+                content: 已处理
+            binaryBase64: CCoQZhjpByABKg0KBHR5cGUSBWV2ZW50KhYKCm1lc3NhZ2VfaWQSCHdpcmVfMDAyKhUKCHRyYWNlX2lkEgl0cmFjZV8wMDIqCAoDc3VtEgExKggKA3NlcRIBMCoNCgZiaXpfcnQSAy0yMEJaeyJjb2RlIjoyMDAsImRhdGEiOiJleUowYjJGemRDSTZleUowZVhCbElqb2ljM1ZqWTJWemN5SXNJbU52Ym5SbGJuUWlPaUxsdDdMbHBJVG5rSVlpZlgwPSJ9
+          ping:
+            description: 消费者 → gateway，用于该下游连接保活
+            decoded:
+              SeqID: 0
+              LogID: 0
+              service: 1001
+              method: 0
+              headers:
+                - {key: type, value: ping}
+            binaryBase64: CAAQABjpByAAKgwKBHR5cGUSBHBpbmc=
+          pong:
+            description: gateway → 发出 ping 的同一消费者连接
+            decoded:
+              SeqID: 0
+              LogID: 0
+              service: 1001
+              method: 0
+              headers:
+                - {key: type, value: pong}
+              payload:
+                PingInterval: 30
+                ReconnectCount: -1
+                ReconnectInterval: 5
+                ReconnectNonce: 3
+            binaryBase64: CAAQABjpByAAKgwKBHR5cGUSBHBvbmdCUHsiUGluZ0ludGVydmFsIjozMCwiUmVjb25uZWN0Q291bnQiOi0xLCJSZWNvbm5lY3RJbnRlcnZhbCI6NSwiUmVjb25uZWN0Tm9uY2UiOjN9
+        closeCodes:
+          '1008': 权限撤销或格式违规
+          '1011': 该应用上游断开或本连接心跳超时
+          '1013': 消费者发送队列耗尽
+          '4001': 连接被同一消费者的新连接替换
+
+  /open-apis/auth/v3/tenant_access_token/internal:
+    post:
+      tags: [SDK]
+      operationId: issueConsumerTenantAccessToken
+      summary: 用消费者凭据获取网关 tenant_access_token
+      security: []
+      description: |
+        接受飞书兼容的字段和响应格式。每个 token 绑定应用、消费者和凭据版本，
+        有效期为 7200 秒。消费者使用此 token 请求网关业务 OpenAPI。
+        真实飞书 token 仅由网关持有。SDK 在同一进程内使用同一 App ID 的多个
+        消费者时，需要为每个身份配置独立 token 缓存。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TokenCredentials'
+      responses:
+        '200':
+          description: 飞书兼容的取票结果。凭据无效返回非零业务码。
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/TenantToken'
+                  - $ref: '#/components/schemas/FeishuError'
+              examples:
+                issued:
+                  value:
+                    code: 0
+                    msg: ok
+                    tenant_access_token: t-gw-example-token
+                    expire: 7200
+                denied:
+                  value:
+                    code: 99991663
+                    msg: invalid app credentials
+        '400':
+          $ref: '#/components/responses/InvalidFeishuRequest'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /lark-gateway/v1/apps:
+    get:
+      tags: [Apps]
+      operationId: listApps
+      summary: 列出网关管理的飞书应用
+      description: |
+        返回可见且尚未软删除的应用。全局 admin 可查看全部，其他用户可查看自己有成员身份的应用。
+        按 app_id 升序返回。
+      security:
+        - userOidc: [openid]
+      x-rbac: visible
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          $ref: '#/components/responses/AppList'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+
+  /lark-gateway/v1/apps/{appId}:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+    get:
+      tags: [Apps]
+      operationId: getApp
+      summary: 获取应用配置和上游连接状态
+      description: 按原 App ID 查询。已软删除的应用返回 status=deleted 和 deleted_at。
+      security:
+        - userOidc: [openid]
+      x-rbac: appDetail
+      responses:
+        '200':
+          $ref: '#/components/responses/AppDetails'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+
+  /lark-gateway/v1/apps/{appId}/consumers:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+    get:
+      tags: [Apps]
+      operationId: listConsumers
+      summary: 列出应用的消费者及其权限
+      description: |
+        返回该应用下尚未软删除的消费者。全局 admin 可查看全部，其他用户只看到自己的消费者。
+        按 consumer_id 升序返回。
+      security:
+        - userOidc: [openid]
+      x-rbac: appRead
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          $ref: '#/components/responses/ConsumerList'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+
+  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+      - $ref: '#/components/parameters/ConsumerId'
+    get:
+      tags: [Apps]
+      operationId: getConsumer
+      summary: 查询消费者的订阅和权限
+      description: 按原应用和消费者 ID 查询。已软删除的消费者返回 status=deleted 和 deleted_at。
+      security:
+        - userOidc: [openid]
+      x-rbac: consumerMember
+      responses:
+        '200':
+          $ref: '#/components/responses/ConsumerDetails'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+    patch:
+      tags: [Apps]
+      operationId: updateConsumer
+      summary: 更新消费者的名称、状态、订阅和权限
+      description: |
+        consumer_name 可以修改。路径中的 consumerId 始终使用创建时分配的 UUID。
+        提供的数组整组替换。切换允许上行的消费者时，先关闭原消费者的 allow_websocket_response，
+        再为目标消费者开启。WebSocket 授权变化后，关闭此消费者现有连接并撤销未兑换
+        的 ticket。将 status 设为 disabled 时，也会撤销该消费者的 token。
+        HTTP 调用使用更新后的 scopes。
+        已经提交给飞书的请求可能继续执行。
+      security:
+        - userOidc: [openid]
+      x-rbac: consumerMember
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateConsumer'
+            example:
+              status: disabled
+      responses:
+        '200':
+          description: 更新后的消费者
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Consumer'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+        '409':
+          $ref: '#/components/responses/GatewayConflict'
+    delete:
+      tags: [Apps]
+      operationId: deleteConsumer
+      summary: 软删除消费者并撤销其凭据与连接
+      description: |
+        标记并保留消费者记录，使其 Secret、token 和 ticket 失效，并关闭连接。
+        该消费者从上行权限的唯一性检查中移除。重复操作保留首次删除时间。
+      security:
+        - userOidc: [openid]
+      x-rbac: consumerMember
+      responses:
+        '204':
+          description: 消费者已软删除，其凭据和连接均已撤销
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+
+  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/websockets:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+      - $ref: '#/components/parameters/ConsumerId'
+    get:
+      tags: [Apps]
+      operationId: getConsumerWebSocket
+      summary: 查询消费者的 WebSocket 连接情况
+      description: |
+        返回该消费者连接到网关的实时状态。消费者的 maintainer、developer 和全局 admin
+        可查询。在线时返回当前连接的 ID、建连时间、客户端 IP、User-Agent 和最近一次 SDK 心跳时间。
+        应用或消费者已软删除时返回 404。查询实时状态失败时返回 503。
+      security:
+        - userOidc: [openid]
+      x-rbac: consumerMember
+      responses:
+        '200':
+          $ref: '#/components/responses/ConsumerWebSocketDetails'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
+
+  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/rotate-secret:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+      - $ref: '#/components/parameters/ConsumerId'
+    post:
+      tags: [Apps]
+      operationId: rotateConsumerSecret
+      summary: 轮换消费者 App Secret
+      description: |
+        原子签发新 Secret 并撤销旧 Secret、token、ticket 和连接。
+        新 Secret 只出现在本次响应，丢失响应后可再次轮换。
+      security:
+        - userOidc: [openid]
+      x-rbac: consumerMember
+      responses:
+        '200':
+          $ref: '#/components/responses/RotatedConsumerSecret'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+
+  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/members:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+      - $ref: '#/components/parameters/ConsumerId'
+    get:
+      tags: [Apps]
+      operationId: listConsumerMembers
+      summary: 列出消费者成员
+      description: 返回当前成员的角色及已同步的 OIDC 资料，按 user_id 升序排列。
+      security:
+        - userOidc: [openid]
+      x-rbac: consumerMember
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          $ref: '#/components/responses/ConsumerMemberList'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+    post:
+      tags: [Apps]
+      operationId: addConsumerMember
+      summary: 添加消费者成员
+      description: |
+        使用已登记的 OIDC 用户 ID。已存在的成员返回 409。此前软删除的成员重新加入时，
+        以本次提交的角色创建新的有效成员关系，保留先前的软删除记录。
+      security:
+        - userOidc: [openid]
+      x-rbac: consumerMaintainer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddConsumerMember'
+            example:
+              user_id: c113837f-d955-4589-985e-f0477e438b1e
+              role: developer
+      responses:
+        '201':
+          description: 已添加成员
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsumerMember'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+        '409':
+          $ref: '#/components/responses/MemberAlreadyExists'
+
+  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/members/{userId}:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+      - $ref: '#/components/parameters/ConsumerId'
+      - $ref: '#/components/parameters/UserId'
+    patch:
+      tags: [Apps]
+      operationId: updateConsumerMember
+      summary: 修改消费者成员角色
+      description: 修改角色后立即按新角色授权。
+      security:
+        - userOidc: [openid]
+      x-rbac: consumerMaintainer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateConsumerMember'
+            example:
+              role: maintainer
+      responses:
+        '200':
+          description: 已更新成员
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsumerMember'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+    delete:
+      tags: [Apps]
+      operationId: deleteConsumerMember
+      summary: 软删除消费者成员
+      description: |
+        将成员关系标记为 deleted 并记录 deleted_at，移除后立即撤销成员权限。
+        有权限的调用方重复删除已移除的成员时返回 204。
+      security:
+        - userOidc: [openid]
+      x-rbac: consumerMaintainer
+      responses:
+        '204':
+          description: 成员关系已软删除
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+
+  /lark-gateway/v1/apps/{appId}/events:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+    get:
+      tags: [Apps]
+      operationId: listEventAudit
+      summary: 查询 WebSocket 事件审计
+      description: |
+        返回该应用的记录，按记录时间和记录 ID 倒序排列。一条记录对应一个处理环节。
+        消费者成员只会收到其可访问消费者的记录；指定其他消费者返回 403。
+        用 delivery_id 查看同一次飞书投递的接收、分发和回包。
+        分发成功表示网关已向下游连接写出消息。上行回包有独立记录。
+        审计范围为业务帧。
+      security:
+        - userOidc: [openid]
+      x-rbac: appAudit
+      parameters:
+        - $ref: '#/components/parameters/AuditConsumerId'
+        - $ref: '#/components/parameters/AuditFrom'
+        - $ref: '#/components/parameters/AuditTo'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: event_type
+          in: query
+          description: 飞书事件或回调类型
+          schema:
+            $ref: '#/components/schemas/EventType'
+        - name: delivery_id
+          in: query
+          description: 网关为一次飞书投递分配的关联 ID
+          schema:
+            type: string
+        - name: stage
+          in: query
+          description: 事件处理环节
+          schema:
+            $ref: '#/components/schemas/EventAuditStage'
+      responses:
+        '200':
+          $ref: '#/components/responses/EventAuditList'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
+
+  /lark-gateway/v1/apps/{appId}/openapi:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+    get:
+      tags: [Apps]
+      operationId: listOpenApiAudit
+      summary: 查询 OpenAPI 代理请求审计
+      description: |
+        返回已确认归属该应用的请求，按请求开始时间和请求 ID 倒序排列。
+        消费者成员只会收到其可访问消费者的记录；指定其他消费者返回 403。
+        包括已归属的认证失败、授权拒绝、已转发请求及上游故障，可按 request_id 定位。
+        app_id 和 consumer_id 来自网关核实的身份绑定。
+        进行中的记录可以在请求结束后更新。重启后无法确认的调用标记为 unknown。
+      security:
+        - userOidc: [openid]
+      x-rbac: appAudit
+      parameters:
+        - $ref: '#/components/parameters/AuditConsumerId'
+        - $ref: '#/components/parameters/AuditFrom'
+        - $ref: '#/components/parameters/AuditTo'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: request_id
+          in: query
+          description: 网关生成的请求关联 ID
+          schema:
+            $ref: '#/components/schemas/RequestId'
+        - name: method
+          in: query
+          description: HTTP 方法
+          schema:
+            type: string
+            pattern: '^[A-Z]+$'
+        - name: path_template
+          in: query
+          description: 网关权限表的路由模板
+          schema:
+            type: string
+            example: /open-apis/im/v1/messages
+        - name: authorization
+          in: query
+          description: 网关鉴权结果
+          schema:
+            $ref: '#/components/schemas/OpenApiAuthorization'
+      responses:
+        '200':
+          $ref: '#/components/responses/OpenApiAuditList'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
+
+  /lark-gateway/v1/admin/users:
+    get:
+      tags: [Admin]
+      operationId: adminListUsers
+      summary: 分页查询已登记的 OIDC 用户
+      description: |
+        查询曾通过网关 OIDC 认证的用户。可用 query 搜索用户，以取得添加消费者成员或
+        指定初始 maintainer_user_ids 时使用的 user_id。按 user_id 升序返回。
+        total 为应用分页前符合搜索条件的用户数。超出最后一页时返回空 data。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      parameters:
+        - name: query
+          in: query
+          description: 按 user_id 精确匹配，或按 nickname、email 忽略大小写匹配子串。
+          schema:
+            type: string
+          example: lin@example.com
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 已登记用户列表
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, total, page, page_size]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/UserProfile'
+                  total:
+                    $ref: '#/components/schemas/TotalCount'
+                  page:
+                    $ref: '#/components/schemas/Page'
+                  page_size:
+                    $ref: '#/components/schemas/PageSize'
+              example:
+                data:
+                  - user_id: 7ac8731e-cddf-4ab4-b0ef-45d737962c63
+                    nickname: 小林
+                    picture: 'https://idp.example.com/avatars/example.png'
+                    email: lin@example.com
+                    is_global_admin: false
+                total: 1
+                page: 1
+                page_size: 50
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+
+  /lark-gateway/v1/admin/users/{userId}:
+    parameters:
+      - $ref: '#/components/parameters/UserId'
+    get:
+      tags: [Admin]
+      operationId: adminGetUser
+      summary: 查询已登记的 OIDC 用户详情
+      description: 按网关分配的 user_id 返回已同步的 OIDC 资料及全局 admin 标记。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      responses:
+        '200':
+          description: 用户详情
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+              example:
+                user_id: 7ac8731e-cddf-4ab4-b0ef-45d737962c63
+                nickname: 小林
+                picture: 'https://idp.example.com/avatars/example.png'
+                email: lin@example.com
+                is_global_admin: false
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+
+  /lark-gateway/v1/admin/apps:
+    get:
+      tags: [Admin]
+      operationId: adminListApps
+      summary: 全局管理员列出全部应用
+      description: |
+        返回所有尚未软删除的应用，以及网关已同步的飞书应用名称和头像，按 app_id 升序排列。
+        网关用应用自己的飞书凭据在注册后同步资料，并定期刷新启用应用的资料。
+        列表读取已保存的资料。尚无可用值的字段省略，刷新失败时保留上次成功同步的值。
+        [飞书开放平台：获取应用信息](https://open.feishu.cn/document/server-docs/application-v6/application/get)
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          $ref: '#/components/responses/AppList'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+    post:
+      tags: [Admin]
+      operationId: registerApp
+      summary: 注册真实飞书自建应用
+      description: |
+        请求正文的 app_id 填写飞书分配的 App ID。网关生成 UUID 作为应用表主键。
+        飞书 App ID 已登记时返回 409，包含已软删除的记录。
+        请求正文的 upstream_app_secret 直接填写真实飞书 App Secret，通过 HTTPS 提交。
+        网关加密持久化，创建、查询和更新响应只返回应用信息。日志和错误信息省略 Secret。
+        status 为 enabled 时，注册成功后启动并维护该应用的独立上游连接。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateApp'
+            example:
+              app_id: cli_0123456789abcdef
+              upstream_app_secret: example-feishu-app-secret
+              status: enabled
+      responses:
+        '201':
+          description: 已注册，返回应用信息和当前连接状态
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/App'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '409':
+          $ref: '#/components/responses/GatewayConflict'
+
+  /lark-gateway/v1/admin/apps/{appId}:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+    get:
+      tags: [Admin]
+      operationId: adminGetApp
+      summary: 全局管理员查询应用配置和上游连接状态
+      description: 按原 App ID 查询。已软删除的应用返回 status=deleted 和 deleted_at。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      responses:
+        '200':
+          $ref: '#/components/responses/AppDetails'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+    patch:
+      tags: [Admin]
+      operationId: updateApp
+      summary: 修改启用状态或上游 App Secret
+      description: |
+        将 status 设为 disabled 时，关闭该应用所有连接并撤销已签发的 token 和 ticket。
+        改回 enabled 后消费者可重新取票。提交 upstream_app_secret 时替换上游凭据、
+        清除缓存的上游 token，并为启用的应用重新建立上游连接。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateApp'
+            example:
+              status: disabled
+      responses:
+        '200':
+          description: 更新后的应用详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/App'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+        '409':
+          $ref: '#/components/responses/GatewayConflict'
+    delete:
+      tags: [Admin]
+      operationId: deleteApp
+      summary: 软删除应用
+      description: |
+        只要该应用下还有 status 为 enabled 或 disabled 的消费者，就返回 409。
+        冲突时应用和消费者的状态均保持原值。
+        所有消费者都已软删除，或应用从未创建消费者时，标记应用为 deleted，
+        记录 deleted_at，并停止其上游连接与重连。重复操作保留首次删除时间。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      responses:
+        '204':
+          description: 应用已软删除
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+        '409':
+          $ref: '#/components/responses/AppHasUndeletedConsumers'
+
+  /lark-gateway/v1/admin/apps/{appId}/consumers:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+    get:
+      tags: [Admin]
+      operationId: adminListConsumers
+      summary: 全局管理员列出应用的全部消费者
+      description: 返回该应用下所有尚未软删除的消费者及其权限，按 consumer_id 升序排列。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          $ref: '#/components/responses/ConsumerList'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+    post:
+      tags: [Admin]
+      operationId: createConsumer
+      summary: 创建消费者并签发其专属 App Secret
+      description: |
+        全局 admin 提交 consumer_name，网关生成 UUID consumer_id。
+        maintainer_user_ids 可指定一名或多名已登记用户，省略时仅将创建者设为 maintainer。
+        网关在同一事务中检查应用和用户，并创建消费者及全部初始 maintainer。
+        应用不存在、已软删除或任一指定用户未登记时返回 404。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateConsumer'
+            examples:
+              replyingConsumer:
+                value:
+                  consumer_name: botmux
+                  maintainer_user_ids:
+                    - 7ac8731e-cddf-4ab4-b0ef-45d737962c63
+                    - c113837f-d955-4589-985e-f0477e438b1e
+                  status: enabled
+                  event_types:
+                    - im.message.receive_v1
+                    - im.message.updated_v1
+                    - im.message.recalled_v1
+                    - card.action.trigger
+                  allow_websocket_response: true
+                  scopes:
+                    - 'im:message'
+                    - 'im:message.group_at_msg:readonly'
+                    - 'im:message.group_msg'
+                    - 'im:resource'
+                    - 'im:chat:read'
+                    - 'im:chat.members:read'
+                    - 'im:chat.members:write_only'
+                    - 'contact:user.base:readonly'
+                    - 'im:message.group_at_msg.include_bot:readonly'
+                    - 'application:application:self_manage'
+              observingConsumer:
+                value:
+                  consumer_name: observer
+                  status: enabled
+                  event_types: [im.message.receive_v1]
+                  allow_websocket_response: false
+                  scopes: ['im:message.group_at_msg:readonly']
+                  chat_ids: [oc_example]
+      responses:
+        '201':
+          description: 创建成功，返回生成的 consumer_id。Secret 只在本次响应返回。
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssuedConsumerCredential'
+              example:
+                consumer:
+                  app_id: cli_0123456789abcdef
+                  consumer_id: 63f7a076-c720-4735-a824-07dedc3b7c8f
+                  consumer_name: botmux
+                  status: enabled
+                  credential_version: 1
+                  event_types: [im.message.receive_v1, im.message.updated_v1, im.message.recalled_v1, card.action.trigger]
+                  allow_websocket_response: true
+                  scopes:
+                    - 'im:message'
+                    - 'im:message.group_at_msg:readonly'
+                    - 'im:message.group_msg'
+                    - 'im:resource'
+                    - 'im:chat:read'
+                    - 'im:chat.members:read'
+                    - 'im:chat.members:write_only'
+                    - 'contact:user.base:readonly'
+                    - 'im:message.group_at_msg.include_bot:readonly'
+                    - 'application:application:self_manage'
+                app_secret: example-consumer-secret-for-botmux
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+        '409':
+          $ref: '#/components/responses/GatewayConflict'
+
+  /lark-gateway/v1/admin/apps/{appId}/consumers/{consumerId}:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+      - $ref: '#/components/parameters/ConsumerId'
+    get:
+      tags: [Admin]
+      operationId: adminGetConsumer
+      summary: 全局管理员查询消费者的订阅和权限
+      description: 按原应用和消费者 ID 查询。已软删除的消费者返回 status=deleted 和 deleted_at。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      responses:
+        '200':
+          $ref: '#/components/responses/ConsumerDetails'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+    patch:
+      tags: [Admin]
+      operationId: adminUpdateConsumer
+      summary: 全局管理员更新消费者的名称、状态、订阅和权限
+      description: |
+        提供的数组整组替换。切换允许上行的消费者时，先关闭原消费者的 allow_websocket_response，
+        再为目标消费者开启。WebSocket 授权变化后，关闭此消费者现有连接并撤销未兑换
+        的 ticket。将 status 设为 disabled 时，也会撤销该消费者的 token。
+        HTTP 调用使用更新后的 scopes。已经提交给飞书的请求可能继续执行。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateConsumer'
+            example:
+              status: disabled
+      responses:
+        '200':
+          description: 更新后的消费者
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Consumer'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+        '409':
+          $ref: '#/components/responses/GatewayConflict'
+    delete:
+      tags: [Admin]
+      operationId: adminDeleteConsumer
+      summary: 全局管理员软删除消费者并撤销其凭据与连接
+      description: |
+        标记并保留消费者记录，使其 Secret、token 和 ticket 失效，并关闭连接。
+        该消费者从上行权限的唯一性检查中移除。重复操作返回 204 并保留首次删除时间。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      responses:
+        '204':
+          description: 消费者已软删除，其凭据和连接均已撤销
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+
+  /lark-gateway/v1/admin/apps/{appId}/consumers/{consumerId}/rotate-secret:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+      - $ref: '#/components/parameters/ConsumerId'
+    post:
+      tags: [Admin]
+      operationId: adminRotateConsumerSecret
+      summary: 全局管理员轮换消费者 App Secret
+      description: |
+        原子签发新 Secret 并撤销旧 Secret、token、ticket 和连接。
+        新 Secret 只出现在本次响应，丢失响应后可再次轮换。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      responses:
+        '200':
+          $ref: '#/components/responses/RotatedConsumerSecret'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+
+  /lark-gateway/v1/admin/apps/{appId}/consumers/{consumerId}/members:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+      - $ref: '#/components/parameters/ConsumerId'
+    get:
+      tags: [Admin]
+      operationId: adminListConsumerMembers
+      summary: 全局管理员列出消费者成员
+      description: 返回当前成员的角色及已同步的 OIDC 资料，按 user_id 升序排列。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          $ref: '#/components/responses/ConsumerMemberList'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+    post:
+      tags: [Admin]
+      operationId: adminAddConsumerMember
+      summary: 全局管理员添加消费者成员
+      description: |
+        使用已登记的 OIDC 用户 ID。已存在的成员返回 409。此前软删除的成员重新加入时，
+        以本次提交的角色创建新的有效成员关系，保留先前的软删除记录。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddConsumerMember'
+            example:
+              user_id: c113837f-d955-4589-985e-f0477e438b1e
+              role: developer
+      responses:
+        '201':
+          description: 已添加成员
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsumerMember'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+        '409':
+          $ref: '#/components/responses/MemberAlreadyExists'
+
+  /lark-gateway/v1/admin/apps/{appId}/consumers/{consumerId}/members/{userId}:
+    parameters:
+      - $ref: '#/components/parameters/AppId'
+      - $ref: '#/components/parameters/ConsumerId'
+      - $ref: '#/components/parameters/UserId'
+    patch:
+      tags: [Admin]
+      operationId: adminUpdateConsumerMember
+      summary: 全局管理员修改消费者成员角色
+      description: 修改角色后立即按新角色授权。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateConsumerMember'
+            example:
+              role: maintainer
+      responses:
+        '200':
+          description: 已更新成员
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsumerMember'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+    delete:
+      tags: [Admin]
+      operationId: adminDeleteConsumerMember
+      summary: 全局管理员软删除消费者成员
+      description: |
+        将成员关系标记为 deleted 并记录 deleted_at，移除后立即撤销成员权限。
+        重复删除已移除的成员时返回 204。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      responses:
+        '204':
+          description: 成员关系已软删除
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+
+  /lark-gateway/v1/admin/websockets:
+    get:
+      tags: [Admin]
+      operationId: adminListConsumerWebSockets
+      summary: 全局管理员查询消费者的 WebSocket 连接情况
+      description: |
+        跨应用查询下游 WebSocket 的实时状态，每个消费者一条记录，覆盖已连接、离线和停用。
+        仅查询未软删除的应用及消费者。可按 app_id、consumer_id、state 筛选，多个条件须同时满足。
+        按 app_id、consumer_id 升序返回。total 为分页前符合条件的记录数。
+        无匹配记录或页码超出范围时返回空 data。查询实时状态失败时返回 503。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      parameters:
+        - name: app_id
+          in: query
+          description: 精确匹配飞书应用 App ID。
+          schema:
+            $ref: '#/components/schemas/AppId'
+        - name: consumer_id
+          in: query
+          description: 精确匹配消费者 UUID。
+          schema:
+            $ref: '#/components/schemas/ConsumerId'
+        - name: state
+          in: query
+          description: 按下游连接状态筛选。
+          schema:
+            $ref: '#/components/schemas/ConsumerWebSocketState'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 消费者的下游 WebSocket 状态列表
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, total, page, page_size]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ConsumerWebSocketStatus'
+                  total:
+                    $ref: '#/components/schemas/TotalCount'
+                  page:
+                    $ref: '#/components/schemas/Page'
+                  page_size:
+                    $ref: '#/components/schemas/PageSize'
+              example:
+                data:
+                  - app_id: cli_0123456789abcdef
+                    consumer_id: 63f7a076-c720-4735-a824-07dedc3b7c8f
+                    state: connected
+                    connection:
+                      connection_id: ws_example_001
+                      connected_at: '2026-12-19T08:00:00Z'
+                      client_ip: 203.0.113.10
+                      user_agent: botmux/3.81.0
+                      last_ping_at: '2026-12-19T08:05:00Z'
+                total: 1
+                page: 1
+                page_size: 50
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
+
+  /lark-gateway/v1/admin/events:
+    get:
+      tags: [Admin]
+      operationId: adminListEventAudit
+      summary: 全局管理员查询 WebSocket 事件审计
+      description: |
+        跨应用查询，包括未归属消费者的记录。可按 app_id 限定应用，多个筛选条件须同时满足。
+        按记录时间和记录 ID 倒序排列。一条记录对应一个处理环节。
+        无匹配记录时返回 HTTP 200、空 data 和 total=0。
+        用 delivery_id 查看同一次飞书投递的接收、分发和回包。
+        分发成功表示网关已向下游连接写出消息。上行回包有独立记录。
+        审计范围为业务帧。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      parameters:
+        - $ref: '#/components/parameters/AuditAppId'
+        - $ref: '#/components/parameters/AuditConsumerId'
+        - $ref: '#/components/parameters/AuditFrom'
+        - $ref: '#/components/parameters/AuditTo'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: event_type
+          in: query
+          description: 飞书事件或回调类型
+          schema:
+            $ref: '#/components/schemas/EventType'
+        - name: delivery_id
+          in: query
+          description: 网关为一次飞书投递分配的关联 ID
+          schema:
+            type: string
+        - name: stage
+          in: query
+          description: 事件处理环节
+          schema:
+            $ref: '#/components/schemas/EventAuditStage'
+      responses:
+        '200':
+          $ref: '#/components/responses/EventAuditList'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
+
+  /lark-gateway/v1/admin/requests:
+    get:
+      tags: [Admin]
+      operationId: adminListOpenApiAudit
+      summary: 全局管理员查询 OpenAPI 代理请求审计
+      description: |
+        跨应用查询已确认应用归属的请求，包括未归属消费者的记录。
+        可按 app_id 限定应用，多个筛选条件须同时满足。按请求开始时间和请求 ID 倒序排列。
+        无匹配记录时返回 HTTP 200、空 data 和 total=0。
+        记录涵盖认证失败、授权拒绝、已转发请求及上游故障，可按 request_id 定位。
+        app_id 和 consumer_id 来自网关核实的身份绑定。
+        进行中的记录可以在请求结束后更新。重启后无法确认的调用标记为 unknown。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      parameters:
+        - $ref: '#/components/parameters/AuditAppId'
+        - $ref: '#/components/parameters/AuditConsumerId'
+        - $ref: '#/components/parameters/AuditFrom'
+        - $ref: '#/components/parameters/AuditTo'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: request_id
+          in: query
+          description: 网关生成的请求关联 ID
+          schema:
+            $ref: '#/components/schemas/RequestId'
+        - name: method
+          in: query
+          description: HTTP 方法
+          schema:
+            type: string
+            pattern: '^[A-Z]+$'
+        - name: path_template
+          in: query
+          description: 网关权限表的路由模板
+          schema:
+            type: string
+            example: /open-apis/im/v1/messages
+        - name: authorization
+          in: query
+          description: 网关鉴权结果
+          schema:
+            $ref: '#/components/schemas/OpenApiAuthorization'
+      responses:
+        '200':
+          $ref: '#/components/responses/OpenApiAuditList'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
+
+components:
+  securitySchemes:
+    userOidc:
+      type: openIdConnect
+      openIdConnectUrl: https://idp.example.com/.well-known/openid-configuration
+      description: |
+        部署时替换成实际 OIDC discovery 地址。客户端在 Authorization 发送面向网关的
+        用户 access token。登录时请求 openid profile email，以获取当前用户资料。
+        角色以网关配置及当前成员记录为准。
+    sdkTicket:
+      type: apiKey
+      in: query
+      name: ticket
+      description: SDK 握手端点签发的一次性凭据。网关的访问日志省略此参数。
+
+  parameters:
+    AppId:
+      name: appId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/AppId'
+    ConsumerId:
+      name: consumerId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/ConsumerId'
+    UserId:
+      name: userId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/UserId'
+    AuditAppId:
+      name: app_id
+      in: query
+      description: 精确匹配飞书 App ID。省略时查询所有应用。
+      schema:
+        $ref: '#/components/schemas/AppId'
+    AuditConsumerId:
+      name: consumer_id
+      in: query
+      description: 精确匹配消费者 UUID。
+      schema:
+        $ref: '#/components/schemas/ConsumerId'
+    AuditFrom:
+      name: from
+      in: query
+      description: 筛选开始时间，含该时刻
+      schema:
+        type: string
+        format: date-time
+    AuditTo:
+      name: to
+      in: query
+      description: 筛选结束时间，截止到该时刻之前
+      schema:
+        type: string
+        format: date-time
+    Page:
+      name: page
+      in: query
+      description: |
+        从 1 开始，可直接指定页码。超出结果范围时返回空 data 和当前 total。
+        无效分页参数返回 HTTP 400。
+      schema:
+        $ref: '#/components/schemas/Page'
+        default: 1
+    PageSize:
+      name: page_size
+      in: query
+      schema:
+        $ref: '#/components/schemas/PageSize'
+        default: 50
+  headers:
+    NoStore:
+      description: 响应禁止缓存
+      schema:
+        type: string
+        const: no-store
+
+  responses:
+    AppList:
+      description: 应用列表
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [data, total, page, page_size]
+            properties:
+              data:
+                type: array
+                items:
+                  $ref: '#/components/schemas/App'
+              total:
+                $ref: '#/components/schemas/TotalCount'
+              page:
+                $ref: '#/components/schemas/Page'
+              page_size:
+                $ref: '#/components/schemas/PageSize'
+          example:
+            data:
+              - app_id: cli_0123456789abcdef
+                app_name: 示例应用
+                avatar_url: https://example.com/avatars/feishu-app.png
+                status: enabled
+                upstream_state: connected
+            total: 1
+            page: 1
+            page_size: 50
+    AppDetails:
+      description: 应用详情
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/App'
+          examples:
+            connected:
+              value:
+                app_id: cli_0123456789abcdef
+                app_name: 示例应用
+                avatar_url: https://example.com/avatars/feishu-app.png
+                status: enabled
+                upstream_state: connected
+            deleted:
+              value:
+                app_id: cli_0123456789abcdef
+                status: deleted
+                upstream_state: disabled
+                deleted_at: '2026-12-19T09:00:00Z'
+    ConsumerList:
+      description: 消费者列表
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [data, total, page, page_size]
+            properties:
+              data:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Consumer'
+              total:
+                $ref: '#/components/schemas/TotalCount'
+              page:
+                $ref: '#/components/schemas/Page'
+              page_size:
+                $ref: '#/components/schemas/PageSize'
+          example:
+            data:
+              - app_id: cli_0123456789abcdef
+                consumer_id: 63f7a076-c720-4735-a824-07dedc3b7c8f
+                consumer_name: observer
+                status: enabled
+                credential_version: 1
+                event_types: [im.message.receive_v1]
+                scopes: ['im:message.group_at_msg:readonly']
+                allow_websocket_response: false
+            total: 1
+            page: 1
+            page_size: 50
+    ConsumerDetails:
+      description: 消费者详情
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Consumer'
+          examples:
+            deleted:
+              value:
+                app_id: cli_0123456789abcdef
+                consumer_id: 2208f99b-4207-4f09-8667-b3a9e2788fa4
+                consumer_name: observer
+                status: deleted
+                credential_version: 1
+                event_types: [im.message.receive_v1]
+                scopes: ['im:message.group_at_msg:readonly']
+                allow_websocket_response: false
+                deleted_at: '2026-12-19T09:00:00Z'
+    EventAuditList:
+      description: 事件审计记录
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [data, total, page, page_size]
+            properties:
+              data:
+                type: array
+                items:
+                  $ref: '#/components/schemas/EventAuditRecord'
+              total:
+                $ref: '#/components/schemas/TotalCount'
+              page:
+                $ref: '#/components/schemas/Page'
+              page_size:
+                $ref: '#/components/schemas/PageSize'
+          example:
+            page: 1
+            page_size: 50
+            total: 1
+            data:
+              - audit_id: b6ca6c27-bc6b-4ae9-92fa-aab7844111b3
+                occurred_at: '2026-12-19T08:05:00.020Z'
+                app_id: cli_0123456789abcdef
+                consumer_id: 63f7a076-c720-4735-a824-07dedc3b7c8f
+                delivery_id: delivery_002
+                event_type: card.action.trigger
+                event_id: evt_002
+                transport_message_id: wire_002
+                stage: upstream_ack
+                result: written
+                ack_source: consumer
+                ack_code: 200
+    OpenApiAuditList:
+      description: OpenAPI 代理请求审计记录
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [data, total, page, page_size]
+            properties:
+              data:
+                type: array
+                items:
+                  $ref: '#/components/schemas/OpenApiAuditRecord'
+              total:
+                $ref: '#/components/schemas/TotalCount'
+              page:
+                $ref: '#/components/schemas/Page'
+              page_size:
+                $ref: '#/components/schemas/PageSize'
+          example:
+            page: 1
+            page_size: 50
+            total: 1
+            data:
+              - request_id: d10c5ff9-bd7e-4f42-bf88-d4abe6a0e365
+                started_at: '2026-12-19T08:05:00.100Z'
+                app_id: cli_0123456789abcdef
+                consumer_id: 63f7a076-c720-4735-a824-07dedc3b7c8f
+                client_ip: 203.0.113.10
+                user_agent: botmux/3.81.0
+                method: POST
+                path_template: /open-apis/im/v1/messages
+                authorization: allowed
+                status: completed
+                http_status: 200
+                upstream_http_status: 200
+                upstream_request_id: feishu_trace_003
+                duration_ms: 46
+    RotatedConsumerSecret:
+      description: 轮换后新签发的消费者 App Secret
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [app_secret]
+            properties:
+              app_secret:
+                $ref: '#/components/schemas/ConsumerSecret'
+          example:
+            app_secret: example-rotated-consumer-app-secret
+    ConsumerMemberList:
+      description: 成员列表
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [data, total, page, page_size]
+            properties:
+              data:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ConsumerMember'
+              total:
+                $ref: '#/components/schemas/TotalCount'
+              page:
+                $ref: '#/components/schemas/Page'
+              page_size:
+                $ref: '#/components/schemas/PageSize'
+          example:
+            data:
+              - user_id: 7ac8731e-cddf-4ab4-b0ef-45d737962c63
+                nickname: 示例维护者
+                picture: https://idp.example.com/avatars/maintainer.png
+                email: maintainer@example.com
+                role: maintainer
+              - user_id: c113837f-d955-4589-985e-f0477e438b1e
+                nickname: 示例开发者
+                picture: https://idp.example.com/avatars/developer.png
+                email: developer@example.com
+                role: developer
+            total: 2
+            page: 1
+            page_size: 50
+    ConsumerWebSocketDetails:
+      description: 消费者的下游 WebSocket 连接状态
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ConsumerWebSocketStatus'
+          examples:
+            connected:
+              value:
+                app_id: cli_0123456789abcdef
+                consumer_id: 63f7a076-c720-4735-a824-07dedc3b7c8f
+                state: connected
+                connection:
+                  connection_id: ws_example_001
+                  connected_at: '2026-12-19T08:00:00Z'
+                  client_ip: 203.0.113.10
+                  user_agent: botmux/3.81.0
+                  last_ping_at: '2026-12-19T08:05:00Z'
+            disconnected:
+              value:
+                app_id: cli_0123456789abcdef
+                consumer_id: 63f7a076-c720-4735-a824-07dedc3b7c8f
+                state: disconnected
+                last_disconnected_at: '2026-12-19T08:05:30Z'
+    GatewayBadRequest:
+      description: 请求无效
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+    GatewayUnauthenticated:
+      description: 凭据缺失、无效或过期
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+    GatewayForbidden:
+      description: 调用方缺少该操作所需权限，或消费者已停用
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+    GatewayNotFound:
+      description: 应用、消费者、用户或成员关系不存在，或对应资源已软删除
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+    GatewayConflict:
+      description: 标识已存在，或此应用已有允许上行的消费者
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+          example:
+            error:
+              code: uplink_consumer_conflict
+              message: 此应用已有消费者设置 allow_websocket_response=true
+              request_id: bf00e17c-2c96-4c8b-96c7-00878163f220
+    AppHasUndeletedConsumers:
+      description: 应用仍有未软删除的消费者，包括停用的消费者。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+          example:
+            error:
+              code: app_has_undeleted_consumers
+              message: 请先软删除该应用下的全部消费者
+              request_id: bf00e17c-2c96-4c8b-96c7-00878163f220
+    GatewayUnavailable:
+      description: 上游未就绪或服务暂时不可用
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+    MemberAlreadyExists:
+      description: 用户已是该消费者的成员
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+          example:
+            error:
+              code: member_already_exists
+              message: 此用户已是消费者成员
+              request_id: bf00e17c-2c96-4c8b-96c7-00878163f220
+    InvalidFeishuRequest:
+      description: 请求格式无效
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/FeishuError'
+    RateLimited:
+      description: 请求频率超过网关限制
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/FeishuError'
+  schemas:
+    UserId:
+      type: string
+      format: uuid
+      description: 网关为可信 OIDC issuer 和 subject 的组合分配的稳定用户标识。
+    UserProfile:
+      type: object
+      additionalProperties: false
+      required: [user_id, is_global_admin]
+      properties:
+        user_id:
+          $ref: '#/components/schemas/UserId'
+        nickname:
+          type: string
+          description: OIDC 的 nickname。
+        picture:
+          type: string
+          format: uri
+          description: OIDC 的用户头像 URL。
+        email:
+          type: string
+          format: email
+          description: OIDC 的 email。
+        is_global_admin:
+          type: boolean
+    ConsumerMemberRole:
+      type: string
+      enum: [maintainer, developer]
+    AddConsumerMember:
+      type: object
+      additionalProperties: false
+      required: [user_id, role]
+      properties:
+        user_id:
+          $ref: '#/components/schemas/UserId'
+        role:
+          $ref: '#/components/schemas/ConsumerMemberRole'
+    UpdateConsumerMember:
+      type: object
+      additionalProperties: false
+      required: [role]
+      properties:
+        role:
+          $ref: '#/components/schemas/ConsumerMemberRole'
+    ConsumerMember:
+      type: object
+      additionalProperties: false
+      required: [user_id, role]
+      description: 成员角色及网关已同步的 OIDC 用户资料。尚无可用值的资料字段省略。
+      properties:
+        user_id:
+          $ref: '#/components/schemas/UserId'
+        nickname:
+          type: string
+          description: 该用户的 OIDC nickname。
+        picture:
+          type: string
+          format: uri
+          description: OIDC 的用户头像 URL。
+        email:
+          type: string
+          format: email
+          description: OIDC 的 email。
+        role:
+          $ref: '#/components/schemas/ConsumerMemberRole'
+    Page:
+      type: integer
+      minimum: 1
+      description: 从 1 开始的页码。
+      example: 3
+    PageSize:
+      type: integer
+      minimum: 1
+      maximum: 100
+      description: 每页最多返回的记录数。
+      example: 20
+    TotalCount:
+      type: integer
+      format: int64
+      minimum: 0
+      description: 当前调用方有权查看且符合筛选条件的总记录数，在分页前计算。
+    EventAuditStage:
+      type: string
+      enum: [received, delivery, consumer_reply, upstream_ack, reply_copy]
+      description: |
+        received 是网关收到并识别上游业务事件，delivery 是向一个消费者分发事件，
+        consumer_reply 是网关检查一个消费者回包，upstream_ack 是网关处理上游回包，
+        reply_copy 是向一个消费者复制合法回包。
+    EventAuditResult:
+      type: string
+      enum: [received, written, accepted, skipped, rejected, timeout, failed]
+      description: |
+        received 用于接收，accepted 用于接纳消费者回包，
+        written 表示向目标 WebSocket 写出。其余值描述网关的处理结果。
+    EventAuditRecord:
+      type: object
+      additionalProperties: false
+      required: [audit_id, occurred_at, app_id, stage, result]
+      properties:
+        audit_id:
+          type: string
+          format: uuid
+          description: 网关生成的事件审计记录主键。
+        occurred_at:
+          type: string
+          format: date-time
+        app_id:
+          $ref: '#/components/schemas/AppId'
+        consumer_id:
+          $ref: '#/components/schemas/ConsumerId'
+        delivery_id:
+          type: string
+          description: 一次上游投递的网关标识。可关联到原事件时返回。
+        event_type:
+          $ref: '#/components/schemas/EventType'
+        event_id:
+          type: string
+          description: 飞书业务事件 ID。飞书重推时可能重复。
+        transport_message_id:
+          type: string
+          description: pbbp2 传输头中的 message_id。
+        trace_id:
+          type: string
+          description: pbbp2 传输头中的 trace_id。飞书提供时返回。
+        stage:
+          $ref: '#/components/schemas/EventAuditStage'
+        result:
+          $ref: '#/components/schemas/EventAuditResult'
+        ack_source:
+          type: string
+          enum: [gateway, consumer]
+          description: 上游回包由谁生成。
+        ack_code:
+          type: integer
+          description: 上游回包的 SDK 状态码，例如 200 或 500。
+        reason_code:
+          type: string
+          description: 由网关生成的原因码，例如 scope_denied、consumer_offline 或 ack_timeout。
+    OpenApiAuthorization:
+      type: string
+      enum: [unauthenticated, denied, allowed]
+    RequestId:
+      type: string
+      format: uuid
+      description: 网关生成的请求 ID，同时作为 OpenAPI 请求审计的主键。
+      example: d10c5ff9-bd7e-4f42-bf88-d4abe6a0e365
+    ClientIp:
+      description: 由网关根据直接对端或受信代理链确定的客户端 IP。
+      anyOf:
+        - type: string
+          format: ipv4
+        - type: string
+          format: ipv6
+      example: 203.0.113.10
+    UserAgent:
+      type: [string, 'null']
+      description: 请求携带的 User-Agent，缺失时为 null。
+      example: botmux/3.81.0
+    OpenApiAuditRecord:
+      type: object
+      additionalProperties: false
+      required: [request_id, started_at, app_id, client_ip, user_agent, method, authorization, status]
+      properties:
+        request_id:
+          $ref: '#/components/schemas/RequestId'
+        started_at:
+          type: string
+          format: date-time
+        app_id:
+          $ref: '#/components/schemas/AppId'
+        consumer_id:
+          $ref: '#/components/schemas/ConsumerId'
+        client_ip:
+          $ref: '#/components/schemas/ClientIp'
+        user_agent:
+          $ref: '#/components/schemas/UserAgent'
+        method:
+          type: string
+          pattern: '^[A-Z]+$'
+        path_template:
+          type: string
+          description: 命中权限规则时记录路径模板。未匹配的请求省略。
+          example: /open-apis/im/v1/messages/{messageId}/reply
+        authorization:
+          $ref: '#/components/schemas/OpenApiAuthorization'
+        status:
+          type: string
+          enum: [pending, rejected, completed, failed, unknown]
+          description: completed 表示 HTTP 透传完成，unknown 表示无法确认请求结果。
+        http_status:
+          type: integer
+          minimum: 100
+          maximum: 599
+          description: 网关实际写出的 HTTP 状态。未写出时省略。
+        upstream_http_status:
+          type: integer
+          minimum: 100
+          maximum: 599
+          description: 飞书返回的 HTTP 状态。未收到上游响应时省略。
+        upstream_request_id:
+          type: string
+          description: 由飞书响应头提供的请求 ID。
+        duration_ms:
+          type: integer
+          minimum: 0
+          description: 从网关接收请求到该次请求结束的耗时。
+        reason_code:
+          type: string
+          description: 由网关生成的原因码，例如 route_denied、scope_denied 或 upstream_timeout。
+    ConsumerWebSocketState:
+      type: string
+      enum: [connected, disconnected, disabled]
+      description: |
+        connected 表示有有效下游连接，disconnected 表示当前离线，
+        disabled 表示应用或消费者已停用。
+    ConsumerWebSocketConnection:
+      type: object
+      additionalProperties: false
+      required: [connection_id, connected_at, client_ip, user_agent]
+      description: |
+        当前连接的元数据。IP 和 User-Agent 来自完成本次 WebSocket 升级的 HTTP 请求。
+        IP 默认取直接对端，仅当直接对端为受信代理时才按请求审计规则解析转发头。
+        未提供 User-Agent 时返回 null。重连后返回新连接的值。
+      properties:
+        connection_id:
+          type: string
+          description: 网关给本次连接分配的标识，每次重新连接时更新。
+        connected_at:
+          type: string
+          format: date-time
+          description: 完成 WebSocket 升级的时间。
+        client_ip:
+          $ref: '#/components/schemas/ClientIp'
+        user_agent:
+          $ref: '#/components/schemas/UserAgent'
+        last_ping_at:
+          type: string
+          format: date-time
+          description: 最近一次收到该连接 SDK 心跳的时间。尚未收到时省略。
+    ConsumerWebSocketStatus:
+      type: object
+      additionalProperties: false
+      required: [app_id, consumer_id, state]
+      properties:
+        app_id:
+          $ref: '#/components/schemas/AppId'
+        consumer_id:
+          $ref: '#/components/schemas/ConsumerId'
+        state:
+          $ref: '#/components/schemas/ConsumerWebSocketState'
+        connection:
+          $ref: '#/components/schemas/ConsumerWebSocketConnection'
+        last_disconnected_at:
+          type: string
+          format: date-time
+          description: 网关已知的最近断开时间。
+      oneOf:
+        - required: [state, connection]
+          properties:
+            state:
+              const: connected
+        - required: [state]
+          properties:
+            state:
+              enum: [disconnected, disabled]
+            connection: false
+    AppId:
+      type: string
+      pattern: '^cli_[0-9a-f]{16}$'
+      description: 飞书开放平台分配的 App ID。
+      example: cli_0123456789abcdef
+    ConsumerId:
+      type: string
+      format: uuid
+      description: 网关在创建消费者时分配的 UUID 主键。
+      example: 63f7a076-c720-4735-a824-07dedc3b7c8f
+    ConsumerName:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '\S'
+      description: 可修改的显示名称，允许重名。
+      example: botmux
+    ConsumerSecret:
+      type: string
+      minLength: 32
+      description: 网关生成的高熵 Secret，仅在签发和轮换响应中出现。
+    EventType:
+      type: string
+      pattern: '^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$'
+      example: im.message.receive_v1
+    EventSelectors:
+      type: array
+      uniqueItems: true
+      description: 为此消费者订阅的事件。空数组表示未订阅，显式填写 * 匹配所有类型。
+      items:
+        anyOf:
+          - $ref: '#/components/schemas/EventType'
+          - const: '*'
+    AllowWebSocketResponse:
+      type: boolean
+      description: |
+        允许为实际投递的在途事件向飞书发送上行响应消息。同一应用至多一个消费者可设为 true。
+        SDK 心跳由各连接处理。业务 HTTP 权限由 scopes 决定。
+    Scopes:
+      type: array
+      uniqueItems: true
+      items:
+        type: string
+        example: im:message:send_as_bot
+      description: 采用飞书原生 tenant scope 名称，用于事件投递及业务 OpenAPI 鉴权。
+
+    UpstreamAppSecret:
+      type: string
+      minLength: 1
+      format: password
+      writeOnly: true
+      description: 飞书开放平台签发的真实 App Secret。原值通过 HTTPS 提交，由网关加密存储。
+    ResourceStatus:
+      type: string
+      enum: [enabled, disabled]
+      description: 管理员通过创建和更新接口设置的启停状态。
+    StoredResourceStatus:
+      type: string
+      enum: [enabled, disabled, deleted]
+      description: 网关记录的资源状态。DELETE 将状态置为 deleted。
+    DeletedAt:
+      type: string
+      format: date-time
+      description: 首次软删除时间。status 为 deleted 时返回，其他状态省略。
+
+    CreateApp:
+      type: object
+      additionalProperties: false
+      required: [app_id, upstream_app_secret]
+      properties:
+        app_id:
+          $ref: '#/components/schemas/AppId'
+        upstream_app_secret:
+          $ref: '#/components/schemas/UpstreamAppSecret'
+        status:
+          $ref: '#/components/schemas/ResourceStatus'
+          default: enabled
+    UpdateApp:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        status:
+          $ref: '#/components/schemas/ResourceStatus'
+        upstream_app_secret:
+          $ref: '#/components/schemas/UpstreamAppSecret'
+    App:
+      type: object
+      additionalProperties: false
+      required: [app_id, status, upstream_state]
+      properties:
+        app_id:
+          $ref: '#/components/schemas/AppId'
+        app_name:
+          type: string
+          minLength: 1
+          readOnly: true
+          description: 从飞书同步的应用显示名称。尚无可用值时省略。
+          example: 示例应用
+        avatar_url:
+          type: string
+          format: uri
+          readOnly: true
+          description: 从飞书同步的应用头像 URL。尚无可用值时省略。
+          example: https://example.com/avatars/feishu-app.png
+        status:
+          $ref: '#/components/schemas/StoredResourceStatus'
+        deleted_at:
+          $ref: '#/components/schemas/DeletedAt'
+        upstream_state:
+          type: string
+          enum: [connecting, connected, disconnected, disabled]
+          description: 网关观测的上游 WebSocket 连接状态。应用停用或软删除时为 disabled。
+
+    ConsumerPolicy:
+      type: object
+      required: [event_types, scopes]
+      properties:
+        event_types:
+          $ref: '#/components/schemas/EventSelectors'
+        allow_websocket_response:
+          $ref: '#/components/schemas/AllowWebSocketResponse'
+          default: false
+        scopes:
+          $ref: '#/components/schemas/Scopes'
+        chat_ids:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            pattern: '^oc_[A-Za-z0-9]+$'
+          description: |
+            省略表示不额外限制会话，空数组表示不允许任何会话。此限制
+            只适用于 WebSocket 事件投递。设为 null 可在 PATCH 中清除。
+    CreateConsumer:
+      allOf:
+        - $ref: '#/components/schemas/ConsumerPolicy'
+        - type: object
+          required: [consumer_name]
+          properties:
+            consumer_name:
+              $ref: '#/components/schemas/ConsumerName'
+            maintainer_user_ids:
+              type: array
+              minItems: 1
+              uniqueItems: true
+              items:
+                $ref: '#/components/schemas/UserId'
+              description: 初始 maintainer 的已登记用户 UUID 列表。省略时仅使用创建者的 user_id。
+            status:
+              $ref: '#/components/schemas/ResourceStatus'
+              default: enabled
+      unevaluatedProperties: false
+    UpdateConsumer:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        consumer_name:
+          $ref: '#/components/schemas/ConsumerName'
+        status:
+          $ref: '#/components/schemas/ResourceStatus'
+        event_types:
+          $ref: '#/components/schemas/EventSelectors'
+        allow_websocket_response:
+          $ref: '#/components/schemas/AllowWebSocketResponse'
+        scopes:
+          $ref: '#/components/schemas/Scopes'
+        chat_ids:
+          oneOf:
+            - type: array
+              uniqueItems: true
+              items:
+                type: string
+                pattern: '^oc_[A-Za-z0-9]+$'
+            - type: 'null'
+    Consumer:
+      allOf:
+        - $ref: '#/components/schemas/ConsumerPolicy'
+        - type: object
+          required: [app_id, consumer_id, consumer_name, status, credential_version, allow_websocket_response]
+          properties:
+            app_id:
+              $ref: '#/components/schemas/AppId'
+            consumer_id:
+              $ref: '#/components/schemas/ConsumerId'
+              readOnly: true
+            consumer_name:
+              $ref: '#/components/schemas/ConsumerName'
+            status:
+              $ref: '#/components/schemas/StoredResourceStatus'
+            deleted_at:
+              $ref: '#/components/schemas/DeletedAt'
+            credential_version:
+              type: integer
+              minimum: 1
+      unevaluatedProperties: false
+    IssuedConsumerCredential:
+      type: object
+      additionalProperties: false
+      required: [consumer, app_secret]
+      properties:
+        consumer:
+          $ref: '#/components/schemas/Consumer'
+        app_secret:
+          $ref: '#/components/schemas/ConsumerSecret'
+    SdkCredentials:
+      type: object
+      required: [AppID, AppSecret]
+      properties:
+        AppID:
+          $ref: '#/components/schemas/AppId'
+        AppSecret:
+          $ref: '#/components/schemas/ConsumerSecret'
+    TokenCredentials:
+      type: object
+      required: [app_id, app_secret]
+      properties:
+        app_id:
+          $ref: '#/components/schemas/AppId'
+        app_secret:
+          $ref: '#/components/schemas/ConsumerSecret'
+    TenantToken:
+      type: object
+      required: [code, msg, tenant_access_token, expire]
+      properties:
+        code:
+          const: 0
+        msg:
+          type: string
+        tenant_access_token:
+          type: string
+          example: t-gw-example-token
+        expire:
+          type: integer
+          description: 有效期，单位秒
+          example: 7200
+    SdkEndpoint:
+      type: object
+      required: [code, msg, data]
+      properties:
+        code:
+          const: 0
+        msg:
+          type: string
+        data:
+          type: object
+          required: [URL, ClientConfig]
+          properties:
+            URL:
+              type: string
+              format: uri
+            ClientConfig:
+              type: object
+              required: [PingInterval, ReconnectCount, ReconnectInterval, ReconnectNonce]
+              properties:
+                PingInterval:
+                  type: integer
+                  minimum: 1
+                  description: 客户端心跳间隔，单位秒
+                ReconnectCount:
+                  type: integer
+                  minimum: -1
+                  description: 重连次数，-1 表示持续重试
+                ReconnectInterval:
+                  type: integer
+                  minimum: 1
+                  description: 重连间隔，单位秒
+                ReconnectNonce:
+                  type: integer
+                  minimum: 0
+                  description: 重连抖动窗口，单位秒
+    SdkEndpointError:
+      type: object
+      required: [code, msg, data]
+      properties:
+        code:
+          type: integer
+          enum: [403, 514, 1000040343]
+          description: 403 为消费者或应用停用，514 为凭据失败，1000040343 为可重试的上游暂不可用。
+        msg:
+          type: string
+        data:
+          type: object
+          maxProperties: 0
+          description: SDK 在读取失败码前会先解构 data。
+
+    FeishuError:
+      type: object
+      required: [code, msg]
+      additionalProperties: true
+      properties:
+        code:
+          type: integer
+          not:
+            const: 0
+        msg:
+          type: string
+    GatewayError:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message, request_id]
+          properties:
+            code:
+              type: string
+              example: invalid_request
+            message:
+              type: string
+            request_id:
+              $ref: '#/components/schemas/RequestId'

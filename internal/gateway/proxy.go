@@ -1,0 +1,252 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"path"
+	"regexp"
+	"strings"
+	"time"
+)
+
+var openAPIPathPattern = regexp.MustCompile(`^/open-apis/[A-Za-z0-9_./~-]+$`)
+
+func canonicalPath(r *http.Request) (string, error) {
+	p := r.URL.Path
+	if !strings.HasPrefix(p, "/open-apis/") {
+		return "", nil
+	}
+	if !openAPIPathPattern.MatchString(p) || r.URL.RawPath != "" {
+		// Values containing encoded separators or double escapes can match a
+		// different upstream route. Keep a single canonical representation.
+		return "", errInvalid
+	}
+	clean := path.Clean(p)
+	if clean != p && p != "/open-apis/bot/v3/info/" {
+		return "", errInvalid
+	}
+	return clean, nil
+}
+
+func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
+	started := time.Now().UTC()
+	id := requestID(r)
+	record := map[string]any{"request_id": id, "started_at": started, "client_ip": s.clientIP(r), "user_agent": userAgent(r), "method": r.Method, "authorization": "unauthenticated", "status": "pending"}
+	var app appRow
+	var consumer consumerView
+	status := 0
+	upstreamStatus := 0
+	var reason string
+	inserted := false
+	defer func() {
+		switch {
+		case status == 0:
+			record["status"] = "unknown"
+		case record["authorization"] != "allowed":
+			record["status"] = "rejected"
+		case reason != "":
+			record["status"] = "failed"
+		default:
+			record["status"] = "completed"
+		}
+		if status != 0 {
+			record["http_status"] = status
+		}
+		if upstreamStatus != 0 {
+			record["upstream_http_status"] = upstreamStatus
+		}
+		if reason != "" {
+			record["reason_code"] = reason
+		}
+		record["duration_ms"] = time.Since(started).Milliseconds()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		var err error
+		if inserted {
+			_, err = s.db.ExecContext(ctx, "UPDATE request_audit SET data=? WHERE id=?", jsonText(record), id)
+		} else {
+			_, err = s.db.ExecContext(ctx, "INSERT INTO request_audit(id,ts,app_uuid,consumer_id,data) VALUES(?,?,?,?,?)", id, started.UnixNano(), nullString(app.ID), nullString(consumer.ID), jsonText(record))
+		}
+		if err != nil {
+			slog.Error("write request audit", "request_id", id)
+		}
+	}()
+	reject := func(err *apiError, why string) { status = err.status; reason = why; writeError(w, r, err) }
+	token := bearer(r)
+	// Read the token's verified binding before checking current enablement.
+	if strings.HasPrefix(token, "t-gw-") && len(token) == 48 {
+		var expiry int64
+		var version int
+		err := s.db.QueryRowContext(r.Context(), "SELECT consumer_id,version,expires FROM tenant_tokens WHERE hash=?", digest(token)).Scan(&consumer.ID, &version, &expiry)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			reject(errUnavailable, "gateway_error")
+			return
+		}
+		if err == nil {
+			consumer, err = scanConsumer(s.db.QueryRowContext(r.Context(), "SELECT "+consumerColumns+consumerJoin+"WHERE c.id=?", consumer.ID))
+			if err != nil {
+				reject(errUnavailable, "gateway_error")
+				return
+			}
+			app, err = lookupApp(r.Context(), s.db, consumer.AppID)
+			if err != nil {
+				reject(errUnavailable, "gateway_error")
+				return
+			}
+			record["app_id"], record["consumer_id"] = app.AppID, consumer.ID
+			if expiry <= time.Now().Unix() || consumer.Version != version || consumer.Status != "enabled" || app.Status != "enabled" {
+				reject(errUnauthenticated, "token_inactive")
+				return
+			}
+		}
+	}
+	if consumer.ID == "" {
+		reject(errUnauthenticated, "invalid_token")
+		return
+	}
+	record["authorization"] = "denied"
+	p, err := canonicalPath(r)
+	if err != nil || p == "" {
+		reject(errInvalid, "ambiguous_path")
+		return
+	}
+	route := openAPIRule(r.Method, p)
+	if route == nil {
+		reject(errForbidden, "route_denied")
+		return
+	}
+	record["path_template"] = route.template
+	if !hasScopes(consumer.Scopes, route.groups) {
+		reject(errForbidden, "scope_denied")
+		return
+	}
+	if route.ownApp && p != "/open-apis/application/v6/applications/"+app.AppID {
+		reject(errForbidden, "app_mismatch")
+		return
+	}
+	record["authorization"] = "allowed"
+	upstreamToken, err := s.upstream.accessToken(r.Context(), app)
+	if err != nil {
+		reject(errUnavailable, "upstream_token")
+		return
+	}
+	if len(route.fields) > 0 && !hasFieldScopes(route.fields, consumer.Scopes) {
+		granted, err := s.upstream.grantedScopes(r.Context(), app, upstreamToken)
+		if err != nil || exposesDeniedFields(route.fields, granted, consumer.Scopes) {
+			record["authorization"] = "denied"
+			reject(errForbidden, "field_scope_denied")
+			return
+		}
+	}
+	// Recheck the binding and policy after a potentially slow upstream token fetch.
+	var stillValid bool
+	err = s.db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM tenant_tokens t JOIN consumers c ON c.id=t.consumer_id JOIN apps a ON a.id=c.app_uuid WHERE t.hash=? AND t.expires>? AND t.version=c.version AND c.status='enabled' AND a.status='enabled' AND a.credential_version=? AND c.scopes=?)`,
+		digest(token), time.Now().Unix(), app.Version, jsonText(consumer.Scopes)).Scan(&stillValid)
+	if err != nil {
+		reject(errUnavailable, "gateway_error")
+		return
+	}
+	if !stillValid {
+		record["authorization"] = "denied"
+		reject(errForbidden, "policy_changed")
+		return
+	}
+	if _, err := s.db.ExecContext(r.Context(), "INSERT INTO request_audit(id,ts,app_uuid,consumer_id,data) VALUES(?,?,?,?,?)", id, started.UnixNano(), app.ID, consumer.ID, jsonText(record)); err != nil {
+		reject(errUnavailable, "audit_unavailable")
+		return
+	}
+	inserted = true
+	target := *s.config.FeishuURL
+	target.Path = r.URL.Path
+	target.RawPath = r.URL.RawPath
+	target.RawQuery = r.URL.RawQuery
+	target.ForceQuery = r.URL.ForceQuery
+	up := r.Clone(r.Context())
+	up.URL = &target
+	up.Host = target.Host
+	up.RequestURI = ""
+	up.Header = r.Header.Clone()
+	stripHopHeaders(up.Header)
+	for _, header := range []string{"Cookie", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded", "X-Request-Id", "Proxy-Authorization"} {
+		up.Header.Del(header)
+	}
+	up.Header.Set("Authorization", "Bearer "+upstreamToken)
+	if _, ok := up.Header["User-Agent"]; !ok {
+		up.Header["User-Agent"] = nil
+	}
+	response, err := s.transport.RoundTrip(up)
+	if err != nil {
+		reject(errUnavailable, "upstream_transport")
+		return
+	}
+	defer response.Body.Close()
+	upstreamStatus = response.StatusCode
+	if upstreamID := response.Header.Get("X-Tt-Logid"); upstreamID != "" {
+		record["upstream_request_id"] = upstreamID
+	}
+	stripHopHeaders(response.Header)
+	for k, values := range response.Header {
+		if strings.EqualFold(k, "X-Request-Id") || strings.EqualFold(k, "Set-Cookie") {
+			continue
+		}
+		for _, v := range values {
+			w.Header().Add(k, v)
+		}
+	}
+	w.Header().Add("Content-Security-Policy", "sandbox; default-src 'none'")
+	status = response.StatusCode
+	w.WriteHeader(status)
+	if _, err := io.Copy(w, response.Body); err != nil {
+		reason = "stream_interrupted"
+	}
+}
+
+func stripHopHeaders(header http.Header) {
+	for _, connection := range header.Values("Connection") {
+		for token := range strings.SplitSeq(connection, ",") {
+			header.Del(strings.TrimSpace(token))
+		}
+	}
+	for _, field := range []string{"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "TE", "Trailer", "Transfer-Encoding", "Upgrade"} {
+		header.Del(field)
+	}
+}
+
+func (s *Server) feishuJSON(ctx context.Context, method, path string, query url.Values, token string, body, output any) error {
+	u := *s.config.FeishuURL
+	u.Path = path
+	u.RawQuery = query.Encode()
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewBufferString(jsonText(body))
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), reader)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if path == "/callback/ws/endpoint" {
+		req.Header.Set("locale", "zh")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return errUnavailable
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(output)
+}

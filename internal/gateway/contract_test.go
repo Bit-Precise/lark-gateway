@@ -1,0 +1,75 @@
+package gateway
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/Bit-Pricise/lark-gateway"
+)
+
+func TestAllOpenAPIPathsAreMounted(t *testing.T) {
+	g := startTest(t, http.NotFoundHandler(), "")
+	spec, err := larkgateway.Specifications.ReadFile("openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := regexp.MustCompile(`(?m)^  (/[A-Za-z0-9/{}_-]+):$|^    (get|post|patch|delete):$`)
+	params := strings.NewReplacer("{appId}", testApp, "{consumerId}", newID(), "{userId}", newID())
+	var path string
+	count := 0
+	for _, line := range paths.FindAllStringSubmatch(string(spec), -1) {
+		if line[1] != "" {
+			path = params.Replace(line[1])
+			continue
+		}
+		if path == "" {
+			continue
+		}
+		method := strings.ToUpper(line[2])
+		request := httptest.NewRequest(method, path, nil)
+		_, pattern := g.routes.Handler(request)
+		if !strings.HasPrefix(pattern, method+" ") || strings.HasSuffix(pattern, "/") {
+			t.Errorf("no operation handler for %s %s, resolved %q", method, path, pattern)
+		}
+		count++
+	}
+	if count < 35 {
+		t.Fatalf("only found %d OpenAPI operations", count)
+	}
+}
+
+func TestFrontendAndSpecServed(t *testing.T) {
+	g := startTest(t, http.NotFoundHandler(), "")
+	dir := t.TempDir()
+	g.config.WebDir = dir
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<h1>lark-gateway</h1>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]int{
+		"/":                                     307,
+		"/lark-gateway/":                        200,
+		"/lark-gateway/config.json":             200,
+		"/lark-gateway/spec/openapi.yaml":       200,
+		"/lark-gateway/spec/openapi.admin.yaml": 200,
+		"/lark-gateway/spec/openapi.user.yaml":  200,
+		"/lark-gateway/spec/other.yaml":         404,
+		"/lark-gateway/asset.js":                404,
+		"/lark-gateway/v1/unknown":              404,
+		"/healthz":                              200,
+		"/readyz":                               200,
+	} {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest("GET", path, nil).WithContext(context.Background())
+		g.ServeHTTP(recorder, request)
+		if recorder.Code != want {
+			t.Error(fmt.Sprintf("%s: got %d, want %d", path, recorder.Code, want))
+		}
+	}
+}

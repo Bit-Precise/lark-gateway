@@ -1,0 +1,7 @@
+apiVersion: v2
+name: lark-gateway
+description: Feishu WebSocket and OpenAPI gateway
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.25.0-0"
