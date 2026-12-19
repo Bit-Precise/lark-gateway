@@ -75,4 +75,10 @@ go run ./cmd/lark-gateway
 
 启动时配置 `LARK_GATEWAY_OIDC_ISSUER`、`LARK_GATEWAY_OIDC_AUDIENCE`、`LARK_GATEWAY_OIDC_CLIENT_ID`、`LARK_GATEWAY_ADMINS` 和 `LARK_GATEWAY_ENCRYPTION_KEY`。本地默认入口为 `http://localhost:8080/lark-gateway/`。其余环境变量见 [配置定义](internal/gateway/config.go)。
 
+可以单独运行飞书 Go SDK 兼容性测试。它用官方 SDK 调用取 token、发现连接地址和 WebSocket 三个端点，并用本地模拟的飞书服务验证自动取 token、心跳、消息投递和卡片回调响应。
+
+```bash
+go test -race -run '^TestFeishuGoSDKCompatibility$' -v ./internal/gateway
+```
+
 GitHub Actions 在 PR 和 main 上验证 Go、Web、Helm 和生成文档。推送版本标签如 `v0.1.0` 后，发布流程构建 amd64/arm64 镜像，发布 GHCR 镜像及 Helm OCI chart，并将 chart 附加到 GitHub Release。
