@@ -16,7 +16,13 @@ import { createAPI, type User } from "@/lib/api"
 import { Console } from "@/Console"
 
 type Session = { manager: UserManager; token?: string; profile?: User }
-type Discovery = { authority: string; client_id: string; audience: string }
+type Discovery = {
+  authority: string
+  client_id: string
+  audience: string
+  audience_parameter?: "resource" | "audience"
+  discovery_url?: string
+}
 
 async function startSession(): Promise<Session> {
   const response = await fetch("/lark-gateway/config.json", {
@@ -33,7 +39,12 @@ async function startSession(): Promise<Session> {
     post_logout_redirect_uri: redirect,
     response_type: "code",
     scope: "openid profile email",
-    resource: config.audience,
+    ...(config.discovery_url
+      ? { metadataUrl: new URL(config.discovery_url, location.origin).href }
+      : {}),
+    ...(config.audience_parameter === "audience"
+      ? { extraQueryParams: { audience: config.audience } }
+      : { resource: config.audience }),
     userStore: new WebStorageStateStore({ store: sessionStorage }),
     automaticSilentRenew: false,
   })

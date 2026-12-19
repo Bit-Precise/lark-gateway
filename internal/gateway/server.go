@@ -46,9 +46,11 @@ type Server struct {
 }
 
 type browserDiscovery struct {
-	Authority string `json:"authority"`
-	ClientID  string `json:"client_id"`
-	Audience  string `json:"audience"`
+	Authority         string `json:"authority"`
+	ClientID          string `json:"client_id"`
+	Audience          string `json:"audience"`
+	AudienceParameter string `json:"audience_parameter,omitempty"`
+	DiscoveryURL      string `json:"discovery_url,omitempty"`
 }
 
 func New(ctx context.Context, c Config) (*Server, error) {
@@ -66,8 +68,15 @@ func New(ctx context.Context, c Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.verify = oidcVerifier(provider, c.OIDCAudience, client)
-	s.discovery = browserDiscovery{c.OIDCIssuer, c.OIDCClientID, c.OIDCAudience}
+	s.verify = oidcVerifier(provider, c, client)
+	s.discovery = browserDiscovery{Authority: c.OIDCIssuer, ClientID: c.OIDCClientID, Audience: c.OIDCAudience, AudienceParameter: c.OIDCAudienceParameter}
+	if c.OIDCProxyTokenEndpoint {
+		s.discovery.DiscoveryURL = managementPrefix + "/oidc/discovery"
+		if err := s.registerOIDCBridge(provider); err != nil {
+			s.Close()
+			return nil, err
+		}
+	}
 	return s, nil
 }
 

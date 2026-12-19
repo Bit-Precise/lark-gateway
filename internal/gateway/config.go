@@ -19,7 +19,9 @@ type AdminIdentity struct {
 }
 
 type Config struct {
+	OIDCProxyTokenEndpoint, OIDCRequireClientID                      bool
 	Listen, Database, WebDir, OIDCIssuer, OIDCAudience, OIDCClientID string
+	OIDCAudienceParameter                                            string
 	PublicURL, FeishuURL                                             *url.URL
 	Admins                                                           []AdminIdentity
 	EncryptionKey                                                    []byte
@@ -32,6 +34,7 @@ func ConfigFromEnv() (Config, error) {
 		Listen: env("LARK_GATEWAY_LISTEN", ":8080"), Database: env("LARK_GATEWAY_DB", "data/gateway.db"),
 		WebDir: env("LARK_GATEWAY_WEB_DIR", "web/dist"), OIDCIssuer: os.Getenv("LARK_GATEWAY_OIDC_ISSUER"),
 		OIDCAudience: os.Getenv("LARK_GATEWAY_OIDC_AUDIENCE"), OIDCClientID: os.Getenv("LARK_GATEWAY_OIDC_CLIENT_ID"),
+		OIDCAudienceParameter: env("LARK_GATEWAY_OIDC_AUDIENCE_PARAMETER", "resource"),
 	}
 	var err error
 	c.PublicURL, err = baseURL(env("LARK_GATEWAY_PUBLIC_URL", "http://localhost:8080"))
@@ -50,6 +53,17 @@ func ConfigFromEnv() (Config, error) {
 	}
 	if _, err := baseURL(c.OIDCIssuer); err != nil || c.OIDCAudience == "" {
 		return c, errors.New("configure LARK_GATEWAY_OIDC_ISSUER and LARK_GATEWAY_OIDC_AUDIENCE")
+	}
+	if c.OIDCAudienceParameter != "resource" && c.OIDCAudienceParameter != "audience" {
+		return c, errors.New("OIDC audience parameter must be resource or audience")
+	}
+	c.OIDCProxyTokenEndpoint, err = strconv.ParseBool(env("LARK_GATEWAY_OIDC_PROXY_TOKEN_ENDPOINT", "false"))
+	if err != nil || c.OIDCProxyTokenEndpoint && c.OIDCClientID == "" {
+		return c, errors.New("OIDC token proxy requires a browser client ID")
+	}
+	c.OIDCRequireClientID, err = strconv.ParseBool(env("LARK_GATEWAY_OIDC_REQUIRE_CLIENT_ID", "false"))
+	if err != nil || c.OIDCRequireClientID && (c.OIDCClientID == "" || c.OIDCAudience == c.OIDCClientID) {
+		return c, errors.New("OIDC client-bound JWTs require a browser client ID and a distinct API audience")
 	}
 	c.EncryptionKey, err = base64.StdEncoding.DecodeString(os.Getenv("LARK_GATEWAY_ENCRYPTION_KEY"))
 	if err != nil || len(c.EncryptionKey) != 32 {

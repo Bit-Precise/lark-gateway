@@ -27,16 +27,19 @@ type user struct {
 	Admin    bool   `json:"is_global_admin"`
 }
 
-func oidcVerifier(provider *oidc.Provider, audience string, client *http.Client) func(*http.Request, bool) (identity, error) {
+func oidcVerifier(provider *oidc.Provider, config Config, client *http.Client) func(*http.Request, bool) (identity, error) {
 	verificationClient := *client
 	verificationClient.Timeout = 8 * time.Second
-	verifier := provider.VerifierContext(oidc.ClientContext(context.Background(), &verificationClient), &oidc.Config{ClientID: audience})
+	verifier := provider.VerifierContext(oidc.ClientContext(context.Background(), &verificationClient), &oidc.Config{ClientID: config.OIDCAudience})
 	type claims struct {
 		Nickname  string `json:"nickname"`
 		Picture   string `json:"picture"`
 		Email     string `json:"email"`
 		Type      string `json:"typ"`
 		NotBefore int64  `json:"nbf"`
+		ClientID  string `json:"client_id"`
+		TokenID   string `json:"jti"`
+		Nonce     string `json:"nonce"`
 	}
 	return func(r *http.Request, profile bool) (identity, error) {
 		raw := bearer(r)
@@ -62,6 +65,12 @@ func oidcVerifier(provider *oidc.Provider, audience string, client *http.Client)
 			return identity{}, errUnauthenticated
 		}
 		isAccessToken := strings.EqualFold(header.Type, "at+jwt") || strings.EqualFold(header.Type, "application/at+jwt") || strings.EqualFold(c.Type, "Bearer")
+		if config.OIDCRequireClientID {
+			// Some providers issue untyped access JWTs. Require a signed
+			// client_id and jti, with an audience distinct from the ID token.
+			isAccessToken = config.OIDCClientID != "" && config.OIDCAudience != config.OIDCClientID &&
+				c.ClientID == config.OIDCClientID && c.TokenID != "" && c.Nonce == ""
+		}
 		if !isAccessToken || c.NotBefore > time.Now().Unix() {
 			return identity{}, errUnauthenticated
 		}

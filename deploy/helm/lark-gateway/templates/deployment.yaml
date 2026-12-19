@@ -48,6 +48,12 @@ spec:
               value: {{ .Values.configuration.oidcAudience | quote }}
             - name: LARK_GATEWAY_OIDC_CLIENT_ID
               value: {{ .Values.configuration.oidcClientID | quote }}
+            - name: LARK_GATEWAY_OIDC_AUDIENCE_PARAMETER
+              value: {{ .Values.configuration.oidcAudienceParameter | quote }}
+            - name: LARK_GATEWAY_OIDC_PROXY_TOKEN_ENDPOINT
+              value: {{ .Values.configuration.oidcProxyTokenEndpoint | quote }}
+            - name: LARK_GATEWAY_OIDC_REQUIRE_CLIENT_ID
+              value: {{ .Values.configuration.oidcRequireClientID | quote }}
             - name: LARK_GATEWAY_ADMINS
               value: {{ .Values.configuration.admins | toJson | quote }}
             - name: LARK_GATEWAY_TRUSTED_PROXIES
