@@ -412,7 +412,6 @@ function PermissionChoices({
   loading,
   warning,
   listClassName,
-  selectAll = false,
   preserveExisting = false,
 }: {
   name: string
@@ -422,7 +421,6 @@ function PermissionChoices({
   loading: boolean
   warning?: string
   listClassName?: string
-  selectAll?: boolean
   preserveExisting?: boolean
 }) {
   const [query, setQuery] = useState("")
@@ -479,18 +477,16 @@ function PermissionChoices({
             onChange={setQuery}
           />
         </div>
-        {selectAll && (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={loading || matches.length === 0}
-            onClick={toggleAll}
-          >
-            {allSelected ? "取消全选" : "全选"}
-            {term ? "搜索结果" : ""}
-          </Button>
-        )}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={loading || matches.length === 0}
+          onClick={toggleAll}
+        >
+          {allSelected ? "取消全选" : "全选"}
+          {term ? "搜索结果" : ""}
+        </Button>
       </div>
       {loading && (
         <Skeleton aria-label={`正在读取${label}`} className="h-9 w-full" />
@@ -578,7 +574,6 @@ function ConsumerPermissions({
           initial={consumer?.event_types.filter((event) => event !== "*")}
           loading={!result}
           listClassName={listClassName}
-          selectAll
           preserveExisting={consumer?.event_types.includes("*")}
         />
       </FieldGroup>
@@ -657,26 +652,24 @@ function MaintainerChoices({ load }: { load: SearchPage<User> }) {
       )}
       <ChoiceList
         className="h-40"
-        options={visible.map((person) => ({
-          value: person.user_id,
-          label: (
-            <>
-              <Avatar size="sm">
-                <AvatarImage
-                  src={person.picture}
-                  referrerPolicy="no-referrer"
-                />
-                <AvatarFallback>
-                  {(person.nickname ?? person.email ?? "U").slice(0, 1)}
-                </AvatarFallback>
-              </Avatar>
-              <span className="wrap-anywhere">
-                {person.nickname || person.email || person.user_id}
-              </span>
-            </>
-          ),
-          description: person.nickname && person.email,
-        }))}
+        options={visible.map((person) => {
+          const nickname = person.nickname?.trim()
+          return {
+            value: person.user_id,
+            label: (
+              <>
+                <Avatar size="sm">
+                  <AvatarImage
+                    src={person.picture}
+                    referrerPolicy="no-referrer"
+                  />
+                  <AvatarFallback>{nickname?.slice(0, 1) || "U"}</AvatarFallback>
+                </Avatar>
+                <span className="wrap-anywhere">{nickname || "未设置昵称"}</span>
+              </>
+            ),
+          }
+        })}
         selected={selected.map((person) => person.user_id)}
         onChange={(id, checked) => {
           const person = visible.find((item) => item.user_id === id)
