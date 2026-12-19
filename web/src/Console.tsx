@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useRef,
   useState,
   type FormEvent,
   type ReactNode,
@@ -31,7 +32,14 @@ import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
@@ -328,15 +336,17 @@ function ChoiceList({
   options,
   selected,
   onChange,
+  className = "h-32",
 }: {
   options: Choice[]
   selected: string[]
   onChange: (value: string, checked: boolean) => void
+  className?: string
 }) {
   const id = useId()
   if (options.length === 0) return null
   return (
-    <ScrollArea className="h-32 rounded-md border">
+    <ScrollArea className={`rounded-md border ${className}`}>
       <FieldGroup className="gap-3 p-3">
         {options.map(({ value, label, description }, index) => {
           const row = `${id}-${index}`
@@ -401,6 +411,9 @@ function PermissionChoices({
   initial = [],
   loading,
   warning,
+  listClassName,
+  selectAll = false,
+  preserveExisting = false,
 }: {
   name: string
   label: string
@@ -408,8 +421,12 @@ function PermissionChoices({
   initial?: string[]
   loading: boolean
   warning?: string
+  listClassName?: string
+  selectAll?: boolean
+  preserveExisting?: boolean
 }) {
   const [query, setQuery] = useState("")
+  const [changed, setChanged] = useState(false)
   const [selected, setSelected] = useState<ConsumerOption[]>(() =>
     initial.map((value) => ({ value, description: "已配置" }))
   )
@@ -423,15 +440,27 @@ function PermissionChoices({
     if (!byValue.has(option.value)) byValue.set(option.value, option)
   }
   const selectedValues = selected.map((option) => option.value)
+  const selectedSet = new Set(selectedValues)
   const candidates = [...byValue.values()]
   const matches = candidates.filter(({ value, label, description }) =>
     [value, label, description].some((part) =>
       part?.toLowerCase().includes(term)
     )
   )
+  const allSelected =
+    matches.length > 0 &&
+    matches.every((option) => selectedSet.has(option.value))
+  function toggleAll() {
+    if (preserveExisting) setChanged(true)
+    const matchedValues = new Set(matches.map((option) => option.value))
+    setSelected((previous) => {
+      const rest = previous.filter((option) => !matchedValues.has(option.value))
+      return allSelected ? rest : [...rest, ...matches]
+    })
+  }
   const rows = [
     ...selected.map((option) => byValue.get(option.value) ?? option),
-    ...matches.filter((option) => !selectedValues.includes(option.value)),
+    ...matches.filter((option) => !selectedSet.has(option.value)),
   ].map(({ value, label, description }) => ({
     value,
     label: <span className="wrap-anywhere">{label ?? value}</span>,
@@ -440,29 +469,59 @@ function PermissionChoices({
       : description,
   }))
   return (
-    <FieldSet className="gap-2">
+    <FieldSet className="min-w-0 gap-2">
       <FieldLegend variant="label">{label}</FieldLegend>
-      <SearchInput label={`搜索${label}`} query={query} onChange={setQuery} />
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="min-w-0 flex-1">
+          <SearchInput
+            label={`搜索${label}`}
+            query={query}
+            onChange={setQuery}
+          />
+        </div>
+        {selectAll && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={loading || matches.length === 0}
+            onClick={toggleAll}
+          >
+            {allSelected ? "取消全选" : "全选"}
+            {term ? "搜索结果" : ""}
+          </Button>
+        )}
+      </div>
       {loading && (
         <Skeleton aria-label={`正在读取${label}`} className="h-9 w-full" />
       )}
       {warning && <FieldDescription role="status">{warning}</FieldDescription>}
+      {preserveExisting && !changed && (
+        <FieldDescription>
+          当前使用旧版通配订阅。调整事件选项并保存后，将按选中的具体事件订阅。
+        </FieldDescription>
+      )}
       {!loading && !warning && matches.length === 0 && (
         <FieldDescription>
           {term ? "没有匹配的候选项" : "暂无候选项"}
         </FieldDescription>
       )}
       <ChoiceList
+        className={listClassName}
         options={rows}
         selected={selectedValues}
-        onChange={(value, checked) =>
+        onChange={(value, checked) => {
+          if (preserveExisting) setChanged(true)
           setSelected((previous) =>
             checked
               ? [...previous, byValue.get(value) ?? { value }]
               : previous.filter((item) => item.value !== value)
           )
-        }
+        }}
       />
+      {preserveExisting && changed && (
+        <input type="hidden" name={name + "_changed"} value="true" />
+      )}
       {selectedValues.map((value) => (
         <input key={value} type="hidden" name={name} value={value} />
       ))}
@@ -493,30 +552,36 @@ function ConsumerPermissions({
   const result = useData(load, revision)
   const options = result?.value
   const scopesUnavailable = options?.scopes === null || result?.error
+  const listClassName = consumer ? undefined : "h-40 lg:h-56"
   return (
-    <>
-      <PermissionChoices
-        name="scopes"
-        label="飞书 scopes"
-        options={options?.scopes ?? []}
-        initial={consumer?.scopes}
-        loading={!result}
-        warning={
-          scopesUnavailable
-            ? "暂时无法读取飞书权限，已选项仍可保存。"
-            : undefined
-        }
-      />
-      <PermissionChoices
-        name="events"
-        label="事件类型"
-        options={[
-          { value: "*", label: "所有可转发的事件与回调" },
-          ...(options?.event_types ?? []),
-        ]}
-        initial={consumer?.event_types}
-        loading={!result}
-      />
+    <div className="space-y-4">
+      <FieldGroup
+        className={consumer ? undefined : "grid gap-4 lg:grid-cols-2"}
+      >
+        <PermissionChoices
+          name="scopes"
+          label="飞书 scopes"
+          options={options?.scopes ?? []}
+          initial={consumer?.scopes}
+          loading={!result}
+          listClassName={listClassName}
+          warning={
+            scopesUnavailable
+              ? "暂时无法读取飞书权限，已选项仍可保存。"
+              : undefined
+          }
+        />
+        <PermissionChoices
+          name="events"
+          label="事件类型"
+          options={options?.event_types ?? []}
+          initial={consumer?.event_types.filter((event) => event !== "*")}
+          loading={!result}
+          listClassName={listClassName}
+          selectAll
+          preserveExisting={consumer?.event_types.includes("*")}
+        />
+      </FieldGroup>
       {scopesUnavailable && (
         <Button
           type="button"
@@ -527,7 +592,7 @@ function ConsumerPermissions({
           重新读取飞书候选项
         </Button>
       )}
-    </>
+    </div>
   )
 }
 
@@ -591,6 +656,7 @@ function MaintainerChoices({ load }: { load: SearchPage<User> }) {
         <FieldDescription>没有匹配的用户</FieldDescription>
       )}
       <ChoiceList
+        className="h-40"
         options={visible.map((person) => ({
           value: person.user_id,
           label: (
@@ -680,7 +746,6 @@ function EditDialog({
   const [error, setError] = useState("")
   const [saving, setSaving] = useState(false)
   const [secret, setSecret] = useState("")
-  const [copied, setCopied] = useState(false)
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const data = new FormData(event.currentTarget)
@@ -723,28 +788,12 @@ function EditDialog({
         </DialogHeader>
         {secret ? (
           <div className="space-y-3">
-            <Input
-              readOnly
-              value={secret}
-              aria-label="App Secret"
-              className="font-mono"
-            />
+            <SecretValue secret={secret} />
             <DialogFooter>
               <Button variant="outline" onClick={onClose}>
                 关闭
               </Button>
-              <Button
-                onClick={() =>
-                  void navigator.clipboard
-                    .writeText(secret)
-                    .then(() => setCopied(true))
-                    .catch(() => setError("复制失败，请手动复制"))
-                }
-              >
-                {copied ? "已复制" : "复制"}
-              </Button>
             </DialogFooter>
-            {error && <ErrorAlert message={error} />}
           </div>
         ) : (
           <form className="space-y-4" onSubmit={save}>
@@ -771,6 +820,40 @@ function EditDialog({
         )}
       </DialogContent>
     </Dialog>
+  )
+}
+
+function SecretValue({ secret }: { secret: string }) {
+  const [copied, setCopied] = useState(false)
+  const [error, setError] = useState("")
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(secret)
+      setCopied(true)
+      setError("")
+    } catch {
+      setCopied(false)
+      setError("复制失败，请手动复制")
+    }
+  }
+  return (
+    <div className="space-y-2">
+      <div className="flex gap-2">
+        <Input
+          readOnly
+          value={secret}
+          aria-label="App Secret"
+          className="min-w-0 font-mono"
+        />
+        <Button type="button" variant="outline" onClick={() => void copy()}>
+          {copied ? "已复制" : "复制"}
+        </Button>
+      </div>
+      <span className="sr-only" role="status">
+        {copied ? "已复制" : ""}
+      </span>
+      {error && <ErrorAlert message={error} />}
+    </div>
   )
 }
 
@@ -868,6 +951,201 @@ function roleField(value = "developer") {
     />
   )
 }
+
+function ConsumerBasics({ consumer }: { consumer?: Consumer }) {
+  return (
+    <>
+      <TextField
+        name="name"
+        label="消费者名称"
+        value={consumer?.consumer_name}
+        required
+      />
+      {statusField(consumer?.status)}
+    </>
+  )
+}
+
+function ConsumerDeliveryFields({ consumer }: { consumer?: Consumer }) {
+  return (
+    <>
+      <TextField
+        name="chats"
+        label="限定会话 ID（每行一项）"
+        value={consumer?.chat_ids?.join("\n")}
+        multiline
+      />
+      <Field orientation="horizontal">
+        <Switch
+          name="restrictChats"
+          defaultChecked={consumer?.chat_ids !== undefined}
+          id="restrictChats"
+        />
+        <FieldLabel htmlFor="restrictChats">启用会话限制</FieldLabel>
+      </Field>
+      <Field orientation="horizontal">
+        <Switch
+          name="respond"
+          defaultChecked={consumer?.allow_websocket_response}
+          id="respond"
+        />
+        <FieldLabel htmlFor="respond">允许 WebSocket 回包</FieldLabel>
+      </Field>
+    </>
+  )
+}
+
+function consumerPolicy(data: FormData) {
+  return {
+    consumer_name: String(data.get("name")),
+    status: selectedStatus(data),
+    scopes: data.getAll("scopes").map(String),
+    event_types: data.getAll("events").map(String),
+    allow_websocket_response: data.get("respond") === "on",
+    chat_ids:
+      data.get("restrictChats") === "on" ? list(data.get("chats")) : undefined,
+  }
+}
+
+function CreateConsumerPage({
+  api,
+  app,
+  appPath,
+  loadUsers,
+}: {
+  api: API
+  app: App
+  appPath: string
+  loadUsers: SearchPage<User>
+}) {
+  const [error, setError] = useState("")
+  const [saving, setSaving] = useState(false)
+  const [issued, setIssued] = useState<{ consumerId: string; secret: string }>()
+  const submitting = useRef(false)
+  const heading = useRef<HTMLHeadingElement>(null)
+  useEffect(() => {
+    if (issued) heading.current?.focus()
+  }, [issued])
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (submitting.current) return
+    const data = new FormData(event.currentTarget)
+    const maintainers = data.getAll("maintainers").map(String)
+    submitting.current = true
+    setSaving(true)
+    setError("")
+    try {
+      const result = await api("createConsumer", {
+        path: { appId: app.app_id },
+        body: {
+          ...consumerPolicy(data),
+          maintainer_user_ids: maintainers.length ? maintainers : undefined,
+        },
+      })
+      setIssued({
+        consumerId: result.consumer.consumer_id,
+        secret: result.app_secret,
+      })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "创建失败")
+    } finally {
+      submitting.current = false
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="max-w-5xl space-y-5">
+      <div>
+        <h1 ref={heading} tabIndex={-1} className="text-xl font-semibold">
+          {issued ? "消费者已创建" : "创建消费者"}
+        </h1>
+        <p className="text-sm text-muted-foreground">
+          {app.app_name ?? app.app_id}
+        </p>
+      </div>
+      {issued ? (
+        <Card aria-label="消费者 App Secret">
+          <CardHeader>
+            <CardTitle>消费者 App Secret</CardTitle>
+            <CardDescription>
+              请现在复制并安全保存。离开此页后可通过轮换生成新凭据。
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <SecretValue secret={issued.secret} />
+          </CardContent>
+          <CardFooter className="justify-end">
+            <Button asChild>
+              <Link
+                to={consolePath({
+                  admin: true,
+                  tab: "apps",
+                  appId: app.app_id,
+                  consumerId: issued.consumerId,
+                })}
+                replace
+              >
+                查看消费者
+              </Link>
+            </Button>
+          </CardFooter>
+        </Card>
+      ) : (
+        <form className="space-y-4" onSubmit={save} aria-busy={saving}>
+          <Card>
+            <CardHeader>
+              <CardTitle>基本信息</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <FieldGroup className="grid gap-4 sm:grid-cols-2">
+                <ConsumerBasics />
+              </FieldGroup>
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader>
+              <CardTitle>权限与订阅</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <ConsumerPermissions api={api} admin appId={app.app_id} />
+            </CardContent>
+          </Card>
+          <div className="grid items-start gap-4 lg:grid-cols-2">
+            <Card>
+              <CardHeader>
+                <CardTitle>WebSocket 投递</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <FieldGroup className="gap-4">
+                  <ConsumerDeliveryFields />
+                </FieldGroup>
+              </CardContent>
+            </Card>
+            <Card>
+              <CardContent>
+                <MaintainerChoices load={loadUsers} />
+              </CardContent>
+            </Card>
+          </div>
+          {error && <ErrorAlert message={error} />}
+          <div className="flex justify-end gap-2">
+            {!saving && (
+              <Button variant="outline" asChild>
+                <Link to={appPath}>取消</Link>
+              </Button>
+            )}
+            <Button type="submit" disabled={saving}>
+              {saving ? "创建中…" : "创建消费者"}
+            </Button>
+          </div>
+        </form>
+      )}
+    </div>
+  )
+}
+
 const date = (value?: string | number | null) =>
   typeof value === "string" ? new Date(value).toLocaleString() : "—"
 
@@ -1173,7 +1451,14 @@ export default function Console({
   onAdminModeChange: (admin: boolean) => void
   onLogout: () => void
 }) {
-  const { admin, tab, appId, consumerId, section = "consumers" } = route
+  const {
+    admin,
+    tab,
+    appId,
+    consumerId,
+    createConsumer,
+    section = "consumers",
+  } = route
   const navigate = useNavigate()
   const appsPath = consolePath({ admin, tab: "apps" })
   const appPath = consolePath({ admin, tab: "apps", appId })
@@ -1427,76 +1712,34 @@ export default function Console({
     })
   }
 
-  function consumerEditor(edit?: Consumer) {
+  function consumerEditor(consumer: Consumer) {
     setEditor({
-      title: edit ? "修改消费者" : "创建消费者",
+      title: "修改消费者",
       wide: true,
       fields: (
         <>
-          <TextField
-            name="name"
-            label="消费者名称"
-            value={edit?.consumer_name}
-            required
-          />
-          {statusField(edit?.status)}
+          <ConsumerBasics consumer={consumer} />
           <ConsumerPermissions
             api={api}
             admin={admin}
-            appId={appId!}
-            consumer={edit}
+            appId={consumer.app_id}
+            consumer={consumer}
           />
-          <TextField
-            name="chats"
-            label="限定会话 ID（每行一项）"
-            value={edit?.chat_ids?.join("\n")}
-            multiline
-          />
-          <Field orientation="horizontal">
-            <Switch
-              name="restrictChats"
-              defaultChecked={edit?.chat_ids !== undefined}
-              id="restrictChats"
-            />
-            <FieldLabel htmlFor="restrictChats">启用会话限制</FieldLabel>
-          </Field>
-          <Field orientation="horizontal">
-            <Switch
-              name="respond"
-              defaultChecked={edit?.allow_websocket_response}
-              id="respond"
-            />
-            <FieldLabel htmlFor="respond">允许 WebSocket 回包</FieldLabel>
-          </Field>
-          {!edit && <MaintainerChoices load={loadUsers} />}
+          <ConsumerDeliveryFields consumer={consumer} />
         </>
       ),
       run: async (data) => {
-        const policy = {
-          consumer_name: String(data.get("name")),
-          status: selectedStatus(data),
-          scopes: data.getAll("scopes").map(String),
-          event_types: data.getAll("events").map(String),
-          allow_websocket_response: data.get("respond") === "on",
-        }
-        const chats =
-          data.get("restrictChats") === "on"
-            ? list(data.get("chats"))
-            : undefined
-        const maintainers = data.getAll("maintainers").map(String)
-        if (!edit) {
-          return api("createConsumer", {
-            path: { appId: appId! },
-            body: {
-              ...policy,
-              chat_ids: chats,
-              maintainer_user_ids: maintainers.length ? maintainers : undefined,
-            },
-          })
-        }
+        const { chat_ids, event_types, ...policy } = consumerPolicy(data)
         await api(admin ? "adminUpdateConsumer" : "updateConsumer", {
-          path: { appId: appId!, consumerId: edit.consumer_id },
-          body: { ...policy, chat_ids: chats ?? null },
+          path: { appId: consumer.app_id, consumerId: consumer.consumer_id },
+          body: {
+            ...policy,
+            event_types:
+              consumer.event_types.includes("*") && !data.has("events_changed")
+                ? undefined
+                : event_types,
+            chat_ids: chat_ids ?? null,
+          },
         })
         return undefined
       },
@@ -1553,14 +1796,16 @@ export default function Console({
           <span className="text-sm font-medium">
             {admin ? "全局管理" : "普通用户"}
           </span>
-          <Button
-            className="ml-auto"
-            variant="outline"
-            size="sm"
-            onClick={refresh}
-          >
-            <RefreshCw /> 刷新
-          </Button>
+          {!createConsumer && (
+            <Button
+              className="ml-auto"
+              variant="outline"
+              size="sm"
+              onClick={refresh}
+            >
+              <RefreshCw /> 刷新
+            </Button>
+          )}
         </header>
         <div className="mx-auto w-full max-w-7xl space-y-5 p-4 sm:p-6">
           {(consumerId ? consumerDetail : appDetail)?.error && (
@@ -1623,7 +1868,28 @@ export default function Console({
             </>
           )}
 
-          {appId && !consumerId && currentApp && (
+          {createConsumer && (
+            <>
+              <Button variant="ghost" size="sm" asChild>
+                <Link to={appPath}>
+                  <ArrowLeft /> 消费者
+                </Link>
+              </Button>
+              {currentApp?.status === "deleted" ? (
+                <ErrorAlert message="该应用已删除，无法创建消费者。" />
+              ) : (
+                currentApp && (
+                  <CreateConsumerPage
+                    api={api}
+                    app={currentApp}
+                    appPath={appPath}
+                    loadUsers={loadUsers}
+                  />
+                )
+              )}
+            </>
+          )}
+          {appId && !consumerId && !createConsumer && currentApp && (
             <>
               <Button variant="ghost" size="sm" asChild>
                 <Link to={appsPath}>
@@ -1695,8 +1961,17 @@ export default function Console({
               {section === "consumers" && (
                 <>
                   {admin && (
-                    <Button onClick={() => consumerEditor()}>
-                      <Plus /> 创建消费者
+                    <Button asChild>
+                      <Link
+                        to={consolePath({
+                          admin,
+                          tab,
+                          appId,
+                          createConsumer: true,
+                        })}
+                      >
+                        <Plus /> 创建消费者
+                      </Link>
                     </Button>
                   )}
                   <Collection<Consumer>
@@ -1846,7 +2121,11 @@ export default function Console({
                 <CardContent className="grid gap-4 text-sm sm:grid-cols-3">
                   <div>
                     <div className="text-muted-foreground">事件类型</div>
-                    <div>{currentConsumer.event_types.join("、") || "—"}</div>
+                    <div className="wrap-anywhere">
+                      {currentConsumer.event_types.includes("*")
+                        ? "旧版通配订阅"
+                        : currentConsumer.event_types.join("、") || "—"}
+                    </div>
                   </div>
                   <div>
                     <div className="text-muted-foreground">飞书 scopes</div>

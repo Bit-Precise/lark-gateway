@@ -73,7 +73,7 @@ export function createAPI(
     const response = await fetch(
       path + (query.size ? "?" + query.toString() : ""),
       {
-        method,
+        method: method.toUpperCase(),
         signal: options.signal,
         cache: "no-store",
         headers: {

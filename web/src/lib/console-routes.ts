@@ -8,6 +8,7 @@ export type ConsoleRoute = {
   tab: ConsoleTab
   appId?: string
   consumerId?: string
+  createConsumer?: boolean
   section?: AppSection
 }
 
@@ -16,11 +17,13 @@ export function consolePath({
   tab,
   appId,
   consumerId,
+  createConsumer,
   section,
 }: ConsoleRoute) {
   const base = (admin ? "/admin" : "") + "/" + tab
   if (!appId) return base
   const app = base + "/" + encodeURIComponent(appId)
+  if (createConsumer && admin) return app + "/consumers/new"
   if (consumerId) return app + "/consumers/" + encodeURIComponent(consumerId)
   return section && section !== "consumers" ? app + "/" + section : app
 }
@@ -34,6 +37,13 @@ export function matchConsoleRoute(pathname: string): ConsoleRoute | undefined {
     for (const tab of ["websockets", "events", "requests", "users"] as const) {
       if (matchPath({ path: "/" + tab, caseSensitive: true }, path))
         return { admin, tab }
+    }
+    const appId = matchPath(
+      { path: "/apps/:appId/consumers/new", caseSensitive: true },
+      path
+    )?.params.appId
+    if (appId && appIDPattern.test(appId)) {
+      return { admin, tab: "apps", appId, createConsumer: true }
     }
   }
 

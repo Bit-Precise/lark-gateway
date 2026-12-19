@@ -1339,6 +1339,7 @@ components:
         - status
         - credential_version
         - allow_websocket_response
+        - event_types
         properties:
           app_id:
             $ref: '#/components/schemas/AppId'
@@ -1347,6 +1348,8 @@ components:
             readOnly: true
           consumer_name:
             $ref: '#/components/schemas/ConsumerName'
+          event_types:
+            $ref: '#/components/schemas/EventSelectors'
           status:
             $ref: '#/components/schemas/StoredResourceStatus'
           deleted_at:
@@ -1366,6 +1369,14 @@ components:
       - disabled
       - deleted
       description: 网关记录的资源状态。DELETE 将状态置为 deleted。
+    EventSelectors:
+      type: array
+      uniqueItems: true
+      description: 已保存的飞书事件订阅。旧版配置可能包含 *。
+      items:
+        anyOf:
+        - $ref: '#/components/schemas/EventType'
+        - const: '*'
     ConsumerName:
       type: string
       minLength: 1
@@ -1376,11 +1387,8 @@ components:
     ConsumerPolicy:
       type: object
       required:
-      - event_types
       - scopes
       properties:
-        event_types:
-          $ref: '#/components/schemas/EventSelectors'
         allow_websocket_response:
           $ref: '#/components/schemas/AllowWebSocketResponse'
           default: false
@@ -1407,14 +1415,6 @@ components:
       description: |
         允许为实际投递的在途事件向飞书发送上行响应消息。同一应用至多一个消费者可设为 true。
         SDK 心跳由各连接处理。业务 HTTP 权限由 scopes 决定。
-    EventSelectors:
-      type: array
-      uniqueItems: true
-      description: 为此消费者订阅的飞书事件。空数组表示未订阅，填写 * 匹配网关支持的所有类型，投递仍校验授权。
-      items:
-        anyOf:
-        - $ref: '#/components/schemas/EventType'
-        - const: '*'
     UpdateConsumer:
       type: object
       additionalProperties: false
@@ -1425,7 +1425,7 @@ components:
         status:
           $ref: '#/components/schemas/ResourceStatus'
         event_types:
-          $ref: '#/components/schemas/EventSelectors'
+          $ref: '#/components/schemas/EventTypes'
         allow_websocket_response:
           $ref: '#/components/schemas/AllowWebSocketResponse'
         scopes:
@@ -1438,6 +1438,12 @@ components:
               type: string
               pattern: ^oc_[A-Za-z0-9]+$
           - type: 'null'
+    EventTypes:
+      type: array
+      uniqueItems: true
+      description: 要订阅的具体飞书事件 ID。空数组表示未订阅。
+      items:
+        $ref: '#/components/schemas/EventType'
     ResourceStatus:
       type: string
       enum:

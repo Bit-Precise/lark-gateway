@@ -896,8 +896,10 @@ export interface components {
         ConsumerSecret: string;
         /** @example im.message.receive_v1 */
         EventType: string;
-        /** @description 为此消费者订阅的飞书事件。空数组表示未订阅，填写 * 匹配网关支持的所有类型，投递仍校验授权。 */
+        /** @description 已保存的飞书事件订阅。旧版配置可能包含 *。 */
         EventSelectors: (components["schemas"]["EventType"] | "*")[];
+        /** @description 要订阅的具体飞书事件 ID。空数组表示未订阅。 */
+        EventTypes: components["schemas"]["EventType"][];
         /**
          * @description 允许为实际投递的在途事件向飞书发送上行响应消息。同一应用至多一个消费者可设为 true。
          *     SDK 心跳由各连接处理。业务 HTTP 权限由 scopes 决定。
@@ -957,7 +959,6 @@ export interface components {
             upstream_state: "connecting" | "connected" | "disconnected" | "disabled";
         };
         ConsumerPolicy: {
-            event_types: components["schemas"]["EventSelectors"];
             /** @default false */
             allow_websocket_response?: components["schemas"]["AllowWebSocketResponse"];
             scopes: components["schemas"]["Scopes"];
@@ -969,6 +970,7 @@ export interface components {
         };
         CreateConsumer: components["schemas"]["ConsumerPolicy"] & {
             consumer_name: components["schemas"]["ConsumerName"];
+            event_types: components["schemas"]["EventTypes"];
             /** @description 初始 maintainer 的已登记用户 UUID 列表。省略时仅使用创建者的 user_id。 */
             maintainer_user_ids?: components["schemas"]["UserId"][];
             /** @default enabled */
@@ -977,7 +979,7 @@ export interface components {
         UpdateConsumer: {
             consumer_name?: components["schemas"]["ConsumerName"];
             status?: components["schemas"]["ResourceStatus"];
-            event_types?: components["schemas"]["EventSelectors"];
+            event_types?: components["schemas"]["EventTypes"];
             allow_websocket_response?: components["schemas"]["AllowWebSocketResponse"];
             scopes?: components["schemas"]["Scopes"];
             chat_ids?: string[] | null;
@@ -986,6 +988,7 @@ export interface components {
             app_id: components["schemas"]["AppId"];
             readonly consumer_id: components["schemas"]["ConsumerId"];
             consumer_name: components["schemas"]["ConsumerName"];
+            event_types: components["schemas"]["EventSelectors"];
             status: components["schemas"]["StoredResourceStatus"];
             deleted_at?: components["schemas"]["DeletedAt"];
             credential_version: number;

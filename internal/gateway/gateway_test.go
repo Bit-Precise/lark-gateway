@@ -156,6 +156,28 @@ func TestManagementLifecycle(t *testing.T) {
 	call(t, g, "POST", api+"/admin/apps", "admin", `{"app_id":"`+testApp+`","upstream_app_secret":"different"}`, 409)
 }
 
+func TestConsumerEventSubscriptionWritesRequireExplicitIDs(t *testing.T) {
+	g := startTest(t, http.NotFoundHandler(), "")
+	register(t, g, "disabled")
+	addConsumer(t, g, `{"consumer_name":"wildcard","event_types":["*"],"scopes":[]}`, 400)
+	id, _ := addConsumer(t, g, `{"consumer_name":"observer","event_types":[],"scopes":[]}`, 201)
+	path := api + "/admin/apps/" + testApp + "/consumers/" + id
+	call(t, g, "PATCH", path, "admin", `{"event_types":["*"]}`, 400)
+
+	// A consumer created before explicit IDs were required can still be edited.
+	if _, err := g.db.Exec("UPDATE consumers SET event_types=? WHERE id=?", `["*"]`, id); err != nil {
+		t.Fatal(err)
+	}
+	renamed := call(t, g, "PATCH", path, "admin", `{"consumer_name":"renamed"}`, 200)
+	if jsonText(renamed["event_types"]) != `["*"]` {
+		t.Fatal(renamed)
+	}
+	updated := call(t, g, "PATCH", path, "admin", `{"event_types":["im.message.receive_v1"]}`, 200)
+	if jsonText(updated["event_types"]) != `["im.message.receive_v1"]` {
+		t.Fatal(updated)
+	}
+}
+
 func TestUserModeUsesMembershipPermissions(t *testing.T) {
 	g := startTest(t, http.NotFoundHandler(), "")
 	register(t, g, "disabled")

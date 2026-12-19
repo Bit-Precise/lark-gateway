@@ -2550,11 +2550,17 @@ components:
     EventSelectors:
       type: array
       uniqueItems: true
-      description: 为此消费者订阅的飞书事件。空数组表示未订阅，填写 * 匹配网关支持的所有类型，投递仍校验授权。
+      description: 已保存的飞书事件订阅。旧版配置可能包含 *。
       items:
         anyOf:
           - $ref: '#/components/schemas/EventType'
           - const: '*'
+    EventTypes:
+      type: array
+      uniqueItems: true
+      description: 要订阅的具体飞书事件 ID。空数组表示未订阅。
+      items:
+        $ref: '#/components/schemas/EventType'
     AllowWebSocketResponse:
       type: boolean
       description: |
@@ -2638,10 +2644,8 @@ components:
 
     ConsumerPolicy:
       type: object
-      required: [event_types, scopes]
+      required: [scopes]
       properties:
-        event_types:
-          $ref: '#/components/schemas/EventSelectors'
         allow_websocket_response:
           $ref: '#/components/schemas/AllowWebSocketResponse'
           default: false
@@ -2660,10 +2664,12 @@ components:
       allOf:
         - $ref: '#/components/schemas/ConsumerPolicy'
         - type: object
-          required: [consumer_name]
+          required: [consumer_name, event_types]
           properties:
             consumer_name:
               $ref: '#/components/schemas/ConsumerName'
+            event_types:
+              $ref: '#/components/schemas/EventTypes'
             maintainer_user_ids:
               type: array
               minItems: 1
@@ -2685,7 +2691,7 @@ components:
         status:
           $ref: '#/components/schemas/ResourceStatus'
         event_types:
-          $ref: '#/components/schemas/EventSelectors'
+          $ref: '#/components/schemas/EventTypes'
         allow_websocket_response:
           $ref: '#/components/schemas/AllowWebSocketResponse'
         scopes:
@@ -2702,7 +2708,7 @@ components:
       allOf:
         - $ref: '#/components/schemas/ConsumerPolicy'
         - type: object
-          required: [app_id, consumer_id, consumer_name, status, credential_version, allow_websocket_response]
+          required: [app_id, consumer_id, consumer_name, status, credential_version, allow_websocket_response, event_types]
           properties:
             app_id:
               $ref: '#/components/schemas/AppId'
@@ -2711,6 +2717,8 @@ components:
               readOnly: true
             consumer_name:
               $ref: '#/components/schemas/ConsumerName'
+            event_types:
+              $ref: '#/components/schemas/EventSelectors'
             status:
               $ref: '#/components/schemas/StoredResourceStatus'
             deleted_at:

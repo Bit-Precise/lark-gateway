@@ -49,7 +49,7 @@ func (in consumerChanges) apply(c *consumerView, create bool) error {
 		c.Status = *in.Status.Value
 	}
 	if in.EventTypes.Set {
-		if in.EventTypes.Value == nil || !uniqueValid(in.EventTypes.Value, func(v string) bool { return v == "*" || eventPattern.MatchString(v) }) {
+		if in.EventTypes.Value == nil || !uniqueValid(in.EventTypes.Value, eventPattern.MatchString) {
 			return errInvalid
 		}
 		c.EventTypes = in.EventTypes.Value
