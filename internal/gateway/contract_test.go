@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Bit-Pricise/lark-gateway"
+	"github.com/Bit-Precise/lark-gateway"
 )
 
 func TestAllOpenAPIPathsAreMounted(t *testing.T) {

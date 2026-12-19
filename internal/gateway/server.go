@@ -20,7 +20,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Bit-Pricise/lark-gateway"
+	"github.com/Bit-Precise/lark-gateway"
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/google/uuid"
 )

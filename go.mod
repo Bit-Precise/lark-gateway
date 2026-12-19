@@ -1,4 +1,4 @@
-module github.com/Bit-Pricise/lark-gateway
+module github.com/Bit-Precise/lark-gateway
 
 go 1.26
 

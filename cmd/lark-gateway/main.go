@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Bit-Pricise/lark-gateway/internal/gateway"
+	"github.com/Bit-Precise/lark-gateway/internal/gateway"
 )
 
 func run() error {
