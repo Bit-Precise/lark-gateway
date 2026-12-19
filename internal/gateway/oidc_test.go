@@ -23,7 +23,8 @@ func TestOIDCAccessTokenAudienceAndProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	var issuer string
-	var userInfoSubject = "admin"
+	var userInfo atomic.Value
+	userInfo.Store(map[string]string{"sub": "admin", "picture": "https://example.com/avatar.png", "email": "lin@example.com"})
 	oidc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/.well-known/openid-configuration":
@@ -31,7 +32,7 @@ func TestOIDCAccessTokenAudienceAndProfile(t *testing.T) {
 		case "/jwks":
 			writeJSON(w, 200, jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: public, KeyID: "key", Algorithm: "EdDSA", Use: "sig"}}})
 		case "/userinfo":
-			writeJSON(w, 200, map[string]string{"sub": userInfoSubject, "nickname": "小林", "picture": "https://example.com/avatar.png", "email": "lin@example.com"})
+			writeJSON(w, 200, userInfo.Load())
 		default:
 			http.NotFound(w, r)
 		}
@@ -76,15 +77,25 @@ func TestOIDCAccessTokenAudienceAndProfile(t *testing.T) {
 	}
 	first := request(access)
 	var u user
-	if first.Code != 200 || json.Unmarshal(first.Body.Bytes(), &u) != nil || !u.Admin || u.Email != "lin@example.com" || u.Nickname != "小林" {
+	if first.Code != 200 || json.Unmarshal(first.Body.Bytes(), &u) != nil || !u.Admin || u.Email != "lin@example.com" || u.Nickname != "" {
 		t.Fatal(first.Code, first.Body.String())
 	}
-	second := request(access)
-	var secondUser user
-	if second.Code != 200 || json.Unmarshal(second.Body.Bytes(), &secondUser) != nil || secondUser.ID != u.ID {
-		t.Fatal(second.Code, second.Body.String())
+	for _, example := range []struct {
+		nickname, name, username, want string
+	}{
+		{name: "小林", want: "小林"},
+		{nickname: "昵称", name: "姓名", username: "username", want: "昵称"},
+		{nickname: " ", name: "姓名", username: "username", want: "姓名"},
+		{username: "username", want: "username"},
+	} {
+		userInfo.Store(map[string]string{"sub": "admin", "nickname": example.nickname, "name": example.name, "preferred_username": example.username})
+		next := request(access)
+		var refreshed user
+		if next.Code != 200 || json.Unmarshal(next.Body.Bytes(), &refreshed) != nil || refreshed.ID != u.ID || refreshed.Nickname != example.want {
+			t.Fatalf("expected refreshed nickname %q: %d %s", example.want, next.Code, next.Body)
+		}
 	}
-	userInfoSubject = "someone-else"
+	userInfo.Store(map[string]string{"sub": "someone-else", "name": "wrong user"})
 	if status := request(access).Code; status != 401 {
 		t.Fatalf("mismatched subject status %d", status)
 	}

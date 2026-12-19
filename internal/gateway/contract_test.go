@@ -53,17 +53,20 @@ func TestFrontendAndSpecServed(t *testing.T) {
 		t.Fatal(err)
 	}
 	for path, want := range map[string]int{
-		"/":                                     307,
-		"/lark-gateway/":                        200,
-		"/lark-gateway/config.json":             200,
-		"/lark-gateway/spec/openapi.yaml":       200,
-		"/lark-gateway/spec/openapi.admin.yaml": 200,
-		"/lark-gateway/spec/openapi.user.yaml":  200,
-		"/lark-gateway/spec/other.yaml":         404,
-		"/lark-gateway/asset.js":                404,
-		"/lark-gateway/v1/unknown":              404,
-		"/healthz":                              200,
-		"/readyz":                               200,
+		"/":              307,
+		"/lark-gateway/": 200,
+		"/lark-gateway/apps/cli_0123456789abcdef/events": 200,
+		"/lark-gateway/admin/websockets":                 200,
+		"/lark-gateway/admin/users":                      200,
+		"/lark-gateway/config.json":                      200,
+		"/lark-gateway/spec/openapi.yaml":                200,
+		"/lark-gateway/spec/openapi.admin.yaml":          200,
+		"/lark-gateway/spec/openapi.user.yaml":           200,
+		"/lark-gateway/spec/other.yaml":                  404,
+		"/lark-gateway/asset.js":                         404,
+		"/lark-gateway/v1/unknown":                       404,
+		"/healthz":                                       200,
+		"/readyz":                                        200,
 	} {
 		recorder := httptest.NewRecorder()
 		request := httptest.NewRequest("GET", path, nil).WithContext(context.Background())

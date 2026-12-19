@@ -41,7 +41,8 @@ x-rbac:
     用户以可信 OIDC 发行方的 issuer 和 subject 标识。网关为该组合分配稳定的 user_id。
     首次通过认证时自动登记用户。当前用户可调用 GET /lark-gateway/v1/me 获取自己的 user_id。
     登录客户端请求 openid、profile 和 email。网关在首次认证和查询本人资料时同步
-    OIDC 的 nickname、picture、email。使用 UserInfo 时，响应的 sub 必须与
+    OIDC 的昵称、头像和邮箱。昵称依次取 nickname、name、preferred_username 中的首个非空值。
+    使用 UserInfo 时，响应的 sub 必须与
     已认证用户的 sub 一致。发行方未提供的资料字段省略。
     管理 API 使用签发给网关的用户 JWT access token。网关校验签名、issuer、audience、
     有效期和用户 subject。
@@ -2185,7 +2186,7 @@ components:
           $ref: '#/components/schemas/UserId'
         nickname:
           type: string
-          description: OIDC 的 nickname。
+          description: OIDC 的昵称，依次取 nickname、name、preferred_username 中的首个非空值。
         picture:
           type: string
           format: uri

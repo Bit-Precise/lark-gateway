@@ -1,5 +1,11 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react"
 import { UserManager, WebStorageStateStore } from "oidc-client-ts"
+import {
+  BrowserRouter,
+  Navigate,
+  useLocation,
+  useNavigate,
+} from "react-router-dom"
 import { Cable, LogIn } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
@@ -11,15 +17,20 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
+import { SidebarProvider } from "@/components/ui/sidebar"
+import { TooltipProvider } from "@/components/ui/tooltip"
 import { createAPI, type User } from "@/lib/api"
+import { consolePath, matchConsoleRoute } from "@/lib/console-routes"
 
 const Console = lazy(() => import("@/Console"))
+const consoleBase = "/lark-gateway"
+const adminModeKey = "lark-gateway.adminModeUser"
 
 type Session = { manager: UserManager; token?: string; profile?: User }
 async function startSession(): Promise<Session> {
   const config = await createAPI()("getBrowserOIDCConfig", {})
   if (!config.client_id) throw new Error("部署尚未配置 OIDC 浏览器客户端")
-  const redirect = location.origin + "/lark-gateway/"
+  const redirect = location.origin + consoleBase + "/"
   const manager = new UserManager({
     authority: config.authority,
     client_id: config.client_id,
@@ -42,7 +53,14 @@ async function startSession(): Promise<Session> {
   const auth = callback
     ? await manager.signinRedirectCallback()
     : await manager.getUser()
-  if (callback) history.replaceState(null, "", redirect)
+  if (callback) {
+    const returnPath =
+      typeof auth?.state === "string" && matchConsoleRoute(auth.state)
+        ? auth.state
+        : "/"
+    history.replaceState(null, "", consoleBase + returnPath)
+  }
+  if (callback || !auth || auth.expired) sessionStorage.removeItem(adminModeKey)
   if (!auth || auth.expired) return { manager }
   const token = auth.access_token
   const profile = await createAPI(token)("getCurrentUser", {})
@@ -72,6 +90,7 @@ export default function App() {
     if (!session?.token) return
     const { manager } = session
     return manager.events.addAccessTokenExpired(() => {
+      sessionStorage.removeItem(adminModeKey)
       sessionRequest = undefined
       void manager.removeUser().then(() => setSession({ manager }))
     })
@@ -79,14 +98,17 @@ export default function App() {
   const profile = session?.profile
   if (session?.token && profile) {
     return (
-      <ConsoleSession
-        key={profile.user_id}
-        token={session.token}
-        profile={profile}
-        onLogout={() =>
-          void session.manager.removeUser().then(() => location.reload())
-        }
-      />
+      <BrowserRouter basename={consoleBase}>
+        <ConsoleSession
+          key={profile.user_id}
+          token={session.token}
+          profile={profile}
+          onLogout={() => {
+            sessionStorage.removeItem(adminModeKey)
+            void session.manager.removeUser().then(() => location.reload())
+          }}
+        />
+      </BrowserRouter>
     )
   }
 
@@ -114,7 +136,9 @@ export default function App() {
               <Button
                 onClick={() =>
                   void session.manager
-                    .signinRedirect()
+                    .signinRedirect({
+                      state: location.pathname.slice(consoleBase.length),
+                    })
                     .catch((err: Error) => setError(err.message))
                 }
               >
@@ -139,23 +163,44 @@ function ConsoleSession({
   profile: User
   onLogout: () => void
 }) {
-  const [adminMode, setAdminMode] = useState(false)
-  const admin = profile.is_global_admin && adminMode
+  const [adminMode, setAdminMode] = useState(
+    () => sessionStorage.getItem(adminModeKey) === profile.user_id
+  )
+  const { pathname } = useLocation()
+  const navigate = useNavigate()
+  const route = matchConsoleRoute(pathname)
+  const admin = profile.is_global_admin && adminMode && route?.admin === true
   const api = useMemo(
     () => createAPI(token, admin ? "admin" : "user"),
     [token, admin]
   )
 
+  if (!route || (route.admin && !admin)) {
+    return <Navigate to="/apps" replace />
+  }
+
   return (
     <Suspense fallback={<Skeleton className="m-4 h-12 w-48" />}>
-      <Console
-        key={admin ? "admin" : "user"}
-        api={api}
-        profile={profile}
-        admin={admin}
-        onAdminModeChange={setAdminMode}
-        onLogout={onLogout}
-      />
+      <TooltipProvider>
+        <SidebarProvider>
+          <Console
+            key={consolePath(route)}
+            api={api}
+            profile={profile}
+            route={route}
+            onAdminModeChange={(enabled) => {
+              if (enabled && !profile.is_global_admin) return
+              if (enabled) sessionStorage.setItem(adminModeKey, profile.user_id)
+              else sessionStorage.removeItem(adminModeKey)
+              setAdminMode(enabled)
+              void navigate(consolePath({ admin: enabled, tab: "apps" }), {
+                replace: true,
+              })
+            }}
+            onLogout={onLogout}
+          />
+        </SidebarProvider>
+      </TooltipProvider>
     </Suspense>
   )
 }

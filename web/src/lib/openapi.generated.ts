@@ -640,7 +640,7 @@ export interface components {
         UserId: string;
         UserProfile: {
             user_id: components["schemas"]["UserId"];
-            /** @description OIDC 的 nickname。 */
+            /** @description OIDC 的昵称，依次取 nickname、name、preferred_username 中的首个非空值。 */
             nickname?: string;
             /**
              * Format: uri

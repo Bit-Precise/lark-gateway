@@ -10,16 +10,22 @@ import {
   Cable,
   ChevronLeft,
   ChevronRight,
+  ChevronsUpDown,
   CircleAlert,
   ClipboardList,
   Layers,
   LogOut,
+  Moon,
   Plus,
   RefreshCw,
   ScrollText,
+  Shield,
+  UserRound,
   Users,
   Workflow,
 } from "lucide-react"
+import { Link, useNavigate } from "react-router-dom"
+import { useTheme } from "@/components/theme-provider"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
@@ -33,6 +39,14 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import { Field, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import {
@@ -54,8 +68,6 @@ import {
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
-  SidebarProvider,
-  SidebarSeparator,
   SidebarTrigger,
   useSidebar,
 } from "@/components/ui/sidebar"
@@ -70,8 +82,13 @@ import {
 } from "@/components/ui/table"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
-import { TooltipProvider } from "@/components/ui/tooltip"
 import type { operations } from "@/lib/openapi.generated"
+import {
+  consolePath,
+  type AppSection,
+  type ConsoleRoute,
+  type ConsoleTab,
+} from "@/lib/console-routes"
 import {
   list,
   type API,
@@ -665,30 +682,31 @@ function Audits({
 
 const sections = [
   { id: "apps", label: "飞书应用", icon: Layers },
-  { id: "sockets", label: "连接", icon: Workflow },
+  { id: "websockets", label: "连接", icon: Workflow },
   { id: "events", label: "事件审计", icon: ScrollText },
   { id: "requests", label: "请求审计", icon: ClipboardList },
   { id: "users", label: "用户", icon: Users },
 ] as const
 
-type Section = (typeof sections)[number]["id"]
-
 function ConsoleSidebar({
   admin,
   profile,
   tab,
-  onNavigate,
   onAdminModeChange,
   onLogout,
 }: {
   admin: boolean
   profile: User
-  tab: Section
-  onNavigate: (tab: Section) => void
+  tab: ConsoleTab
   onAdminModeChange: (admin: boolean) => void
   onLogout: () => void
 }) {
   const { setOpenMobile } = useSidebar()
+  const { theme, setTheme } = useTheme()
+  const dark =
+    theme === "dark" ||
+    (theme === "system" &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches)
   return (
     <Sidebar>
       <SidebarHeader>
@@ -705,15 +723,14 @@ function ConsoleSidebar({
                   .filter(({ id }) => admin || id === "apps")
                   .map(({ id, label, icon: Icon }) => (
                     <SidebarMenuItem key={id}>
-                      <SidebarMenuButton
-                        isActive={tab === id}
-                        aria-current={tab === id ? "page" : undefined}
-                        onClick={() => {
-                          onNavigate(id)
-                          setOpenMobile(false)
-                        }}
-                      >
-                        <Icon /> <span>{label}</span>
+                      <SidebarMenuButton asChild isActive={tab === id}>
+                        <Link
+                          to={consolePath({ admin, tab: id })}
+                          aria-current={tab === id ? "page" : undefined}
+                          onClick={() => setOpenMobile(false)}
+                        >
+                          <Icon /> <span>{label}</span>
+                        </Link>
                       </SidebarMenuButton>
                     </SidebarMenuItem>
                   ))}
@@ -723,52 +740,60 @@ function ConsoleSidebar({
         </SidebarGroup>
       </SidebarContent>
       <SidebarFooter>
-        {profile.is_global_admin && (
-          <Field
-            className="justify-between gap-2 px-2 py-1"
-            orientation="horizontal"
-          >
-            <FieldLabel htmlFor="console-admin-mode">管理员模式</FieldLabel>
-            <Switch
-              id="console-admin-mode"
-              checked={admin}
-              onCheckedChange={onAdminModeChange}
-            />
-          </Field>
-        )}
-        <SidebarSeparator />
         <SidebarMenu>
           <SidebarMenuItem>
-            <SidebarMenuButton
-              asChild
-              size="lg"
-              className="h-auto min-h-12 cursor-default hover:bg-transparent"
-            >
-              <div>
-                <Avatar className="size-9">
-                  <AvatarImage
-                    src={profile.picture}
-                    referrerPolicy="no-referrer"
-                  />
-                  <AvatarFallback>
-                    {(profile.nickname ?? profile.email ?? "U").slice(0, 1)}
-                  </AvatarFallback>
-                </Avatar>
-                <div className="min-w-0 flex-1 text-sm">
-                  <p className="font-medium break-words">
-                    {profile.nickname ?? "未设置昵称"}
-                  </p>
-                  <p className="text-xs break-all text-muted-foreground">
-                    {profile.email ?? "未提供邮箱"}
-                  </p>
-                </div>
-              </div>
-            </SidebarMenuButton>
-          </SidebarMenuItem>
-          <SidebarMenuItem>
-            <SidebarMenuButton onClick={onLogout}>
-              <LogOut /> <span>退出登录</span>
-            </SidebarMenuButton>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <SidebarMenuButton
+                  size="lg"
+                  className="h-auto min-h-12"
+                  aria-label="账号菜单"
+                >
+                  <Avatar className="size-9">
+                    <AvatarImage
+                      src={profile.picture}
+                      referrerPolicy="no-referrer"
+                    />
+                    <AvatarFallback>
+                      {(profile.nickname ?? profile.email ?? "U").slice(0, 1)}
+                    </AvatarFallback>
+                  </Avatar>
+                  <div className="min-w-0 flex-1 text-sm">
+                    <p className="font-medium break-words">
+                      {profile.nickname ?? "未设置昵称"}
+                    </p>
+                    <p className="text-xs break-all text-muted-foreground">
+                      {profile.email ?? "未提供邮箱"}
+                    </p>
+                  </div>
+                  <ChevronsUpDown className="ml-auto" />
+                </SidebarMenuButton>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                align="start"
+                side="top"
+                className="w-(--radix-dropdown-menu-trigger-width)"
+              >
+                {profile.is_global_admin && (
+                  <DropdownMenuItem onSelect={() => onAdminModeChange(!admin)}>
+                    {admin ? <UserRound /> : <Shield />}
+                    {admin ? "切换到普通用户模式" : "进入管理员模式"}
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuCheckboxItem
+                  checked={dark}
+                  onCheckedChange={(checked) =>
+                    setTheme(checked ? "dark" : "light")
+                  }
+                >
+                  <Moon className="mr-2 size-4" /> 深色模式
+                </DropdownMenuCheckboxItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onSelect={onLogout}>
+                  <LogOut /> 退出登录
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </SidebarMenuItem>
         </SidebarMenu>
       </SidebarFooter>
@@ -779,25 +804,23 @@ function ConsoleSidebar({
 export default function Console({
   api,
   profile,
-  admin,
+  route,
   onAdminModeChange,
   onLogout,
 }: {
   api: API
   profile: User
-  admin: boolean
+  route: ConsoleRoute
   onAdminModeChange: (admin: boolean) => void
   onLogout: () => void
 }) {
-  const [tab, setTab] = useState<Section>("apps")
-  const [app, setApp] = useState<App>()
-  const [selected, setSelected] = useState<Consumer>()
-  const [section, setSection] = useState("consumers")
+  const { admin, tab, appId, consumerId, section = "consumers" } = route
+  const navigate = useNavigate()
+  const appsPath = consolePath({ admin, tab: "apps" })
+  const appPath = consolePath({ admin, tab: "apps", appId })
   const [revision, setRevision] = useState(0)
   const [editor, setEditor] = useState<Editor>()
   const refresh = () => setRevision((value) => value + 1)
-  const appId = app?.app_id
-  const consumerId = selected?.consumer_id
   const loadApp = useCallback(
     (signal: AbortSignal) =>
       api(admin ? "adminGetApp" : "getApp", {
@@ -830,10 +853,13 @@ export default function Console({
     },
     [api, admin, appId, consumerId]
   )
-  const currentApp =
-    useData(appId ? loadApp : undefined, revision)?.value ?? app
-  const currentConsumer =
-    useData(consumerId ? loadConsumer : undefined, revision)?.value ?? selected
+  const appDetail = useData(appId ? loadApp : undefined, revision)
+  const consumerDetail = useData(
+    consumerId ? loadConsumer : undefined,
+    revision
+  )
+  const currentApp = appDetail?.value
+  const currentConsumer = consumerDetail?.value
   const socket = useData(consumerId ? loadSocket : undefined, revision)
 
   const loadApps = useCallback<LoadPage<App>>(
@@ -999,11 +1025,6 @@ export default function Console({
     (membership?.path === consumerId &&
       membership?.revision === revision &&
       membership.role === "maintainer")
-  const selectApp = (entry: App) => {
-    setApp(entry)
-    setSelected(undefined)
-    setSection("consumers")
-  }
   const confirm = (title: string, description: string, run: Editor["run"]) =>
     setEditor({ title, description, button: "确认", destructive: true, run })
 
@@ -1170,479 +1191,491 @@ export default function Console({
     <div className="flex flex-wrap items-center gap-2">{right}</div>
   )
   return (
-    <TooltipProvider>
-      <SidebarProvider>
-        <ConsoleSidebar
-          admin={admin}
-          profile={profile}
-          tab={tab}
-          onNavigate={(next) => {
-            setTab(next)
-            setApp(undefined)
-            setSelected(undefined)
-            setSection("consumers")
-          }}
-          onAdminModeChange={onAdminModeChange}
-          onLogout={onLogout}
-        />
-        <SidebarInset className="min-w-0">
-          <header className="flex h-14 items-center gap-3 border-b px-4 sm:px-6">
-            <SidebarTrigger aria-label="切换侧边栏" />
-            <span className="text-sm font-medium">
-              {admin ? "全局管理" : "普通用户"}
-            </span>
-            <Button
-              className="ml-auto"
-              variant="outline"
-              size="sm"
-              onClick={refresh}
-            >
-              <RefreshCw /> 刷新
-            </Button>
-          </header>
-          <div className="mx-auto w-full max-w-7xl space-y-5 p-4 sm:p-6">
-            {tab === "apps" && !app && (
-              <>
-                <div className="flex items-center justify-between">
-                  <h1 className="text-xl font-semibold">飞书应用</h1>
-                  {admin && (
-                    <Button onClick={() => appEditor()}>
-                      <Plus /> 注册应用
-                    </Button>
-                  )}
-                </div>
-                <Collection<App>
-                  load={loadApps}
-                  revision={revision}
-                  rowKey={(a) => a.app_id}
-                  columns={[
-                    {
-                      title: "应用",
-                      render: (a) => (
-                        <Button
-                          variant="link"
-                          className="px-0"
-                          onClick={() => selectApp(a)}
+    <>
+      <ConsoleSidebar
+        admin={admin}
+        profile={profile}
+        tab={tab}
+        onAdminModeChange={onAdminModeChange}
+        onLogout={onLogout}
+      />
+      <SidebarInset className="min-w-0">
+        <header className="flex h-14 items-center gap-3 border-b px-4 sm:px-6">
+          <SidebarTrigger aria-label="切换侧边栏" />
+          <span className="text-sm font-medium">
+            {admin ? "全局管理" : "普通用户"}
+          </span>
+          <Button
+            className="ml-auto"
+            variant="outline"
+            size="sm"
+            onClick={refresh}
+          >
+            <RefreshCw /> 刷新
+          </Button>
+        </header>
+        <div className="mx-auto w-full max-w-7xl space-y-5 p-4 sm:p-6">
+          {(consumerId ? consumerDetail : appDetail)?.error && (
+            <ErrorAlert
+              message={(consumerId ? consumerDetail : appDetail)?.error ?? ""}
+            />
+          )}
+          {appId && !(consumerId ? consumerDetail : appDetail) && (
+            <Skeleton className="h-12 w-full" />
+          )}
+          {tab === "apps" && !appId && (
+            <>
+              <div className="flex items-center justify-between">
+                <h1 className="text-xl font-semibold">飞书应用</h1>
+                {admin && (
+                  <Button onClick={() => appEditor()}>
+                    <Plus /> 注册应用
+                  </Button>
+                )}
+              </div>
+              <Collection<App>
+                load={loadApps}
+                revision={revision}
+                rowKey={(a) => a.app_id}
+                columns={[
+                  {
+                    title: "应用",
+                    render: (a) => (
+                      <Button variant="link" className="px-0" asChild>
+                        <Link
+                          to={consolePath({
+                            admin,
+                            tab: "apps",
+                            appId: a.app_id,
+                          })}
                         >
                           <Avatar>
                             <AvatarImage
                               src={a.avatar_url}
                               referrerPolicy="no-referrer"
                             />
-                            <AvatarFallback>飞</AvatarFallback>
+                              <AvatarFallback aria-hidden="true">飞</AvatarFallback>
                           </Avatar>
                           {a.app_name ?? a.app_id}
-                        </Button>
-                      ),
-                    },
-                    { title: "App ID", render: (a) => <code>{a.app_id}</code> },
-                    {
-                      title: "状态",
-                      render: (a) => <Status value={a.status} />,
-                    },
-                    {
-                      title: "上游连接",
-                      render: (a) => <Status value={a.upstream_state} />,
-                    },
-                  ]}
-                />
-              </>
-            )}
-
-            {tab === "apps" && app && !selected && currentApp && (
-              <>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setApp(undefined)}
-                >
-                  <ArrowLeft /> 飞书应用
-                </Button>
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h1 className="text-xl font-semibold">
-                      {currentApp.app_name ?? currentApp.app_id}
-                    </h1>
-                    <p className="text-sm text-muted-foreground">
-                      {currentApp.app_id}
-                    </p>
-                  </div>
-                  {actions(
-                    <>
-                      <Status value={currentApp.upstream_state} />
-                      {admin && (
-                        <>
-                          <Button
-                            variant="outline"
-                            onClick={() => appEditor(currentApp)}
-                          >
-                            修改应用
-                          </Button>
-                          <Button
-                            variant="destructive"
-                            onClick={() =>
-                              confirm(
-                                "软删除应用",
-                                "应用下的消费者需要先软删除。",
-                                async () => {
-                                  await api("deleteApp", {
-                                    path: { appId: currentApp.app_id },
-                                  })
-                                  setApp(undefined)
-                                  return undefined
-                                }
-                              )
-                            }
-                          >
-                            删除应用
-                          </Button>
-                        </>
-                      )}
-                    </>
-                  )}
-                </div>
-                <Tabs value={section} onValueChange={setSection}>
-                  <TabsList>
-                    <TabsTrigger value="consumers">消费者</TabsTrigger>
-                    <TabsTrigger value="events">事件审计</TabsTrigger>
-                    <TabsTrigger value="requests">请求审计</TabsTrigger>
-                  </TabsList>
-                </Tabs>
-                {section === "consumers" && (
-                  <>
-                    {admin && (
-                      <Button onClick={() => consumerEditor()}>
-                        <Plus /> 创建消费者
+                        </Link>
                       </Button>
-                    )}
-                    <Collection<Consumer>
-                      key={appId}
-                      load={loadConsumers}
-                      revision={revision}
-                      rowKey={(c) => c.consumer_id}
-                      columns={[
-                        {
-                          title: "消费者",
-                          render: (c) => (
-                            <Button
-                              variant="link"
-                              className="px-0"
-                              onClick={() => setSelected(c)}
-                            >
-                              {c.consumer_name}
-                            </Button>
-                          ),
-                        },
-                        {
-                          title: "状态",
-                          render: (c) => <Status value={c.status} />,
-                        },
-                        {
-                          title: "WebSocket 回包",
-                          render: (c) =>
-                            c.allow_websocket_response ? "允许" : "关闭",
-                        },
-                        {
-                          title: "消费者 UUID",
-                          render: (c) => <code>{c.consumer_id}</code>,
-                        },
-                      ]}
-                    />
-                  </>
-                )}
-                {section === "events" && (
-                  <Audits
-                    key={app.app_id + "events"}
-                    load={loadEvents}
-                    events
-                    revision={revision}
-                    crossApp={admin}
-                    appID={app.app_id}
-                  />
-                )}
-                {section === "requests" && (
-                  <Audits
-                    key={app.app_id + "requests"}
-                    load={loadRequests}
-                    events={false}
-                    revision={revision}
-                    crossApp={admin}
-                    appID={app.app_id}
-                  />
-                )}
-              </>
-            )}
-
-            {tab === "apps" && currentConsumer && selected && (
-              <>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setSelected(undefined)}
-                >
-                  <ArrowLeft /> 消费者
-                </Button>
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h1 className="text-xl font-semibold">
-                      {currentConsumer.consumer_name}
-                    </h1>
-                    <p className="text-sm text-muted-foreground">
-                      {currentConsumer.consumer_id}
-                    </p>
-                  </div>
-                  {actions(
-                    <>
-                      <Status value={currentConsumer.status} />
-                      <Button
-                        variant="outline"
-                        onClick={() => consumerEditor(currentConsumer)}
-                      >
-                        修改配置
-                      </Button>
-                      <Button
-                        variant="outline"
-                        onClick={() =>
-                          confirm(
-                            "轮换 App Secret",
-                            "新凭据签发后，旧凭据及连接立即失效。",
-                            async () =>
-                              api(
-                                admin
-                                  ? "adminRotateConsumerSecret"
-                                  : "rotateConsumerSecret",
-                                {
-                                  path: {
-                                    appId: appId!,
-                                    consumerId: selected.consumer_id,
-                                  },
-                                }
-                              )
-                          )
-                        }
-                      >
-                        轮换 Secret
-                      </Button>
-                      <Button
-                        variant="destructive"
-                        onClick={() =>
-                          confirm(
-                            "软删除消费者",
-                            "删除会撤销该消费者的凭据并关闭连接。",
-                            async () => {
-                              await api(
-                                admin
-                                  ? "adminDeleteConsumer"
-                                  : "deleteConsumer",
-                                {
-                                  path: {
-                                    appId: appId!,
-                                    consumerId: selected.consumer_id,
-                                  },
-                                }
-                              )
-                              setSelected(undefined)
-                              return undefined
-                            }
-                          )
-                        }
-                      >
-                        删除消费者
-                      </Button>
-                    </>
-                  )}
-                </div>
-                {socket?.error && <ErrorAlert message={socket.error} />}
-                {socket?.value && <SocketCard socket={socket.value} />}
-                <Card>
-                  <CardHeader>
-                    <CardTitle>订阅和权限</CardTitle>
-                  </CardHeader>
-                  <CardContent className="grid gap-4 text-sm sm:grid-cols-3">
-                    <div>
-                      <div className="text-muted-foreground">事件类型</div>
-                      <div>{currentConsumer.event_types.join("、") || "—"}</div>
-                    </div>
-                    <div>
-                      <div className="text-muted-foreground">飞书 scopes</div>
-                      <div className="break-all">
-                        {currentConsumer.scopes.join("、") || "—"}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-muted-foreground">
-                        WebSocket 回包
-                      </div>
-                      <div>
-                        {currentConsumer.allow_websocket_response
-                          ? "允许"
-                          : "关闭"}
-                      </div>
-                    </div>
-                  </CardContent>
-                </Card>
-                <div className="flex items-center justify-between">
-                  <h2 className="font-semibold">成员</h2>
-                  {canManageMembers && (
-                    <Button size="sm" onClick={() => memberEditor()}>
-                      <Plus /> 添加成员
-                    </Button>
-                  )}
-                </div>
-                <Collection<Member>
-                  key={consumerId}
-                  load={loadMembers}
-                  revision={revision}
-                  rowKey={(member) => member.user_id}
-                  columns={[
-                    {
-                      title: "成员",
-                      render: (member) => <Person person={member} />,
-                    },
-                    {
-                      title: "角色",
-                      render: (member) => <Status value={member.role} />,
-                    },
-                    {
-                      title: "用户 UUID",
-                      render: (member) => <code>{member.user_id}</code>,
-                    },
-                    ...(canManageMembers
-                      ? [
-                          {
-                            title: "操作",
-                            render: (member: Member) =>
-                              actions(
-                                <>
-                                  <Button
-                                    size="sm"
-                                    variant="outline"
-                                    onClick={() => memberEditor(member)}
-                                  >
-                                    修改角色
-                                  </Button>
-                                  <Button
-                                    size="sm"
-                                    variant="ghost"
-                                    onClick={() =>
-                                      confirm(
-                                        "移除成员",
-                                        "移除后立即撤销该成员的权限。",
-                                        async () => {
-                                          await api(
-                                            admin
-                                              ? "adminDeleteConsumerMember"
-                                              : "deleteConsumerMember",
-                                            {
-                                              path: {
-                                                appId: appId!,
-                                                consumerId:
-                                                  selected.consumer_id,
-                                                userId: member.user_id,
-                                              },
-                                            }
-                                          )
-                                          return undefined
-                                        }
-                                      )
-                                    }
-                                  >
-                                    移除
-                                  </Button>
-                                </>
-                              ),
-                          },
-                        ]
-                      : []),
-                  ]}
-                />
-              </>
-            )}
-
-            {tab === "sockets" && admin && (
-              <SearchTable<Socket>
-                load={loadWebSockets}
-                revision={revision}
-                fields={[
-                  ["app_id", "应用 ID"],
-                  ["consumer_id", "消费者 ID"],
-                  ["state", "状态"],
-                ]}
-                rowKey={(row) => row.consumer_id}
-                columns={[
-                  { title: "App ID", render: (row) => row.app_id },
-                  { title: "消费者", render: (row) => row.consumer_id },
+                    ),
+                  },
+                  { title: "App ID", render: (a) => <code>{a.app_id}</code> },
                   {
                     title: "状态",
-                    render: (row) => <Status value={row.state} />,
+                    render: (a) => <Status value={a.status} />,
                   },
                   {
-                    title: "客户端 IP",
-                    render: (row) => row.connection?.client_ip ?? "—",
-                  },
-                  {
-                    title: "User-Agent",
-                    render: (row) => row.connection?.user_agent ?? "—",
-                  },
-                  {
-                    title: "最近心跳",
-                    render: (row) => date(row.connection?.last_ping_at),
+                    title: "上游连接",
+                    render: (a) => <Status value={a.upstream_state} />,
                   },
                 ]}
               />
-            )}
-            {tab === "events" && admin && (
-              <Audits
-                key="admin-events"
-                load={loadEvents}
-                events
+            </>
+          )}
+
+          {appId && !consumerId && currentApp && (
+            <>
+              <Button variant="ghost" size="sm" asChild>
+                <Link to={appsPath}>
+                  <ArrowLeft /> 飞书应用
+                </Link>
+              </Button>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-xl font-semibold">
+                    {currentApp.app_name ?? currentApp.app_id}
+                  </h1>
+                  <p className="text-sm text-muted-foreground">
+                    {currentApp.app_id}
+                  </p>
+                </div>
+                {actions(
+                  <>
+                    <Status value={currentApp.upstream_state} />
+                    {admin && (
+                      <>
+                        <Button
+                          variant="outline"
+                          onClick={() => appEditor(currentApp)}
+                        >
+                          修改应用
+                        </Button>
+                        <Button
+                          variant="destructive"
+                          onClick={() =>
+                            confirm(
+                              "软删除应用",
+                              "应用下的消费者需要先软删除。",
+                              async () => {
+                                await api("deleteApp", {
+                                  path: { appId: currentApp.app_id },
+                                })
+                                void navigate(appsPath, { replace: true })
+                                return undefined
+                              }
+                            )
+                          }
+                        >
+                          删除应用
+                        </Button>
+                      </>
+                    )}
+                  </>
+                )}
+              </div>
+              <Tabs
+                value={section}
+                onValueChange={(value) =>
+                  void navigate(
+                    consolePath({
+                      admin,
+                      tab,
+                      appId,
+                      section: value as AppSection,
+                    })
+                  )
+                }
+              >
+                <TabsList>
+                  <TabsTrigger value="consumers">消费者</TabsTrigger>
+                  <TabsTrigger value="events">事件审计</TabsTrigger>
+                  <TabsTrigger value="requests">请求审计</TabsTrigger>
+                </TabsList>
+              </Tabs>
+              {section === "consumers" && (
+                <>
+                  {admin && (
+                    <Button onClick={() => consumerEditor()}>
+                      <Plus /> 创建消费者
+                    </Button>
+                  )}
+                  <Collection<Consumer>
+                    key={appId}
+                    load={loadConsumers}
+                    revision={revision}
+                    rowKey={(c) => c.consumer_id}
+                    columns={[
+                      {
+                        title: "消费者",
+                        render: (c) => (
+                          <Button variant="link" className="px-0" asChild>
+                            <Link
+                              to={consolePath({
+                                admin,
+                                tab,
+                                appId,
+                                consumerId: c.consumer_id,
+                              })}
+                            >
+                              {c.consumer_name}
+                            </Link>
+                          </Button>
+                        ),
+                      },
+                      {
+                        title: "状态",
+                        render: (c) => <Status value={c.status} />,
+                      },
+                      {
+                        title: "WebSocket 回包",
+                        render: (c) =>
+                          c.allow_websocket_response ? "允许" : "关闭",
+                      },
+                      {
+                        title: "消费者 UUID",
+                        render: (c) => <code>{c.consumer_id}</code>,
+                      },
+                    ]}
+                  />
+                </>
+              )}
+              {section === "events" && (
+                <Audits
+                  key={appId + "events"}
+                  load={loadEvents}
+                  events
+                  revision={revision}
+                  crossApp={admin}
+                  appID={appId}
+                />
+              )}
+              {section === "requests" && (
+                <Audits
+                  key={appId + "requests"}
+                  load={loadRequests}
+                  events={false}
+                  revision={revision}
+                  crossApp={admin}
+                  appID={appId}
+                />
+              )}
+            </>
+          )}
+
+          {appId && consumerId && currentConsumer && (
+            <>
+              <Button variant="ghost" size="sm" asChild>
+                <Link to={appPath}>
+                  <ArrowLeft /> 消费者
+                </Link>
+              </Button>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-xl font-semibold">
+                    {currentConsumer.consumer_name}
+                  </h1>
+                  <p className="text-sm text-muted-foreground">
+                    {currentConsumer.consumer_id}
+                  </p>
+                </div>
+                {actions(
+                  <>
+                    <Status value={currentConsumer.status} />
+                    <Button
+                      variant="outline"
+                      onClick={() => consumerEditor(currentConsumer)}
+                    >
+                      修改配置
+                    </Button>
+                    <Button
+                      variant="outline"
+                      onClick={() =>
+                        confirm(
+                          "轮换 App Secret",
+                          "新凭据签发后，旧凭据及连接立即失效。",
+                          async () =>
+                            api(
+                              admin
+                                ? "adminRotateConsumerSecret"
+                                : "rotateConsumerSecret",
+                              {
+                                path: {
+                                  appId: appId!,
+                                  consumerId,
+                                },
+                              }
+                            )
+                        )
+                      }
+                    >
+                      轮换 Secret
+                    </Button>
+                    <Button
+                      variant="destructive"
+                      onClick={() =>
+                        confirm(
+                          "软删除消费者",
+                          "删除会撤销该消费者的凭据并关闭连接。",
+                          async () => {
+                            await api(
+                              admin ? "adminDeleteConsumer" : "deleteConsumer",
+                              {
+                                path: {
+                                  appId: appId!,
+                                  consumerId,
+                                },
+                              }
+                            )
+                            void navigate(appPath, { replace: true })
+                            return undefined
+                          }
+                        )
+                      }
+                    >
+                      删除消费者
+                    </Button>
+                  </>
+                )}
+              </div>
+              {socket?.error && <ErrorAlert message={socket.error} />}
+              {socket?.value && <SocketCard socket={socket.value} />}
+              <Card>
+                <CardHeader>
+                  <CardTitle>订阅和权限</CardTitle>
+                </CardHeader>
+                <CardContent className="grid gap-4 text-sm sm:grid-cols-3">
+                  <div>
+                    <div className="text-muted-foreground">事件类型</div>
+                    <div>{currentConsumer.event_types.join("、") || "—"}</div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">飞书 scopes</div>
+                    <div className="break-all">
+                      {currentConsumer.scopes.join("、") || "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">WebSocket 回包</div>
+                    <div>
+                      {currentConsumer.allow_websocket_response
+                        ? "允许"
+                        : "关闭"}
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+              <div className="flex items-center justify-between">
+                <h2 className="font-semibold">成员</h2>
+                {canManageMembers && (
+                  <Button size="sm" onClick={() => memberEditor()}>
+                    <Plus /> 添加成员
+                  </Button>
+                )}
+              </div>
+              <Collection<Member>
+                key={consumerId}
+                load={loadMembers}
                 revision={revision}
-                crossApp
-              />
-            )}
-            {tab === "requests" && admin && (
-              <Audits
-                key="admin-requests"
-                load={loadRequests}
-                events={false}
-                revision={revision}
-                crossApp
-              />
-            )}
-            {tab === "users" && admin && (
-              <SearchTable<User>
-                load={loadUsers}
-                revision={revision}
-                fields={[["query", "昵称、邮箱或用户 UUID"]]}
-                rowKey={(row) => row.user_id}
+                rowKey={(member) => member.user_id}
                 columns={[
-                  { title: "用户", render: (row) => <Person person={row} /> },
+                  {
+                    title: "成员",
+                    render: (member) => <Person person={member} />,
+                  },
+                  {
+                    title: "角色",
+                    render: (member) => <Status value={member.role} />,
+                  },
                   {
                     title: "用户 UUID",
-                    render: (row) => <code>{row.user_id}</code>,
+                    render: (member) => <code>{member.user_id}</code>,
                   },
-                  {
-                    title: "权限",
-                    render: (row) =>
-                      row.is_global_admin ? (
-                        <Badge>全局管理员</Badge>
-                      ) : (
-                        "普通用户"
-                      ),
-                  },
+                  ...(canManageMembers
+                    ? [
+                        {
+                          title: "操作",
+                          render: (member: Member) =>
+                            actions(
+                              <>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => memberEditor(member)}
+                                >
+                                  修改角色
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() =>
+                                    confirm(
+                                      "移除成员",
+                                      "移除后立即撤销该成员的权限。",
+                                      async () => {
+                                        await api(
+                                          admin
+                                            ? "adminDeleteConsumerMember"
+                                            : "deleteConsumerMember",
+                                          {
+                                            path: {
+                                              appId: appId!,
+                                              consumerId,
+                                              userId: member.user_id,
+                                            },
+                                          }
+                                        )
+                                        return undefined
+                                      }
+                                    )
+                                  }
+                                >
+                                  移除
+                                </Button>
+                              </>
+                            ),
+                        },
+                      ]
+                    : []),
                 ]}
               />
-            )}
-            {editor && (
-              <EditDialog
-                editor={editor}
-                onClose={() => setEditor(undefined)}
-                updated={refresh}
-              />
-            )}
-          </div>
-        </SidebarInset>
-      </SidebarProvider>
-    </TooltipProvider>
+            </>
+          )}
+
+          {tab === "websockets" && admin && (
+            <SearchTable<Socket>
+              load={loadWebSockets}
+              revision={revision}
+              fields={[
+                ["app_id", "应用 ID"],
+                ["consumer_id", "消费者 ID"],
+                ["state", "状态"],
+              ]}
+              rowKey={(row) => row.consumer_id}
+              columns={[
+                { title: "App ID", render: (row) => row.app_id },
+                { title: "消费者", render: (row) => row.consumer_id },
+                {
+                  title: "状态",
+                  render: (row) => <Status value={row.state} />,
+                },
+                {
+                  title: "客户端 IP",
+                  render: (row) => row.connection?.client_ip ?? "—",
+                },
+                {
+                  title: "User-Agent",
+                  render: (row) => row.connection?.user_agent ?? "—",
+                },
+                {
+                  title: "最近心跳",
+                  render: (row) => date(row.connection?.last_ping_at),
+                },
+              ]}
+            />
+          )}
+          {tab === "events" && admin && (
+            <Audits
+              key="admin-events"
+              load={loadEvents}
+              events
+              revision={revision}
+              crossApp
+            />
+          )}
+          {tab === "requests" && admin && (
+            <Audits
+              key="admin-requests"
+              load={loadRequests}
+              events={false}
+              revision={revision}
+              crossApp
+            />
+          )}
+          {tab === "users" && admin && (
+            <SearchTable<User>
+              load={loadUsers}
+              revision={revision}
+              fields={[["query", "昵称、邮箱或用户 UUID"]]}
+              rowKey={(row) => row.user_id}
+              columns={[
+                { title: "用户", render: (row) => <Person person={row} /> },
+                {
+                  title: "用户 UUID",
+                  render: (row) => <code>{row.user_id}</code>,
+                },
+                {
+                  title: "权限",
+                  render: (row) =>
+                    row.is_global_admin ? (
+                      <Badge>全局管理员</Badge>
+                    ) : (
+                      "普通用户"
+                    ),
+                },
+              ]}
+            />
+          )}
+          {editor && (
+            <EditDialog
+              editor={editor}
+              onClose={() => setEditor(undefined)}
+              updated={refresh}
+            />
+          )}
+        </div>
+      </SidebarInset>
+    </>
   )
 }

@@ -27,14 +27,29 @@ type user struct {
 	Admin    bool   `json:"is_global_admin"`
 }
 
+type profileClaims struct {
+	Nickname          string `json:"nickname"`
+	Name              string `json:"name"`
+	PreferredUsername string `json:"preferred_username"`
+	Picture           string `json:"picture"`
+	Email             string `json:"email"`
+}
+
+func (c profileClaims) displayName() string {
+	for _, value := range []string{c.Nickname, c.Name, c.PreferredUsername} {
+		if value = strings.TrimSpace(value); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
 func oidcVerifier(provider *oidc.Provider, config Config, client *http.Client) func(*http.Request, bool) (identity, error) {
 	verificationClient := *client
 	verificationClient.Timeout = 8 * time.Second
 	verifier := provider.VerifierContext(oidc.ClientContext(context.Background(), &verificationClient), &oidc.Config{ClientID: config.OIDCAudience})
 	type claims struct {
-		Nickname  string `json:"nickname"`
-		Picture   string `json:"picture"`
-		Email     string `json:"email"`
+		profileClaims
 		Type      string `json:"typ"`
 		NotBefore int64  `json:"nbf"`
 		ClientID  string `json:"client_id"`
@@ -74,16 +89,16 @@ func oidcVerifier(provider *oidc.Provider, config Config, client *http.Client) f
 		if !isAccessToken || c.NotBefore > time.Now().Unix() {
 			return identity{}, errUnauthenticated
 		}
-		id := identity{token.Issuer, token.Subject, c.Nickname, c.Picture, c.Email}
+		id := identity{token.Issuer, token.Subject, c.displayName(), c.Picture, c.Email}
 		if profile {
 			info, err := provider.UserInfo(ctx, oauth2.StaticTokenSource(&oauth2.Token{AccessToken: raw, TokenType: "Bearer"}))
 			if err == nil {
 				if info.Subject != token.Subject {
 					return identity{}, errUnauthenticated
 				}
-				var fresh claims
+				var fresh profileClaims
 				if err := info.Claims(&fresh); err == nil {
-					id.Nickname, id.Picture, id.Email = fresh.Nickname, fresh.Picture, fresh.Email
+					id.Nickname, id.Picture, id.Email = fresh.displayName(), fresh.Picture, fresh.Email
 				}
 			}
 		}
