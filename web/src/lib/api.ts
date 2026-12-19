@@ -1,88 +1,102 @@
-export type Page<T> = {
-  data: T[]
-  total: number
-  page: number
-  page_size: number
-}
-export type Profile = {
-  user_id: string
-  nickname?: string
-  picture?: string
-  email?: string
-}
-export type User = Profile & { is_global_admin: boolean }
-export type Member = Profile & { role: "maintainer" | "developer" }
-export type App = {
-  app_id: string
-  app_name?: string
-  avatar_url?: string
-  status: string
-  upstream_state: string
-}
-export type Consumer = {
-  app_id: string
-  consumer_id: string
-  consumer_name: string
-  status: string
-  credential_version: number
-  allow_websocket_response: boolean
-  event_types: string[]
-  scopes: string[]
-  chat_ids?: string[]
-}
-export type Socket = {
-  app_id: string
-  consumer_id: string
-  state: string
-  last_disconnected_at?: string
-  connection?: {
-    connection_id: string
-    connected_at: string
-    last_ping_at?: string
-    client_ip: string
-    user_agent: string | null
-  }
-}
-export type Audit = Record<string, string | number | null>
+import {
+  operationsById,
+  type components,
+  type operations,
+} from "./openapi.generated"
 
-export type API = <T>(
-  path: string,
-  method?: string,
-  body?: unknown,
+type Schemas = components["schemas"]
+export type User = Schemas["UserProfile"]
+export type Profile = Omit<User, "is_global_admin">
+export type Member = Schemas["ConsumerMember"]
+export type App = Schemas["App"]
+export type Consumer = Schemas["Consumer"]
+export type Socket = Schemas["ConsumerWebSocketStatus"]
+export type Audit = Schemas["EventAuditRecord"] | Schemas["OpenApiAuditRecord"]
+export type ResourceStatus = Schemas["ResourceStatus"]
+export type Page<T> = Omit<Success<"listApps">, "data"> & { data: T[] }
+
+type Operation = keyof operations
+type Body<K extends Operation> = [
+  NonNullable<operations[K]["requestBody"]>,
+] extends [never]
+  ? never
+  : NonNullable<operations[K]["requestBody"]> extends {
+        content: { "application/json": infer T }
+      }
+    ? T
+    : never
+type Path<K extends Operation> = operations[K]["parameters"]["path"]
+type JSONContent<T> = T extends { content: { "application/json": infer R } }
+  ? R
+  : void
+type Success<K extends Operation> = JSONContent<
+  operations[K]["responses"][Extract<
+    keyof operations[K]["responses"],
+    200 | 201 | 204
+  >]
+>
+type Request<K extends Operation> = {
+  query?: operations[K]["parameters"]["query"]
   signal?: AbortSignal
-) => Promise<T>
+} & ([Path<K>] extends [never | undefined]
+  ? { path?: never }
+  : { path: Path<K> }) &
+  ([NonNullable<operations[K]["requestBody"]>] extends [never]
+    ? { body?: never }
+    : { body: Body<K> })
 
-export function createAPI(token: string): API {
-  return async (path, method = "GET", body, signal) => {
-    const response = await fetch("/lark-gateway/v1" + path, {
-      method,
-      signal,
-      cache: "no-store",
-      headers: {
-        Authorization: "Bearer " + token,
-        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
+export type API = <K extends Operation>(
+  operation: K,
+  options: Request<NoInfer<K>>
+) => Promise<Success<K>>
+
+export function createAPI(
+  token?: string,
+  mode: "user" | "admin" = "user"
+): API {
+  return async function request<K extends Operation>(
+    operation: K,
+    options: Request<NoInfer<K>>
+  ): Promise<Success<K>> {
+    const [method, template] = operationsById[operation]
+    const params = options.path as Record<string, string> | undefined
+    const path = template.replace(/\{([^}]+)\}/g, (_, key: string) => {
+      const value = params?.[key]
+      if (value === undefined) throw new Error("缺少请求路径参数")
+      return encodeURIComponent(value)
     })
+    const query = new URLSearchParams()
+    for (const [key, value] of Object.entries(options.query ?? {})) {
+      if (value !== undefined) query.set(key, String(value))
+    }
+    const response = await fetch(
+      path + (query.size ? "?" + query.toString() : ""),
+      {
+        method,
+        signal: options.signal,
+        cache: "no-store",
+        headers: {
+          ...(token ? { Authorization: "Bearer " + token } : {}),
+          ...(token && mode === "user"
+            ? { "X-Lark-Gateway-Mode": "user" }
+            : {}),
+          ...(options.body === undefined
+            ? {}
+            : { "Content-Type": "application/json" }),
+        },
+        body:
+          options.body === undefined ? undefined : JSON.stringify(options.body),
+      }
+    )
     if (!response.ok) {
-      const result = await response.json().catch(() => null)
+      const result: components["schemas"]["GatewayError"] | null =
+        await response.json().catch(() => null)
       throw new Error(
         result?.error?.message ?? "请求失败 (" + response.status + ")"
       )
     }
-    return response.status === 204 ? undefined : response.json()
+    return response.status === 204 ? (undefined as Success<K>) : response.json()
   }
-}
-
-export function pageURL(
-  path: string,
-  page: number,
-  filters: Record<string, string> = {}
-) {
-  const params = new URLSearchParams({ page: String(page), page_size: "20" })
-  for (const [key, val] of Object.entries(filters))
-    if (val.trim()) params.set(key, val.trim())
-  return path + "?" + params.toString()
 }
 
 export function list(value: FormDataEntryValue | null) {

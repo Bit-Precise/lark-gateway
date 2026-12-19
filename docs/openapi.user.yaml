@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: lark-gateway · 普通用户 API
-  version: 0.5.24-draft
+  version: 0.5.25-draft
   description: 通过 GET /lark-gateway/v1/me 查看本人资料。其他接口按成员权限提供应用查询、消费者管理和审计。
 servers:
 - url: https://lark-gateway.example.com
@@ -21,6 +21,8 @@ x-rbac:
     管理 API 使用签发给网关的用户 JWT access token。网关校验签名、issuer、audience、
     有效期和用户 subject。
     全局 admin 由部署配置中的 issuer 和 subject 指定。
+    控制台默认使用普通用户权限。管理请求携带 X-Lark-Gateway-Mode: user 时，网关按成员权限处理，
+    全局管理接口此时返回 403。/me 始终返回账号的真实全局 admin 标记，以便决定是否显示切换入口。
 
     - 全局 admin 可通过管理端接口管理所有应用和消费者，无需消费者成员身份。
       可创建、修改及软删除消费者、轮换其 App Secret，并管理消费者成员。
@@ -96,6 +98,40 @@ x-audit:
     HTTP 200 表示收到上游 HTTP 响应，飞书业务码仍在原样透传的响应正文中。
     审计只保存技术元数据。凭据、查询字符串、业务正文、附件及 WebSocket 原始帧均不入库。
 paths:
+  /lark-gateway/config.json:
+    get:
+      tags:
+      - Identity
+      operationId: getBrowserOIDCConfig
+      summary: 获取浏览器登录配置
+      security: []
+      responses:
+        '200':
+          description: 控制台初始化使用的公开 OIDC 配置
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - authority
+                - client_id
+                - audience
+                properties:
+                  authority:
+                    type: string
+                    format: uri
+                  client_id:
+                    type: string
+                  audience:
+                    type: string
+                  audience_parameter:
+                    type: string
+                    enum:
+                    - resource
+                    - audience
+                  discovery_url:
+                    type: string
+                    description: 启用同源换票时使用的相对 discovery 路径。
   /lark-gateway/v1/me:
     get:
       tags:

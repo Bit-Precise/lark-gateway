@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useState } from "react"
+import { lazy, Suspense, useEffect, useMemo, useState } from "react"
 import { UserManager, WebStorageStateStore } from "oidc-client-ts"
-import { Cable, LogIn, LogOut } from "lucide-react"
+import { Cable, LogIn } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Button } from "@/components/ui/button"
 import {
   Card,
@@ -13,23 +12,12 @@ import {
 } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
 import { createAPI, type User } from "@/lib/api"
-import { Console } from "@/Console"
+
+const Console = lazy(() => import("@/Console"))
 
 type Session = { manager: UserManager; token?: string; profile?: User }
-type Discovery = {
-  authority: string
-  client_id: string
-  audience: string
-  audience_parameter?: "resource" | "audience"
-  discovery_url?: string
-}
-
 async function startSession(): Promise<Session> {
-  const response = await fetch("/lark-gateway/config.json", {
-    cache: "no-store",
-  })
-  if (!response.ok) throw new Error("无法加载 OIDC 配置")
-  const config: Discovery = await response.json()
+  const config = await createAPI()("getBrowserOIDCConfig", {})
   if (!config.client_id) throw new Error("部署尚未配置 OIDC 浏览器客户端")
   const redirect = location.origin + "/lark-gateway/"
   const manager = new UserManager({
@@ -57,7 +45,7 @@ async function startSession(): Promise<Session> {
   if (callback) history.replaceState(null, "", redirect)
   if (!auth || auth.expired) return { manager }
   const token = auth.access_token
-  const profile = await createAPI(token)<User>("/me")
+  const profile = await createAPI(token)("getCurrentUser", {})
   return { manager, token, profile }
 }
 
@@ -80,8 +68,6 @@ export default function App() {
       cancelled = true
     }
   }, [])
-  const token = session?.token
-  const api = useMemo(() => (token ? createAPI(token) : null), [token])
   useEffect(() => {
     if (!session?.token) return
     const { manager } = session
@@ -91,6 +77,18 @@ export default function App() {
     })
   }, [session])
   const profile = session?.profile
+  if (session?.token && profile) {
+    return (
+      <ConsoleSession
+        key={profile.user_id}
+        token={session.token}
+        profile={profile}
+        onLogout={() =>
+          void session.manager.removeUser().then(() => location.reload())
+        }
+      />
+    )
+  }
 
   return (
     <div className="min-h-svh bg-background text-foreground">
@@ -99,66 +97,65 @@ export default function App() {
           <div className="flex items-center gap-2 font-semibold">
             <Cable className="size-5" /> lark-gateway
           </div>
-          {profile && (
-            <div className="flex items-center gap-2">
-              <Avatar>
-                <AvatarImage
-                  src={profile.picture}
-                  referrerPolicy="no-referrer"
-                />
-                <AvatarFallback>
-                  {profile.nickname?.slice(0, 1) ?? "U"}
-                </AvatarFallback>
-              </Avatar>
-              <span className="hidden text-sm sm:inline">
-                {profile.nickname ?? profile.email ?? "已登录"}
-              </span>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() =>
-                  void session.manager
-                    .removeUser()
-                    .then(() => location.reload())
-                }
-              >
-                <LogOut /> 退出
-              </Button>
-            </div>
-          )}
         </div>
       </header>
-      {api && profile ? (
-        <Console api={api} profile={profile} />
-      ) : (
-        <main className="mx-auto max-w-md px-4 pt-20">
-          <Card>
-            <CardHeader>
-              <CardTitle>管理控制台</CardTitle>
-              <CardDescription>使用组织的 OIDC 账号登录。</CardDescription>
-            </CardHeader>
-            <CardContent>
-              {error ? (
-                <Alert variant="destructive">
-                  <AlertDescription>{error}</AlertDescription>
-                </Alert>
-              ) : session ? (
-                <Button
-                  onClick={() =>
-                    void session.manager
-                      .signinRedirect()
-                      .catch((err: Error) => setError(err.message))
-                  }
-                >
-                  <LogIn /> 登录
-                </Button>
-              ) : (
-                <Skeleton className="h-8 w-24" />
-              )}
-            </CardContent>
-          </Card>
-        </main>
-      )}
+      <main className="mx-auto max-w-md px-4 pt-20">
+        <Card>
+          <CardHeader>
+            <CardTitle>管理控制台</CardTitle>
+            <CardDescription>使用组织的 OIDC 账号登录。</CardDescription>
+          </CardHeader>
+          <CardContent>
+            {error ? (
+              <Alert variant="destructive">
+                <AlertDescription>{error}</AlertDescription>
+              </Alert>
+            ) : session ? (
+              <Button
+                onClick={() =>
+                  void session.manager
+                    .signinRedirect()
+                    .catch((err: Error) => setError(err.message))
+                }
+              >
+                <LogIn /> 登录
+              </Button>
+            ) : (
+              <Skeleton className="h-8 w-24" />
+            )}
+          </CardContent>
+        </Card>
+      </main>
     </div>
+  )
+}
+
+function ConsoleSession({
+  token,
+  profile,
+  onLogout,
+}: {
+  token: string
+  profile: User
+  onLogout: () => void
+}) {
+  const [adminMode, setAdminMode] = useState(false)
+  const admin = profile.is_global_admin && adminMode
+  const api = useMemo(
+    () => createAPI(token, admin ? "admin" : "user"),
+    [token, admin]
+  )
+
+  return (
+    <Suspense fallback={<Skeleton className="m-4 h-12 w-48" />}>
+      <Console
+        key={admin ? "admin" : "user"}
+        api={api}
+        profile={profile}
+        admin={admin}
+        onAdminModeChange={setAdminMode}
+        onLogout={onLogout}
+      />
+    </Suspense>
   )
 }

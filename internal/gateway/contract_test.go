@@ -20,7 +20,7 @@ func TestAllOpenAPIPathsAreMounted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	paths := regexp.MustCompile(`(?m)^  (/[A-Za-z0-9/{}_-]+):$|^    (get|post|patch|delete):$`)
+	paths := regexp.MustCompile(`(?m)^  (/[A-Za-z0-9/{}_.-]+):$|^    (get|post|patch|delete):$`)
 	params := strings.NewReplacer("{appId}", testApp, "{consumerId}", newID(), "{userId}", newID())
 	var path string
 	count := 0

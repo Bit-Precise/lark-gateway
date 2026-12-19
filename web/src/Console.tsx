@@ -1,11 +1,24 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react"
+import {
+  useCallback,
+  useEffect,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react"
 import {
   ArrowLeft,
+  Cable,
   ChevronLeft,
   ChevronRight,
   CircleAlert,
+  ClipboardList,
+  Layers,
+  LogOut,
   Plus,
   RefreshCw,
+  ScrollText,
+  Users,
+  Workflow,
 } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
@@ -30,6 +43,22 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarHeader,
+  SidebarInset,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarProvider,
+  SidebarSeparator,
+  SidebarTrigger,
+  useSidebar,
+} from "@/components/ui/sidebar"
 import { Switch } from "@/components/ui/switch"
 import {
   Table,
@@ -41,9 +70,10 @@ import {
 } from "@/components/ui/table"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
+import { TooltipProvider } from "@/components/ui/tooltip"
+import type { operations } from "@/lib/openapi.generated"
 import {
   list,
-  pageURL,
   type API,
   type App,
   type Audit,
@@ -51,31 +81,35 @@ import {
   type Member,
   type Page,
   type Profile,
+  type ResourceStatus,
   type Socket,
   type User,
 } from "@/lib/api"
 
-function useData<T>(api: API, url: string | undefined, revision: number) {
+function useData<T>(
+  load: ((signal: AbortSignal) => Promise<T>) | undefined,
+  revision: number
+) {
   const [result, setResult] = useState<{
-    url: string
+    load: (signal: AbortSignal) => Promise<T>
     revision: number
     value?: T
     error?: string
   }>()
   useEffect(() => {
-    if (!url) return
+    if (!load) return
     const controller = new AbortController()
-    api<T>(url, "GET", undefined, controller.signal)
+    load(controller.signal)
       .then((value) => {
-        if (!controller.signal.aborted) setResult({ url, revision, value })
+        if (!controller.signal.aborted) setResult({ load, revision, value })
       })
       .catch((error: Error) => {
         if (!controller.signal.aborted)
-          setResult({ url, revision, error: error.message })
+          setResult({ load, revision, error: error.message })
       })
     return () => controller.abort()
-  }, [api, url, revision])
-  return url && result?.url === url && result.revision === revision
+  }, [load, revision])
+  return load && result?.load === load && result.revision === revision
     ? result
     : undefined
 }
@@ -133,23 +167,32 @@ function Person({ person }: { person: Profile }) {
 }
 
 type Column<T> = { title: string; render: (item: T) => ReactNode }
+type Pagination = { page: number; page_size: number }
+type Filters = Record<string, string | undefined>
+type LoadPage<T> = (query: Pagination, signal: AbortSignal) => Promise<Page<T>>
+type SearchPage<T> = (
+  query: Pagination,
+  filters: Filters,
+  signal: AbortSignal
+) => Promise<Page<T>>
+
 function Collection<T>({
-  api,
-  path,
+  load,
   revision,
   columns,
   rowKey,
-  filters,
 }: {
-  api: API
-  path: string
+  load: LoadPage<T>
   revision: number
   columns: Column<T>[]
   rowKey: (row: T) => string
-  filters?: Record<string, string>
 }) {
   const [page, setPage] = useState(1)
-  const result = useData<Page<T>>(api, pageURL(path, page, filters), revision)
+  const request = useCallback(
+    (signal: AbortSignal) => load({ page, page_size: 20 }, signal),
+    [load, page]
+  )
+  const result = useData(request, revision)
   const value = result?.value
   const pages = value
     ? Math.max(1, Math.ceil(value.total / value.page_size))
@@ -419,6 +462,10 @@ function Options({
   )
 }
 
+function selectedStatus(data: FormData): ResourceStatus {
+  return data.get("status") === "disabled" ? "disabled" : "enabled"
+}
+
 function statusField(value = "enabled") {
   return (
     <Options
@@ -478,37 +525,35 @@ function SocketCard({ socket }: { socket: Socket }) {
 }
 
 function SearchTable<T>({
-  api,
-  path,
+  load,
   revision,
   fields,
   columns,
   rowKey,
-  fixed,
 }: {
-  api: API
-  path: string
+  load: SearchPage<T>
   revision: number
   fields: [string, string][]
   columns: Column<T>[]
-  rowKey: (t: T) => string
-  fixed?: Record<string, string>
+  rowKey: (row: T) => string
 }) {
-  const [filters, setFilters] = useState<Record<string, string>>({})
+  const [filters, setFilters] = useState<Filters>({})
+  const request = useCallback(
+    (query: Pagination, signal: AbortSignal) => load(query, filters, signal),
+    [load, filters]
+  )
   return (
     <div className="space-y-4">
       <form
         className="flex flex-wrap items-end gap-3"
         onSubmit={(event) => {
           event.preventDefault()
-          setFilters(
-            Object.fromEntries(
-              [...new FormData(event.currentTarget)].map(([key, value]) => [
-                key,
-                String(value),
-              ])
-            )
-          )
+          const next: Filters = {}
+          new FormData(event.currentTarget).forEach((value, key) => {
+            const text = String(value).trim()
+            if (text) next[key] = text
+          })
+          setFilters(next)
         }}
       >
         {fields.map(([field, label]) => (
@@ -522,10 +567,8 @@ function SearchTable<T>({
       </form>
       <Collection
         key={JSON.stringify(filters)}
-        api={api}
-        path={path}
+        load={request}
         revision={revision}
-        filters={{ ...filters, ...fixed }}
         columns={columns}
         rowKey={rowKey}
       />
@@ -534,15 +577,13 @@ function SearchTable<T>({
 }
 
 function Audits({
-  api,
-  path,
+  load,
   events,
   revision,
   crossApp,
   appID,
 }: {
-  api: API
-  path: string
+  load: SearchPage<Audit>
   events: boolean
   revision: number
   crossApp: boolean
@@ -570,28 +611,27 @@ function Audits({
     )
   return (
     <SearchTable<Audit>
-      api={api}
-      path={path}
+      load={load}
       revision={revision}
       fields={fields}
-      fixed={appID && crossApp ? { app_id: appID } : undefined}
-      rowKey={(row) => String(row[events ? "audit_id" : "request_id"])}
+      rowKey={(row) => ("audit_id" in row ? row.audit_id : row.request_id)}
       columns={[
         {
           title: "时间",
-          render: (row) => date(row[events ? "occurred_at" : "started_at"]),
+          render: (row) =>
+            date("occurred_at" in row ? row.occurred_at : row.started_at),
         },
         {
           title: events ? "事件" : "请求",
           render: (row) =>
-            events
-              ? row.event_type
-              : `${row.method} ${row.path_template ?? ""}`,
+            "method" in row
+              ? `${row.method} ${row.path_template ?? ""}`
+              : row.event_type,
         },
         {
           title: "结果",
           render: (row) => (
-            <Status value={String(row[events ? "result" : "status"])} />
+            <Status value={"result" in row ? row.result : row.status} />
           ),
         },
         {
@@ -623,48 +663,320 @@ function Audits({
   )
 }
 
-export function Console({ api, profile }: { api: API; profile: User }) {
-  const [tab, setTab] = useState("apps")
+const sections = [
+  { id: "apps", label: "飞书应用", icon: Layers },
+  { id: "sockets", label: "连接", icon: Workflow },
+  { id: "events", label: "事件审计", icon: ScrollText },
+  { id: "requests", label: "请求审计", icon: ClipboardList },
+  { id: "users", label: "用户", icon: Users },
+] as const
+
+type Section = (typeof sections)[number]["id"]
+
+function ConsoleSidebar({
+  admin,
+  profile,
+  tab,
+  onNavigate,
+  onAdminModeChange,
+  onLogout,
+}: {
+  admin: boolean
+  profile: User
+  tab: Section
+  onNavigate: (tab: Section) => void
+  onAdminModeChange: (admin: boolean) => void
+  onLogout: () => void
+}) {
+  const { setOpenMobile } = useSidebar()
+  return (
+    <Sidebar>
+      <SidebarHeader>
+        <div className="flex h-9 items-center gap-2 px-2 text-sm font-semibold">
+          <Cable className="size-5" /> lark-gateway
+        </div>
+      </SidebarHeader>
+      <SidebarContent>
+        <SidebarGroup>
+          <SidebarGroupContent>
+            <nav aria-label={admin ? "全局管理" : "普通用户"}>
+              <SidebarMenu>
+                {sections
+                  .filter(({ id }) => admin || id === "apps")
+                  .map(({ id, label, icon: Icon }) => (
+                    <SidebarMenuItem key={id}>
+                      <SidebarMenuButton
+                        isActive={tab === id}
+                        aria-current={tab === id ? "page" : undefined}
+                        onClick={() => {
+                          onNavigate(id)
+                          setOpenMobile(false)
+                        }}
+                      >
+                        <Icon /> <span>{label}</span>
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                  ))}
+              </SidebarMenu>
+            </nav>
+          </SidebarGroupContent>
+        </SidebarGroup>
+      </SidebarContent>
+      <SidebarFooter>
+        {profile.is_global_admin && (
+          <Field
+            className="justify-between gap-2 px-2 py-1"
+            orientation="horizontal"
+          >
+            <FieldLabel htmlFor="console-admin-mode">管理员模式</FieldLabel>
+            <Switch
+              id="console-admin-mode"
+              checked={admin}
+              onCheckedChange={onAdminModeChange}
+            />
+          </Field>
+        )}
+        <SidebarSeparator />
+        <SidebarMenu>
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              asChild
+              size="lg"
+              className="h-auto min-h-12 cursor-default hover:bg-transparent"
+            >
+              <div>
+                <Avatar className="size-9">
+                  <AvatarImage
+                    src={profile.picture}
+                    referrerPolicy="no-referrer"
+                  />
+                  <AvatarFallback>
+                    {(profile.nickname ?? profile.email ?? "U").slice(0, 1)}
+                  </AvatarFallback>
+                </Avatar>
+                <div className="min-w-0 flex-1 text-sm">
+                  <p className="font-medium break-words">
+                    {profile.nickname ?? "未设置昵称"}
+                  </p>
+                  <p className="text-xs break-all text-muted-foreground">
+                    {profile.email ?? "未提供邮箱"}
+                  </p>
+                </div>
+              </div>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <SidebarMenuButton onClick={onLogout}>
+              <LogOut /> <span>退出登录</span>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+        </SidebarMenu>
+      </SidebarFooter>
+    </Sidebar>
+  )
+}
+
+export default function Console({
+  api,
+  profile,
+  admin,
+  onAdminModeChange,
+  onLogout,
+}: {
+  api: API
+  profile: User
+  admin: boolean
+  onAdminModeChange: (admin: boolean) => void
+  onLogout: () => void
+}) {
+  const [tab, setTab] = useState<Section>("apps")
   const [app, setApp] = useState<App>()
   const [selected, setSelected] = useState<Consumer>()
   const [section, setSection] = useState("consumers")
   const [revision, setRevision] = useState(0)
   const [editor, setEditor] = useState<Editor>()
   const refresh = () => setRevision((value) => value + 1)
-  const admin = profile.is_global_admin
-  const base = admin ? "/admin/apps" : "/apps"
-  const appPath = app ? base + "/" + app.app_id : undefined
-  const consumerPath =
-    appPath && selected
-      ? appPath + "/consumers/" + selected.consumer_id
-      : undefined
-  const currentApp = useData<App>(api, appPath, revision)?.value ?? app
+  const appId = app?.app_id
+  const consumerId = selected?.consumer_id
+  const loadApp = useCallback(
+    (signal: AbortSignal) =>
+      api(admin ? "adminGetApp" : "getApp", {
+        path: { appId: appId! },
+        signal,
+      }),
+    [api, admin, appId]
+  )
+  const loadConsumer = useCallback(
+    (signal: AbortSignal) =>
+      api(admin ? "adminGetConsumer" : "getConsumer", {
+        path: { appId: appId!, consumerId: consumerId! },
+        signal,
+      }),
+    [api, admin, appId, consumerId]
+  )
+  const loadSocket = useCallback(
+    async (signal: AbortSignal) => {
+      if (!admin) {
+        return api("getConsumerWebSocket", {
+          path: { appId: appId!, consumerId: consumerId! },
+          signal,
+        })
+      }
+      const result = await api("adminListConsumerWebSockets", {
+        query: { app_id: appId, consumer_id: consumerId, page_size: 1 },
+        signal,
+      })
+      return result.data[0]
+    },
+    [api, admin, appId, consumerId]
+  )
+  const currentApp =
+    useData(appId ? loadApp : undefined, revision)?.value ?? app
   const currentConsumer =
-    useData<Consumer>(api, consumerPath, revision)?.value ?? selected
-  const socketPath =
-    app && selected
-      ? "/apps/" +
-        app.app_id +
-        "/consumers/" +
-        selected.consumer_id +
-        "/websockets"
-      : undefined
-  const socket = useData<Socket>(api, socketPath, revision)
+    useData(consumerId ? loadConsumer : undefined, revision)?.value ?? selected
+  const socket = useData(consumerId ? loadSocket : undefined, revision)
+
+  const loadApps = useCallback<LoadPage<App>>(
+    (query, signal) =>
+      api(admin ? "adminListApps" : "listApps", { query, signal }),
+    [api, admin]
+  )
+  const loadConsumers = useCallback<LoadPage<Consumer>>(
+    (query, signal) =>
+      api(admin ? "adminListConsumers" : "listConsumers", {
+        path: { appId: appId! },
+        query,
+        signal,
+      }),
+    [api, admin, appId]
+  )
+  const loadMembers = useCallback<LoadPage<Member>>(
+    (query, signal) =>
+      api(admin ? "adminListConsumerMembers" : "listConsumerMembers", {
+        path: { appId: appId!, consumerId: consumerId! },
+        query,
+        signal,
+      }),
+    [api, admin, appId, consumerId]
+  )
+  const loadWebSockets = useCallback<SearchPage<Socket>>(
+    (query, filters, signal) => {
+      const { app_id, consumer_id, state } = filters
+      if (
+        state !== undefined &&
+        state !== "connected" &&
+        state !== "disconnected" &&
+        state !== "disabled"
+      ) {
+        return Promise.reject(
+          new Error("连接状态应为 connected、disconnected 或 disabled")
+        )
+      }
+      return api("adminListConsumerWebSockets", {
+        query: { ...query, app_id, consumer_id, state },
+        signal,
+      })
+    },
+    [api]
+  )
+  const loadUsers = useCallback<SearchPage<User>>(
+    (query, filters, signal) =>
+      api("adminListUsers", {
+        query: { ...query, query: filters.query },
+        signal,
+      }),
+    [api]
+  )
+  const loadEvents = useCallback<SearchPage<Audit>>(
+    (query, filters, signal) => {
+      const { stage, event_type, delivery_id, consumer_id, from, to } = filters
+      if (
+        stage !== undefined &&
+        stage !== "received" &&
+        stage !== "delivery" &&
+        stage !== "consumer_reply" &&
+        stage !== "upstream_ack" &&
+        stage !== "reply_copy"
+      ) {
+        return Promise.reject(new Error("无效的事件处理环节"))
+      }
+      const params: operations["listEventAudit"]["parameters"]["query"] = {
+        ...query,
+        stage,
+        event_type,
+        delivery_id,
+        consumer_id,
+        from,
+        to,
+      }
+      return admin
+        ? api("adminListEventAudit", {
+            query: { ...params, app_id: appId ?? filters.app_id },
+            signal,
+          })
+        : api("listEventAudit", {
+            path: { appId: appId! },
+            query: params,
+            signal,
+          })
+    },
+    [api, admin, appId]
+  )
+  const loadRequests = useCallback<SearchPage<Audit>>(
+    (query, filters, signal) => {
+      const {
+        authorization,
+        request_id,
+        method,
+        path_template,
+        consumer_id,
+        from,
+        to,
+      } = filters
+      if (
+        authorization !== undefined &&
+        authorization !== "unauthenticated" &&
+        authorization !== "denied" &&
+        authorization !== "allowed"
+      ) {
+        return Promise.reject(new Error("无效的鉴权结果"))
+      }
+      const params: operations["listOpenApiAudit"]["parameters"]["query"] = {
+        ...query,
+        authorization,
+        request_id,
+        method,
+        path_template,
+        consumer_id,
+        from,
+        to,
+      }
+      return admin
+        ? api("adminListOpenApiAudit", {
+            query: { ...params, app_id: appId ?? filters.app_id },
+            signal,
+          })
+        : api("listOpenApiAudit", {
+            path: { appId: appId! },
+            query: params,
+            signal,
+          })
+    },
+    [api, admin, appId]
+  )
   const [membership, setMembership] = useState<{
     path: string
     revision: number
     role?: Member["role"]
   }>()
   useEffect(() => {
-    if (!consumerPath || admin) return
+    if (!consumerId || admin) return
     const controller = new AbortController()
-    const path = consumerPath
+    const id = consumerId
     async function ownRole() {
       for (let page = 1; !controller.signal.aborted; page++) {
-        const result = await api<Page<Member>>(
-          path + "/members?page=" + page + "&page_size=100",
-          "GET",
-          undefined,
+        const result = await loadMembers(
+          { page, page_size: 100 },
           controller.signal
         )
         const own = result.data.find(
@@ -672,7 +984,7 @@ export function Console({ api, profile }: { api: API; profile: User }) {
         )
         if (own || page * result.page_size >= result.total) {
           if (!controller.signal.aborted)
-            setMembership({ path, revision, role: own?.role })
+            setMembership({ path: id, revision, role: own?.role })
           return
         }
       }
@@ -681,10 +993,10 @@ export function Console({ api, profile }: { api: API; profile: User }) {
       /* The members table reports request errors. */
     })
     return () => controller.abort()
-  }, [admin, api, consumerPath, profile.user_id, revision])
+  }, [admin, consumerId, loadMembers, profile.user_id, revision])
   const canManageMembers =
     admin ||
-    (membership?.path === consumerPath &&
+    (membership?.path === consumerId &&
       membership?.revision === revision &&
       membership.role === "maintainer")
   const selectApp = (entry: App) => {
@@ -711,17 +1023,25 @@ export function Console({ api, profile }: { api: API; profile: User }) {
         </>
       ),
       run: async (data) => {
-        const payload: Record<string, string> = {
-          status: String(data.get("status")),
-        }
+        const status = selectedStatus(data)
         const secret = String(data.get("secret") ?? "")
-        if (secret) payload.upstream_app_secret = secret
-        if (!edit) payload.app_id = String(data.get("app_id"))
-        await api(
-          edit ? base + "/" + edit.app_id : base,
-          edit ? "PATCH" : "POST",
-          payload
-        )
+        if (edit) {
+          await api("updateApp", {
+            path: { appId: edit.app_id },
+            body: {
+              status,
+              ...(secret ? { upstream_app_secret: secret } : {}),
+            },
+          })
+        } else {
+          await api("registerApp", {
+            body: {
+              app_id: String(data.get("app_id")),
+              upstream_app_secret: secret,
+              status,
+            },
+          })
+        }
         return undefined
       },
     })
@@ -783,26 +1103,32 @@ export function Console({ api, profile }: { api: API; profile: User }) {
         </>
       ),
       run: async (data) => {
-        const payload: Record<string, unknown> = {
-          consumer_name: data.get("name"),
-          status: data.get("status"),
+        const policy = {
+          consumer_name: String(data.get("name")),
+          status: selectedStatus(data),
           scopes: list(data.get("scopes")),
           event_types: list(data.get("events")),
           allow_websocket_response: data.get("respond") === "on",
         }
-        if (data.get("restrictChats") === "on")
-          payload.chat_ids = list(data.get("chats"))
-        else if (edit) payload.chat_ids = null
+        const chats =
+          data.get("restrictChats") === "on"
+            ? list(data.get("chats"))
+            : undefined
         const maintainers = list(data.get("maintainers"))
-        if (!edit && maintainers.length)
-          payload.maintainer_user_ids = maintainers
-        if (!edit)
-          return api<{ app_secret: string }>(
-            appPath + "/consumers",
-            "POST",
-            payload
-          )
-        await api(consumerPath!, "PATCH", payload)
+        if (!edit) {
+          return api("createConsumer", {
+            path: { appId: appId! },
+            body: {
+              ...policy,
+              chat_ids: chats,
+              maintainer_user_ids: maintainers.length ? maintainers : undefined,
+            },
+          })
+        }
+        await api(admin ? "adminUpdateConsumer" : "updateConsumer", {
+          path: { appId: appId!, consumerId: edit.consumer_id },
+          body: { ...policy, chat_ids: chats ?? null },
+        })
         return undefined
       },
     })
@@ -818,13 +1144,23 @@ export function Console({ api, profile }: { api: API; profile: User }) {
         </>
       ),
       run: async (data) => {
-        const payload: Record<string, unknown> = { role: data.get("role") }
-        if (!edit) payload.user_id = data.get("user_id")
-        await api(
-          consumerPath + "/members" + (edit ? "/" + edit.user_id : ""),
-          edit ? "PATCH" : "POST",
-          payload
-        )
+        const role =
+          data.get("role") === "maintainer" ? "maintainer" : "developer"
+        const path = { appId: appId!, consumerId: consumerId! }
+        if (edit) {
+          await api(
+            admin ? "adminUpdateConsumerMember" : "updateConsumerMember",
+            {
+              path: { ...path, userId: edit.user_id },
+              body: { role },
+            }
+          )
+        } else {
+          await api(admin ? "adminAddConsumerMember" : "addConsumerMember", {
+            path,
+            body: { user_id: String(data.get("user_id")), role },
+          })
+        }
         return undefined
       },
     })
@@ -834,423 +1170,479 @@ export function Console({ api, profile }: { api: API; profile: User }) {
     <div className="flex flex-wrap items-center gap-2">{right}</div>
   )
   return (
-    <main className="mx-auto max-w-7xl space-y-5 p-4 sm:p-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <Tabs value={tab} onValueChange={setTab}>
-          <TabsList>
-            <TabsTrigger value="apps">飞书应用</TabsTrigger>
-            {admin && (
+    <TooltipProvider>
+      <SidebarProvider>
+        <ConsoleSidebar
+          admin={admin}
+          profile={profile}
+          tab={tab}
+          onNavigate={(next) => {
+            setTab(next)
+            setApp(undefined)
+            setSelected(undefined)
+            setSection("consumers")
+          }}
+          onAdminModeChange={onAdminModeChange}
+          onLogout={onLogout}
+        />
+        <SidebarInset className="min-w-0">
+          <header className="flex h-14 items-center gap-3 border-b px-4 sm:px-6">
+            <SidebarTrigger aria-label="切换侧边栏" />
+            <span className="text-sm font-medium">
+              {admin ? "全局管理" : "普通用户"}
+            </span>
+            <Button
+              className="ml-auto"
+              variant="outline"
+              size="sm"
+              onClick={refresh}
+            >
+              <RefreshCw /> 刷新
+            </Button>
+          </header>
+          <div className="mx-auto w-full max-w-7xl space-y-5 p-4 sm:p-6">
+            {tab === "apps" && !app && (
               <>
-                <TabsTrigger value="sockets">连接</TabsTrigger>
-                <TabsTrigger value="events">事件审计</TabsTrigger>
-                <TabsTrigger value="requests">请求审计</TabsTrigger>
-                <TabsTrigger value="users">用户</TabsTrigger>
+                <div className="flex items-center justify-between">
+                  <h1 className="text-xl font-semibold">飞书应用</h1>
+                  {admin && (
+                    <Button onClick={() => appEditor()}>
+                      <Plus /> 注册应用
+                    </Button>
+                  )}
+                </div>
+                <Collection<App>
+                  load={loadApps}
+                  revision={revision}
+                  rowKey={(a) => a.app_id}
+                  columns={[
+                    {
+                      title: "应用",
+                      render: (a) => (
+                        <Button
+                          variant="link"
+                          className="px-0"
+                          onClick={() => selectApp(a)}
+                        >
+                          <Avatar>
+                            <AvatarImage
+                              src={a.avatar_url}
+                              referrerPolicy="no-referrer"
+                            />
+                            <AvatarFallback>飞</AvatarFallback>
+                          </Avatar>
+                          {a.app_name ?? a.app_id}
+                        </Button>
+                      ),
+                    },
+                    { title: "App ID", render: (a) => <code>{a.app_id}</code> },
+                    {
+                      title: "状态",
+                      render: (a) => <Status value={a.status} />,
+                    },
+                    {
+                      title: "上游连接",
+                      render: (a) => <Status value={a.upstream_state} />,
+                    },
+                  ]}
+                />
               </>
             )}
-          </TabsList>
-        </Tabs>
-        <Button variant="outline" size="sm" onClick={refresh}>
-          <RefreshCw /> 刷新
-        </Button>
-      </div>
 
-      {tab === "apps" && !app && (
-        <>
-          <div className="flex items-center justify-between">
-            <h1 className="text-xl font-semibold">飞书应用</h1>
-            {admin && (
-              <Button onClick={() => appEditor()}>
-                <Plus /> 注册应用
-              </Button>
-            )}
-          </div>
-          <Collection<App>
-            api={api}
-            path={base}
-            revision={revision}
-            rowKey={(a) => a.app_id}
-            columns={[
-              {
-                title: "应用",
-                render: (a) => (
-                  <Button
-                    variant="link"
-                    className="px-0"
-                    onClick={() => selectApp(a)}
-                  >
-                    <Avatar>
-                      <AvatarImage
-                        src={a.avatar_url}
-                        referrerPolicy="no-referrer"
-                      />
-                      <AvatarFallback>飞</AvatarFallback>
-                    </Avatar>
-                    {a.app_name ?? a.app_id}
-                  </Button>
-                ),
-              },
-              { title: "App ID", render: (a) => <code>{a.app_id}</code> },
-              { title: "状态", render: (a) => <Status value={a.status} /> },
-              {
-                title: "上游连接",
-                render: (a) => <Status value={a.upstream_state} />,
-              },
-            ]}
-          />
-        </>
-      )}
-
-      {tab === "apps" && app && !selected && currentApp && (
-        <>
-          <Button variant="ghost" size="sm" onClick={() => setApp(undefined)}>
-            <ArrowLeft /> 飞书应用
-          </Button>
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h1 className="text-xl font-semibold">
-                {currentApp.app_name ?? currentApp.app_id}
-              </h1>
-              <p className="text-sm text-muted-foreground">
-                {currentApp.app_id}
-              </p>
-            </div>
-            {actions(
+            {tab === "apps" && app && !selected && currentApp && (
               <>
-                <Status value={currentApp.upstream_state} />
-                {admin && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setApp(undefined)}
+                >
+                  <ArrowLeft /> 飞书应用
+                </Button>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h1 className="text-xl font-semibold">
+                      {currentApp.app_name ?? currentApp.app_id}
+                    </h1>
+                    <p className="text-sm text-muted-foreground">
+                      {currentApp.app_id}
+                    </p>
+                  </div>
+                  {actions(
+                    <>
+                      <Status value={currentApp.upstream_state} />
+                      {admin && (
+                        <>
+                          <Button
+                            variant="outline"
+                            onClick={() => appEditor(currentApp)}
+                          >
+                            修改应用
+                          </Button>
+                          <Button
+                            variant="destructive"
+                            onClick={() =>
+                              confirm(
+                                "软删除应用",
+                                "应用下的消费者需要先软删除。",
+                                async () => {
+                                  await api("deleteApp", {
+                                    path: { appId: currentApp.app_id },
+                                  })
+                                  setApp(undefined)
+                                  return undefined
+                                }
+                              )
+                            }
+                          >
+                            删除应用
+                          </Button>
+                        </>
+                      )}
+                    </>
+                  )}
+                </div>
+                <Tabs value={section} onValueChange={setSection}>
+                  <TabsList>
+                    <TabsTrigger value="consumers">消费者</TabsTrigger>
+                    <TabsTrigger value="events">事件审计</TabsTrigger>
+                    <TabsTrigger value="requests">请求审计</TabsTrigger>
+                  </TabsList>
+                </Tabs>
+                {section === "consumers" && (
                   <>
-                    <Button
-                      variant="outline"
-                      onClick={() => appEditor(currentApp)}
-                    >
-                      修改应用
-                    </Button>
-                    <Button
-                      variant="destructive"
-                      onClick={() =>
-                        confirm(
-                          "软删除应用",
-                          "应用下的消费者需要先软删除。",
-                          async () => {
-                            await api(appPath!, "DELETE")
-                            setApp(undefined)
-                            return undefined
-                          }
-                        )
-                      }
-                    >
-                      删除应用
-                    </Button>
+                    {admin && (
+                      <Button onClick={() => consumerEditor()}>
+                        <Plus /> 创建消费者
+                      </Button>
+                    )}
+                    <Collection<Consumer>
+                      key={appId}
+                      load={loadConsumers}
+                      revision={revision}
+                      rowKey={(c) => c.consumer_id}
+                      columns={[
+                        {
+                          title: "消费者",
+                          render: (c) => (
+                            <Button
+                              variant="link"
+                              className="px-0"
+                              onClick={() => setSelected(c)}
+                            >
+                              {c.consumer_name}
+                            </Button>
+                          ),
+                        },
+                        {
+                          title: "状态",
+                          render: (c) => <Status value={c.status} />,
+                        },
+                        {
+                          title: "WebSocket 回包",
+                          render: (c) =>
+                            c.allow_websocket_response ? "允许" : "关闭",
+                        },
+                        {
+                          title: "消费者 UUID",
+                          render: (c) => <code>{c.consumer_id}</code>,
+                        },
+                      ]}
+                    />
                   </>
+                )}
+                {section === "events" && (
+                  <Audits
+                    key={app.app_id + "events"}
+                    load={loadEvents}
+                    events
+                    revision={revision}
+                    crossApp={admin}
+                    appID={app.app_id}
+                  />
+                )}
+                {section === "requests" && (
+                  <Audits
+                    key={app.app_id + "requests"}
+                    load={loadRequests}
+                    events={false}
+                    revision={revision}
+                    crossApp={admin}
+                    appID={app.app_id}
+                  />
                 )}
               </>
             )}
-          </div>
-          <Tabs value={section} onValueChange={setSection}>
-            <TabsList>
-              <TabsTrigger value="consumers">消费者</TabsTrigger>
-              <TabsTrigger value="events">事件审计</TabsTrigger>
-              <TabsTrigger value="requests">请求审计</TabsTrigger>
-            </TabsList>
-          </Tabs>
-          {section === "consumers" && (
-            <>
-              {admin && (
-                <Button onClick={() => consumerEditor()}>
-                  <Plus /> 创建消费者
+
+            {tab === "apps" && currentConsumer && selected && (
+              <>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setSelected(undefined)}
+                >
+                  <ArrowLeft /> 消费者
                 </Button>
-              )}
-              <Collection<Consumer>
-                key={appPath}
-                api={api}
-                path={appPath + "/consumers"}
-                revision={revision}
-                rowKey={(c) => c.consumer_id}
-                columns={[
-                  {
-                    title: "消费者",
-                    render: (c) => (
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h1 className="text-xl font-semibold">
+                      {currentConsumer.consumer_name}
+                    </h1>
+                    <p className="text-sm text-muted-foreground">
+                      {currentConsumer.consumer_id}
+                    </p>
+                  </div>
+                  {actions(
+                    <>
+                      <Status value={currentConsumer.status} />
                       <Button
-                        variant="link"
-                        className="px-0"
-                        onClick={() => setSelected(c)}
+                        variant="outline"
+                        onClick={() => consumerEditor(currentConsumer)}
                       >
-                        {c.consumer_name}
+                        修改配置
                       </Button>
-                    ),
-                  },
-                  { title: "状态", render: (c) => <Status value={c.status} /> },
+                      <Button
+                        variant="outline"
+                        onClick={() =>
+                          confirm(
+                            "轮换 App Secret",
+                            "新凭据签发后，旧凭据及连接立即失效。",
+                            async () =>
+                              api(
+                                admin
+                                  ? "adminRotateConsumerSecret"
+                                  : "rotateConsumerSecret",
+                                {
+                                  path: {
+                                    appId: appId!,
+                                    consumerId: selected.consumer_id,
+                                  },
+                                }
+                              )
+                          )
+                        }
+                      >
+                        轮换 Secret
+                      </Button>
+                      <Button
+                        variant="destructive"
+                        onClick={() =>
+                          confirm(
+                            "软删除消费者",
+                            "删除会撤销该消费者的凭据并关闭连接。",
+                            async () => {
+                              await api(
+                                admin
+                                  ? "adminDeleteConsumer"
+                                  : "deleteConsumer",
+                                {
+                                  path: {
+                                    appId: appId!,
+                                    consumerId: selected.consumer_id,
+                                  },
+                                }
+                              )
+                              setSelected(undefined)
+                              return undefined
+                            }
+                          )
+                        }
+                      >
+                        删除消费者
+                      </Button>
+                    </>
+                  )}
+                </div>
+                {socket?.error && <ErrorAlert message={socket.error} />}
+                {socket?.value && <SocketCard socket={socket.value} />}
+                <Card>
+                  <CardHeader>
+                    <CardTitle>订阅和权限</CardTitle>
+                  </CardHeader>
+                  <CardContent className="grid gap-4 text-sm sm:grid-cols-3">
+                    <div>
+                      <div className="text-muted-foreground">事件类型</div>
+                      <div>{currentConsumer.event_types.join("、") || "—"}</div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">飞书 scopes</div>
+                      <div className="break-all">
+                        {currentConsumer.scopes.join("、") || "—"}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">
+                        WebSocket 回包
+                      </div>
+                      <div>
+                        {currentConsumer.allow_websocket_response
+                          ? "允许"
+                          : "关闭"}
+                      </div>
+                    </div>
+                  </CardContent>
+                </Card>
+                <div className="flex items-center justify-between">
+                  <h2 className="font-semibold">成员</h2>
+                  {canManageMembers && (
+                    <Button size="sm" onClick={() => memberEditor()}>
+                      <Plus /> 添加成员
+                    </Button>
+                  )}
+                </div>
+                <Collection<Member>
+                  key={consumerId}
+                  load={loadMembers}
+                  revision={revision}
+                  rowKey={(member) => member.user_id}
+                  columns={[
+                    {
+                      title: "成员",
+                      render: (member) => <Person person={member} />,
+                    },
+                    {
+                      title: "角色",
+                      render: (member) => <Status value={member.role} />,
+                    },
+                    {
+                      title: "用户 UUID",
+                      render: (member) => <code>{member.user_id}</code>,
+                    },
+                    ...(canManageMembers
+                      ? [
+                          {
+                            title: "操作",
+                            render: (member: Member) =>
+                              actions(
+                                <>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => memberEditor(member)}
+                                  >
+                                    修改角色
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    onClick={() =>
+                                      confirm(
+                                        "移除成员",
+                                        "移除后立即撤销该成员的权限。",
+                                        async () => {
+                                          await api(
+                                            admin
+                                              ? "adminDeleteConsumerMember"
+                                              : "deleteConsumerMember",
+                                            {
+                                              path: {
+                                                appId: appId!,
+                                                consumerId:
+                                                  selected.consumer_id,
+                                                userId: member.user_id,
+                                              },
+                                            }
+                                          )
+                                          return undefined
+                                        }
+                                      )
+                                    }
+                                  >
+                                    移除
+                                  </Button>
+                                </>
+                              ),
+                          },
+                        ]
+                      : []),
+                  ]}
+                />
+              </>
+            )}
+
+            {tab === "sockets" && admin && (
+              <SearchTable<Socket>
+                load={loadWebSockets}
+                revision={revision}
+                fields={[
+                  ["app_id", "应用 ID"],
+                  ["consumer_id", "消费者 ID"],
+                  ["state", "状态"],
+                ]}
+                rowKey={(row) => row.consumer_id}
+                columns={[
+                  { title: "App ID", render: (row) => row.app_id },
+                  { title: "消费者", render: (row) => row.consumer_id },
                   {
-                    title: "WebSocket 回包",
-                    render: (c) =>
-                      c.allow_websocket_response ? "允许" : "关闭",
+                    title: "状态",
+                    render: (row) => <Status value={row.state} />,
                   },
                   {
-                    title: "消费者 UUID",
-                    render: (c) => <code>{c.consumer_id}</code>,
+                    title: "客户端 IP",
+                    render: (row) => row.connection?.client_ip ?? "—",
+                  },
+                  {
+                    title: "User-Agent",
+                    render: (row) => row.connection?.user_agent ?? "—",
+                  },
+                  {
+                    title: "最近心跳",
+                    render: (row) => date(row.connection?.last_ping_at),
                   },
                 ]}
               />
-            </>
-          )}
-          {section === "events" && (
-            <Audits
-              key={app.app_id + "events"}
-              api={api}
-              path={admin ? "/admin/events" : "/apps/" + app.app_id + "/events"}
-              events
-              revision={revision}
-              crossApp={admin}
-              appID={app.app_id}
-            />
-          )}
-          {section === "requests" && (
-            <Audits
-              key={app.app_id + "requests"}
-              api={api}
-              path={
-                admin ? "/admin/requests" : "/apps/" + app.app_id + "/openapi"
-              }
-              events={false}
-              revision={revision}
-              crossApp={admin}
-              appID={app.app_id}
-            />
-          )}
-        </>
-      )}
-
-      {tab === "apps" && currentConsumer && selected && (
-        <>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setSelected(undefined)}
-          >
-            <ArrowLeft /> 消费者
-          </Button>
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h1 className="text-xl font-semibold">
-                {currentConsumer.consumer_name}
-              </h1>
-              <p className="text-sm text-muted-foreground">
-                {currentConsumer.consumer_id}
-              </p>
-            </div>
-            {actions(
-              <>
-                <Status value={currentConsumer.status} />
-                <Button
-                  variant="outline"
-                  onClick={() => consumerEditor(currentConsumer)}
-                >
-                  修改配置
-                </Button>
-                <Button
-                  variant="outline"
-                  onClick={() =>
-                    confirm(
-                      "轮换 App Secret",
-                      "新凭据签发后，旧凭据及连接立即失效。",
-                      async () =>
-                        api<{ app_secret: string }>(
-                          consumerPath + "/rotate-secret",
-                          "POST"
-                        )
-                    )
-                  }
-                >
-                  轮换 Secret
-                </Button>
-                <Button
-                  variant="destructive"
-                  onClick={() =>
-                    confirm(
-                      "软删除消费者",
-                      "删除会撤销该消费者的凭据并关闭连接。",
-                      async () => {
-                        await api(consumerPath!, "DELETE")
-                        setSelected(undefined)
-                        return undefined
-                      }
-                    )
-                  }
-                >
-                  删除消费者
-                </Button>
-              </>
+            )}
+            {tab === "events" && admin && (
+              <Audits
+                key="admin-events"
+                load={loadEvents}
+                events
+                revision={revision}
+                crossApp
+              />
+            )}
+            {tab === "requests" && admin && (
+              <Audits
+                key="admin-requests"
+                load={loadRequests}
+                events={false}
+                revision={revision}
+                crossApp
+              />
+            )}
+            {tab === "users" && admin && (
+              <SearchTable<User>
+                load={loadUsers}
+                revision={revision}
+                fields={[["query", "昵称、邮箱或用户 UUID"]]}
+                rowKey={(row) => row.user_id}
+                columns={[
+                  { title: "用户", render: (row) => <Person person={row} /> },
+                  {
+                    title: "用户 UUID",
+                    render: (row) => <code>{row.user_id}</code>,
+                  },
+                  {
+                    title: "权限",
+                    render: (row) =>
+                      row.is_global_admin ? (
+                        <Badge>全局管理员</Badge>
+                      ) : (
+                        "普通用户"
+                      ),
+                  },
+                ]}
+              />
+            )}
+            {editor && (
+              <EditDialog
+                editor={editor}
+                onClose={() => setEditor(undefined)}
+                updated={refresh}
+              />
             )}
           </div>
-          {socket?.error && <ErrorAlert message={socket.error} />}
-          {socket?.value && <SocketCard socket={socket.value} />}
-          <Card>
-            <CardHeader>
-              <CardTitle>订阅和权限</CardTitle>
-            </CardHeader>
-            <CardContent className="grid gap-4 text-sm sm:grid-cols-3">
-              <div>
-                <div className="text-muted-foreground">事件类型</div>
-                <div>{currentConsumer.event_types.join("、") || "—"}</div>
-              </div>
-              <div>
-                <div className="text-muted-foreground">飞书 scopes</div>
-                <div className="break-all">
-                  {currentConsumer.scopes.join("、") || "—"}
-                </div>
-              </div>
-              <div>
-                <div className="text-muted-foreground">WebSocket 回包</div>
-                <div>
-                  {currentConsumer.allow_websocket_response ? "允许" : "关闭"}
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-          <div className="flex items-center justify-between">
-            <h2 className="font-semibold">成员</h2>
-            {canManageMembers && (
-              <Button size="sm" onClick={() => memberEditor()}>
-                <Plus /> 添加成员
-              </Button>
-            )}
-          </div>
-          <Collection<Member>
-            key={consumerPath}
-            api={api}
-            path={consumerPath + "/members"}
-            revision={revision}
-            rowKey={(member) => member.user_id}
-            columns={[
-              { title: "成员", render: (member) => <Person person={member} /> },
-              {
-                title: "角色",
-                render: (member) => <Status value={member.role} />,
-              },
-              {
-                title: "用户 UUID",
-                render: (member) => <code>{member.user_id}</code>,
-              },
-              ...(canManageMembers
-                ? [
-                    {
-                      title: "操作",
-                      render: (member: Member) =>
-                        actions(
-                          <>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              onClick={() => memberEditor(member)}
-                            >
-                              修改角色
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              onClick={() =>
-                                confirm(
-                                  "移除成员",
-                                  "移除后立即撤销该成员的权限。",
-                                  async () => {
-                                    await api(
-                                      consumerPath +
-                                        "/members/" +
-                                        member.user_id,
-                                      "DELETE"
-                                    )
-                                    return undefined
-                                  }
-                                )
-                              }
-                            >
-                              移除
-                            </Button>
-                          </>
-                        ),
-                    },
-                  ]
-                : []),
-            ]}
-          />
-        </>
-      )}
-
-      {tab === "sockets" && admin && (
-        <SearchTable<Socket>
-          api={api}
-          path="/admin/websockets"
-          revision={revision}
-          fields={[
-            ["app_id", "应用 ID"],
-            ["consumer_id", "消费者 ID"],
-            ["state", "状态"],
-          ]}
-          rowKey={(row) => row.consumer_id}
-          columns={[
-            { title: "App ID", render: (row) => row.app_id },
-            { title: "消费者", render: (row) => row.consumer_id },
-            { title: "状态", render: (row) => <Status value={row.state} /> },
-            {
-              title: "客户端 IP",
-              render: (row) => row.connection?.client_ip ?? "—",
-            },
-            {
-              title: "User-Agent",
-              render: (row) => row.connection?.user_agent ?? "—",
-            },
-            {
-              title: "最近心跳",
-              render: (row) => date(row.connection?.last_ping_at),
-            },
-          ]}
-        />
-      )}
-      {tab === "events" && admin && (
-        <Audits
-          key="admin-events"
-          api={api}
-          path="/admin/events"
-          events
-          revision={revision}
-          crossApp
-        />
-      )}
-      {tab === "requests" && admin && (
-        <Audits
-          key="admin-requests"
-          api={api}
-          path="/admin/requests"
-          events={false}
-          revision={revision}
-          crossApp
-        />
-      )}
-      {tab === "users" && admin && (
-        <SearchTable<User>
-          api={api}
-          path="/admin/users"
-          revision={revision}
-          fields={[["query", "昵称、邮箱或用户 UUID"]]}
-          rowKey={(row) => row.user_id}
-          columns={[
-            { title: "用户", render: (row) => <Person person={row} /> },
-            { title: "用户 UUID", render: (row) => <code>{row.user_id}</code> },
-            {
-              title: "权限",
-              render: (row) =>
-                row.is_global_admin ? <Badge>全局管理员</Badge> : "普通用户",
-            },
-          ]}
-        />
-      )}
-      {editor && (
-        <EditDialog
-          editor={editor}
-          onClose={() => setEditor(undefined)}
-          updated={refresh}
-        />
-      )}
-    </main>
+        </SidebarInset>
+      </SidebarProvider>
+    </TooltipProvider>
   )
 }

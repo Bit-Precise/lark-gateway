@@ -87,7 +87,7 @@ def main():
             "通过 GET /lark-gateway/v1/me 查看本人资料。其他接口按成员权限提供应用查询、"
             "消费者管理和审计。"
         ),
-        path_pattern=r"^/lark-gateway/v1/(?:me$|apps(?:/|$))",
+        path_pattern=r"^/lark-gateway/(?:config\.json$|v1/(?:me$|apps(?:/|$)))",
         tags={"Identity", "Apps"},
         extensions=("x-rbac", "x-resource-lifecycle", "x-identifiers", "x-audit"),
     )

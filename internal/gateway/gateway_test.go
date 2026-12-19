@@ -156,6 +156,46 @@ func TestManagementLifecycle(t *testing.T) {
 	call(t, g, "POST", api+"/admin/apps", "admin", `{"app_id":"`+testApp+`","upstream_app_secret":"different"}`, 409)
 }
 
+func TestUserModeUsesMembershipPermissions(t *testing.T) {
+	g := startTest(t, http.NotFoundHandler(), "")
+	register(t, g, "disabled")
+	admin := call(t, g, "GET", api+"/me", "admin", "", 200)["user_id"].(string)
+	_, _ = addConsumer(t, g, `{"consumer_name":"member","event_types":[],"scopes":[]}`, 201)
+	other := call(t, g, "GET", api+"/me", "maintainer", "", 200)["user_id"].(string)
+	private, _ := addConsumer(t, g, `{"consumer_name":"other","event_types":[],"scopes":[],"maintainer_user_ids":["`+other+`"]}`, 201)
+
+	check := func(path string, token string, mode string, status int) map[string]any {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, api+path, nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("X-Lark-Gateway-Mode", mode)
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("%s in %q mode: got %d, want %d", path, mode, w.Code, status)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+
+	ordinary := "/apps/" + testApp + "/consumers"
+	if profile := check("/me", "admin", "user", 200); profile["is_global_admin"] != true || profile["user_id"] != admin {
+		t.Fatal("ordinary mode must retain the user's ability to switch roles")
+	}
+	if result := check(ordinary, "admin", "user", 200); result["total"] != float64(1) {
+		t.Fatal("ordinary mode returned consumers outside the caller's membership")
+	}
+	check(ordinary+"/"+private, "admin", "user", 403)
+	check("/admin/apps", "admin", "user", 403)
+	check("/admin/apps", "maintainer", "admin", 403)
+	if result := check("/admin"+ordinary, "admin", "", 200); result["total"] != float64(2) {
+		t.Fatal("global console did not return all consumers")
+	}
+}
+
 func TestProxyPreservesWireAndAudits(t *testing.T) {
 	payload := []byte{0, 1, 2, 0xff}
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

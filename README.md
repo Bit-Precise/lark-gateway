@@ -75,6 +75,8 @@ go test -race ./...
 go run ./cmd/lark-gateway
 ```
 
+前端的 API 路径、请求和响应类型由 `openapi.yaml` 生成。更新规范后运行 `npm --prefix web run generate:api`。CI 和发布流程会检查生成文件与规范是否一致。
+
 启动时配置 `LARK_GATEWAY_OIDC_ISSUER`、`LARK_GATEWAY_OIDC_AUDIENCE`、`LARK_GATEWAY_OIDC_CLIENT_ID`、`LARK_GATEWAY_ADMINS` 和 `LARK_GATEWAY_ENCRYPTION_KEY`。本地默认入口为 `http://localhost:8080/lark-gateway/`。其余环境变量见 [配置定义](internal/gateway/config.go)。
 
 可以单独运行飞书 Go SDK 兼容性测试。它用官方 SDK 调用取 token、发现连接地址和 WebSocket 三个端点，并用本地模拟的飞书服务验证自动取 token、心跳、消息投递和卡片回调响应。

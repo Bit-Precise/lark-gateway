@@ -58,6 +58,11 @@ func (s *Server) route(pattern string, admin bool, handler action) {
 			return
 		}
 		u, err := s.authenticate(r, r.URL.Path == api+"/me")
+		// The ordinary console uses the caller's membership permissions even
+		// if the same identity can also open the global administration console.
+		if r.URL.Path != api+"/me" && r.Header.Get("X-Lark-Gateway-Mode") == "user" {
+			u.Admin = false
+		}
 		if err == nil && admin && !u.Admin {
 			err = errForbidden
 		}
