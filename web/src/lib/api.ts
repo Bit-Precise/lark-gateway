@@ -54,10 +54,18 @@ export type API = <K extends Operation>(
   options: Request<NoInfer<K>>
 ) => Promise<Success<K>>
 
-export function createAPI(
-  token?: string,
-  mode: "user" | "admin" = "user"
-): API {
+export const sessionExpiredEvent = "lark-gateway:session-expired"
+
+export class APIError extends Error {
+  readonly status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
+}
+
+export function createAPI(mode: "user" | "admin" = "user"): API {
   return async function request<K extends Operation>(
     operation: K,
     options: Request<NoInfer<K>>
@@ -80,10 +88,8 @@ export function createAPI(
         signal: options.signal,
         cache: "no-store",
         headers: {
-          ...(token ? { Authorization: "Bearer " + token } : {}),
-          ...(token && mode === "user"
-            ? { "X-Lark-Gateway-Mode": "user" }
-            : {}),
+          "X-Lark-Gateway-Mode": mode,
+          ...(method === "get" ? {} : { "X-Lark-Gateway-Request": "console" }),
           ...(options.body === undefined
             ? {}
             : { "Content-Type": "application/json" }),
@@ -93,10 +99,13 @@ export function createAPI(
       }
     )
     if (!response.ok) {
+      if (response.status === 401)
+        window.dispatchEvent(new Event(sessionExpiredEvent))
       const result: components["schemas"]["GatewayError"] | null =
         await response.json().catch(() => null)
-      throw new Error(
-        result?.error?.message ?? "请求失败 (" + response.status + ")"
+      throw new APIError(
+        result?.error?.message ?? "请求失败 (" + response.status + ")",
+        response.status
       )
     }
     return response.status === 204 ? (undefined as Success<K>) : response.json()

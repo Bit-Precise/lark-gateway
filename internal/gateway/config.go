@@ -19,7 +19,7 @@ type AdminIdentity struct {
 }
 
 type Config struct {
-	OIDCProxyTokenEndpoint, OIDCRequireClientID                      bool
+	OIDCRequireClientID                                              bool
 	Listen, Database, WebDir, OIDCIssuer, OIDCAudience, OIDCClientID string
 	OIDCAudienceParameter                                            string
 	PublicURL, FeishuURL                                             *url.URL
@@ -60,10 +60,6 @@ func ConfigFromEnv() (Config, error) {
 	}
 	if c.OIDCAudienceParameter != "resource" && c.OIDCAudienceParameter != "audience" {
 		return c, errors.New("OIDC audience parameter must be resource or audience")
-	}
-	c.OIDCProxyTokenEndpoint, err = strconv.ParseBool(env("LARK_GATEWAY_OIDC_PROXY_TOKEN_ENDPOINT", "false"))
-	if err != nil || c.OIDCProxyTokenEndpoint && c.OIDCClientID == "" {
-		return c, errors.New("OIDC token proxy requires a browser client ID")
 	}
 	c.OIDCRequireClientID, err = strconv.ParseBool(env("LARK_GATEWAY_OIDC_REQUIRE_CLIENT_ID", "false"))
 	if err != nil || c.OIDCRequireClientID && (c.OIDCClientID == "" || c.OIDCAudience == c.OIDCClientID) {

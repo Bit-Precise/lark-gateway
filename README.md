@@ -2,14 +2,18 @@
 
 lark-gateway 为每个飞书自建应用维护一条上游 WebSocket。消费者共享飞书 App ID，各自使用网关签发的 App Secret。网关按消费者的事件订阅、飞书 scopes 和回包授权分发消息，再按 method 和 path 授权业务 OpenAPI 请求。管理控制台使用 OIDC 和 shadcn/ui。
 
+网关管理 API 的前缀为 `/lark-gateway/api/v1`，例如 `GET /lark-gateway/api/v1/me`。
+
 - [完整 OpenAPI](openapi.yaml) · [普通用户 API](docs/openapi.user.yaml) · [管理员 API](docs/openapi.admin.yaml)
 - [代理路由与授权规则](internal/gateway/permissions.go) · [WebSocket 事件规则](internal/gateway/events.go)
 
 ## 部署
 
-请在身份提供方注册一个公开客户端，使用 Authorization Code + PKCE，回调地址为 `https://gateway.example.org/lark-gateway/`。向网关签发 JWT access token，`aud` 要与网关配置一致，JWT 头的 `typ` 使用 `at+jwt`，也支持身份提供方的 `typ: Bearer` claim。浏览器请求 `openid profile email` 和网关的 resource。身份提供方需允许该控制台源访问 browser OAuth 端点。
+请在身份提供方注册一个公开客户端，使用 Authorization Code + PKCE，回调地址为 `https://gateway.example.org/lark-gateway/auth/login/callback`。浏览器访问 `GET /lark-gateway/auth/login`，网关返回 302 到身份提供方，请求 `openid profile email` 和网关的 resource。网关在回调换票后用 HttpOnly Cookie 建立控制台会话。向网关签发的 JWT access token 的 `aud` 要与网关配置一致，JWT 头的 `typ` 使用 `at+jwt`，也支持身份提供方的 `typ: Bearer` claim。
 
-若身份提供方使用 `audience` 请求参数，在 Helm 设置 `configuration.oidcAudienceParameter: audience`。若换票端点未开放跨域，可设置 `configuration.oidcProxyTokenEndpoint: true` 以启用同源 PKCE 换票。若提供方签发的 access JWT 未标明类型，可设置 `configuration.oidcRequireClientID: true`，要求签名声明包含匹配的 `client_id`、`jti` 和与浏览器 client ID 不同的 API audience。
+若身份提供方使用 `audience` 请求参数，在 Helm 设置 `configuration.oidcAudienceParameter: audience`。若提供方签发的 access JWT 未标明类型，可设置 `configuration.oidcRequireClientID: true`，要求签名声明包含匹配的 `client_id`、`jti` 和与浏览器 client ID 不同的 API audience。
+
+控制台退出会撤销网关会话。如果 IdP 公布 `end_session_endpoint`，浏览器会继续前往 IdP 退出。请在 OIDC 客户端注册退出后的返回地址 `https://gateway.example.org/lark-gateway/`。
 
 创建网关自己的数据库加密密钥。管理员在控制台注册飞书应用时直接填写应用的 App Secret。
 

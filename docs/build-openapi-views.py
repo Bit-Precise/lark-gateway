@@ -84,10 +84,10 @@ def main():
         filename="openapi.user.yaml",
         title="lark-gateway · 普通用户 API",
         description=(
-            "通过 GET /lark-gateway/v1/me 查看本人资料。其他接口按成员权限提供应用查询、"
+            "通过 GET /lark-gateway/api/v1/me 查看本人资料。其他接口按成员权限提供应用查询、"
             "消费者管理和审计。"
         ),
-        path_pattern=r"^/lark-gateway/(?:config\.json$|v1/(?:me$|apps(?:/|$)))",
+        path_pattern=r"^/lark-gateway/(?:auth/(?:login(?:/callback)?|logout)$|api/v1/(?:me$|apps(?:/|$)))",
         tags={"Identity", "Apps"},
         extensions=("x-rbac", "x-resource-lifecycle", "x-identifiers", "x-audit"),
     )
@@ -96,12 +96,12 @@ def main():
         filename="openapi.admin.yaml",
         title="lark-gateway · 全局管理员 API",
         description=(
-            "全局 admin 在 /lark-gateway/v1/admin/apps 下管理应用、消费者及其成员。"
-            "通过 /lark-gateway/v1/admin/users 查询已登记用户，"
-            "通过 /lark-gateway/v1/admin/websockets 查询消费者连接状态。"
-            "通过 /lark-gateway/v1/admin/events 和 /lark-gateway/v1/admin/requests 查询审计。"
+            "全局 admin 在 /lark-gateway/api/v1/admin/apps 下管理应用、消费者及其成员。"
+            "通过 /lark-gateway/api/v1/admin/users 查询已登记用户，"
+            "通过 /lark-gateway/api/v1/admin/websockets 查询消费者连接状态。"
+            "通过 /lark-gateway/api/v1/admin/events 和 /lark-gateway/api/v1/admin/requests 查询审计。"
         ),
-        path_pattern=r"^/lark-gateway/v1/admin/",
+        path_pattern=r"^/lark-gateway/api/v1/admin/",
         tags={"Admin"},
         extensions=("x-rbac", "x-resource-lifecycle", "x-identifiers", "x-audit"),
     )

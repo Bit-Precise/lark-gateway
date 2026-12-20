@@ -48,6 +48,10 @@ func TestEventAuditGroupsAndScopesTimeline(t *testing.T) {
 	delivery := newID()
 	add(a, eventID, delivery, "", "received", "received")
 	firstRow := add(a, eventID, delivery, first, "delivery", "written")
+	const legacyFields = `["$.event.message.user_agent","$.event.sender.sender_id.user_id"]`
+	if _, err := g.db.ExecContext(t.Context(), `UPDATE event_audit SET data = data || jsonb_build_object('trimmed_keys',$1::jsonb) WHERE id=$2`, legacyFields, firstRow); err != nil {
+		t.Fatal(err)
+	}
 	privateRow := add(a, eventID, delivery, second, "delivery", "written")
 	add(a, eventID, delivery, first, "consumer_reply", "accepted")
 	add(a, eventID, delivery, first, "upstream_ack", "written")
@@ -120,6 +124,9 @@ func TestEventAuditGroupsAndScopesTimeline(t *testing.T) {
 	if firstDelivery["result"] != "transmitted" {
 		t.Fatal("consumer timeline did not normalize the legacy write result", firstDelivery)
 	}
+	if _, exists := firstDelivery["trimmed_keys"]; exists || jsonText(firstDelivery["redacted_fields"]) != legacyFields {
+		t.Fatal("consumer timeline did not normalize the legacy redaction field", firstDelivery)
+	}
 	assertStages(steps(userDetail, 1), "up_rx", "down_tx", "up_tx")
 	assertStages(steps(call(t, g, "GET", path+"/detail?id="+unnamedRow, "maintainer", "", 200), 0), "up_rx", "down_tx")
 	call(t, g, "GET", path+"/detail?id="+privateRow, "maintainer", "", 404)
@@ -130,8 +137,9 @@ func TestEventAuditGroupsAndScopesTimeline(t *testing.T) {
 	if page["total"] != float64(2) {
 		t.Fatal("different apps must not be merged", page)
 	}
-	call(t, g, "GET", adminPath+"/detail?"+filter, "admin", "", 409)
-	adminDetail := call(t, g, "GET", adminPath+"/detail?"+filter+"&app_id="+testApp+"&consumer_id="+first, "admin", "", 200)
+	adminResource := adminPath + "/" + url.PathEscape(eventID)
+	call(t, g, "GET", adminResource, "admin", "", 409)
+	adminDetail := call(t, g, "GET", adminResource+"?app_id="+testApp+"&consumer_id="+first, "admin", "", 200)
 	if len(adminDetail["deliveries"].([]any)) != 3 {
 		t.Fatal("admin timeline should expand all deliveries", adminDetail)
 	}
@@ -139,6 +147,14 @@ func TestEventAuditGroupsAndScopesTimeline(t *testing.T) {
 	assertStages(rows, "up_rx", "down_tx", "down_tx", "down_rx", "up_tx", "down_tx")
 	if rows[1].(map[string]any)["consumer_name"] != "first" || rows[2].(map[string]any)["consumer_name"] != "second" {
 		t.Fatal("admin timeline should identify consumers", adminDetail)
+	}
+	adminDelivery := rows[1].(map[string]any)
+	if _, exists := adminDelivery["trimmed_keys"]; exists || jsonText(adminDelivery["redacted_fields"]) != legacyFields {
+		t.Fatal("admin timeline did not normalize the legacy redaction field", adminDelivery)
+	}
+	otherDelivery := rows[2].(map[string]any)
+	if _, exists := otherDelivery["redacted_fields"]; exists {
+		t.Fatal("unredacted delivery disclosed redaction metadata", otherDelivery)
 	}
 	ackCopy := rows[5].(map[string]any)
 	if ackCopy["ack_code"] != float64(200) || ackCopy["result"] != "transmitted" {
@@ -205,7 +221,7 @@ func TestEventAuditRawEventAccess(t *testing.T) {
 	}
 	query := "/events/detail?event_id=" + eventID
 	userPath := api + "/apps/" + testApp + "/consumers/" + consumer + query
-	adminPath := api + "/admin" + query
+	adminPath := api + "/admin/events/" + url.PathEscape(eventID)
 	adminRaw := map[string]string{sent.id: payload, legacySent.id: payload, failed.id: payload, redacted.id: payload}
 	assertRaw(call(t, g, "GET", adminPath, "admin", "", 200), adminRaw)
 	assertRaw(call(t, g, "GET", userPath, "maintainer", "", 200), map[string]string{sent.id: payload, legacySent.id: payload})

@@ -34,6 +34,10 @@ CREATE TABLE IF NOT EXISTS users (
 	nickname TEXT NOT NULL DEFAULT '', picture TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '',
 	UNIQUE(issuer,subject)
 );
+CREATE TABLE IF NOT EXISTS browser_sessions (
+	hash BYTEA PRIMARY KEY, encrypted_token BYTEA NOT NULL, expires BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS browser_sessions_expires ON browser_sessions(expires);
 CREATE TABLE IF NOT EXISTS consumers (
 	id TEXT PRIMARY KEY, app_uuid TEXT NOT NULL REFERENCES apps(id), name TEXT NOT NULL,
 	status TEXT NOT NULL CHECK(status IN ('enabled','disabled','deleted')),
@@ -178,10 +182,14 @@ func (s *store) seal(id, secret string) []byte {
 }
 
 func (s *store) secret(a appRow) (string, error) {
-	if len(a.Encrypted) < s.NonceSize() {
+	return s.openSecret(a.ID, a.Encrypted)
+}
+
+func (s *store) openSecret(id string, encrypted []byte) (string, error) {
+	if len(encrypted) < s.NonceSize() {
 		return "", errors.New("invalid encrypted credential")
 	}
-	plain, err := s.Open(nil, a.Encrypted[:s.NonceSize()], a.Encrypted[s.NonceSize():], []byte(a.ID))
+	plain, err := s.Open(nil, encrypted[:s.NonceSize()], encrypted[s.NonceSize():], []byte(id))
 	return string(plain), err
 }
 

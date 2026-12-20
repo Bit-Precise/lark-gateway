@@ -73,10 +73,10 @@ func TestConsumerRequestAuditPath(t *testing.T) {
 	call(t, g, "GET", path+"/detail?id=invalid", "maintainer", "", 400)
 	call(t, g, "GET", path+"/detail?id="+records[second], "maintainer", "", 404)
 	call(t, g, "GET", path+"/detail?id="+records[""], "maintainer", "", 404)
-	adminDetail := api + "/admin/requests/detail?"
-	call(t, g, "GET", adminDetail+"id="+records[first], "maintainer", "", 403)
-	call(t, g, "GET", adminDetail+byFeishuID, "admin", "", 409)
-	got = call(t, g, "GET", adminDetail+"id="+records[""], "admin", "", 200)
+	adminDetail := api + "/admin/requests/" + url.PathEscape(feishuID)
+	call(t, g, "GET", adminDetail+"?id="+records[first], "maintainer", "", 403)
+	call(t, g, "GET", adminDetail, "admin", "", 409)
+	got = call(t, g, "GET", adminDetail+"?id="+records[""], "admin", "", 200)
 	if got["id"] != records[""] || got["request_id"] != feishuID {
 		t.Fatal("administrator detail lost unassigned record", got)
 	}
@@ -114,12 +114,11 @@ func TestAuditReadsExistingRecordsWithoutRewriting(t *testing.T) {
 			id, time.Now().UnixNano(), a.ID, jsonText(payload)); err != nil {
 			t.Fatal(err)
 		}
-		path := api + "/admin" + tc.path + "/detail?"
-		query := "id=" + id
+		auditID := id
 		if tc.upstreamID != "" {
-			query = tc.field + "=" + tc.upstreamID
+			auditID = tc.upstreamID
 		}
-		detail := call(t, g, "GET", path+query, "admin", "", 200)
+		detail := call(t, g, "GET", api+"/admin"+tc.path+"/"+url.PathEscape(auditID), "admin", "", 200)
 		got := detail
 		if tc.path == "/events" {
 			got = got["deliveries"].([]any)[0].(map[string]any)["steps"].([]any)[0].(map[string]any)

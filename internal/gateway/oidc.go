@@ -18,6 +18,7 @@ import (
 type identity struct {
 	Issuer, Subject          string
 	Nickname, Picture, Email string
+	Expires                  time.Time
 }
 type user struct {
 	ID       string `json:"user_id"`
@@ -89,7 +90,7 @@ func oidcVerifier(provider *oidc.Provider, config Config, client *http.Client) f
 		if !isAccessToken || c.NotBefore > time.Now().Unix() {
 			return identity{}, errUnauthenticated
 		}
-		id := identity{token.Issuer, token.Subject, c.displayName(), c.Picture, c.Email}
+		id := identity{token.Issuer, token.Subject, c.displayName(), c.Picture, c.Email, token.Expiry}
 		if profile {
 			info, err := provider.UserInfo(ctx, oauth2.StaticTokenSource(&oauth2.Token{AccessToken: raw, TokenType: "Bearer"}))
 			if err == nil {
@@ -116,6 +117,13 @@ func (s *Server) isAdmin(issuer, subject string) bool {
 }
 
 func (s *Server) authenticate(r *http.Request, profile bool) (user, error) {
+	if r.Header.Get("Authorization") == "" && s.browserOIDC != nil {
+		var err error
+		r, err = s.browserSessionRequest(r)
+		if err != nil {
+			return user{}, err
+		}
+	}
 	id, err := s.verify(r, profile)
 	if err != nil {
 		return user{}, err

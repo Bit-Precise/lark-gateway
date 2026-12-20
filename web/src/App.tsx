@@ -1,5 +1,4 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react"
-import { UserManager, WebStorageStateStore } from "oidc-client-ts"
 import {
   BrowserRouter,
   Navigate,
@@ -19,66 +18,46 @@ import {
 import { Skeleton } from "@/components/ui/skeleton"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
-import { createAPI, type User } from "@/lib/api"
+import { APIError, createAPI, sessionExpiredEvent, type User } from "@/lib/api"
+import { operationsById } from "@/lib/openapi.generated"
 import { consolePath, matchConsoleRoute } from "@/lib/console-routes"
 
 const Console = lazy(() => import("@/Console"))
 const consoleBase = "/lark-gateway"
 const adminModeKey = "lark-gateway.adminModeUser"
 
-type Session = { manager: UserManager; token?: string; profile?: User }
-async function startSession(): Promise<Session> {
-  const config = await createAPI()("getBrowserOIDCConfig", {})
-  if (!config.client_id) throw new Error("部署尚未配置 OIDC 浏览器客户端")
-  const redirect = location.origin + consoleBase + "/"
-  const manager = new UserManager({
-    authority: config.authority,
-    client_id: config.client_id,
-    redirect_uri: redirect,
-    post_logout_redirect_uri: redirect,
-    response_type: "code",
-    scope: "openid profile email",
-    ...(config.discovery_url
-      ? { metadataUrl: new URL(config.discovery_url, location.origin).href }
-      : {}),
-    ...(config.audience_parameter === "audience"
-      ? { extraQueryParams: { audience: config.audience } }
-      : { resource: config.audience }),
-    userStore: new WebStorageStateStore({ store: sessionStorage }),
-    automaticSilentRenew: false,
-  })
-  const query = new URLSearchParams(location.search)
-  const callback =
-    query.has("state") && (query.has("code") || query.has("error"))
-  const auth = callback
-    ? await manager.signinRedirectCallback()
-    : await manager.getUser()
-  if (callback) {
-    const returnPath =
-      typeof auth?.state === "string" &&
-      matchConsoleRoute(auth.state.split("?", 1)[0])
-        ? auth.state
-        : "/"
-    history.replaceState(null, "", consoleBase + returnPath)
+async function currentProfile() {
+  try {
+    return await createAPI()("getCurrentUser", {})
+  } catch (error) {
+    if (error instanceof APIError && error.status === 401) {
+      sessionStorage.removeItem(adminModeKey)
+      return null
+    }
+    throw error
   }
-  if (callback || !auth || auth.expired) sessionStorage.removeItem(adminModeKey)
-  if (!auth || auth.expired) return { manager }
-  const token = auth.access_token
-  const profile = await createAPI(token)("getCurrentUser", {})
-  return { manager, token, profile }
 }
 
-let sessionRequest: Promise<Session> | undefined
+let sessionRequest: Promise<User | null> | undefined
 
 export default function App() {
-  const [session, setSession] = useState<Session>()
+  const [profile, setProfile] = useState<User | null>()
   const [error, setError] = useState("")
+  const [loginFailed] = useState(
+    () =>
+      location.pathname === consoleBase + "/" &&
+      new URLSearchParams(location.search).get("login") === "failed"
+  )
+  const loginURL =
+    operationsById.startBrowserLogin[1] +
+    "?" +
+    new URLSearchParams({ return_to: location.pathname + location.search })
   useEffect(() => {
     let cancelled = false
-    sessionRequest ??= startSession()
+    sessionRequest ??= currentProfile()
     sessionRequest
       .then((value) => {
-        if (!cancelled) setSession(value)
+        if (!cancelled) setProfile(value)
       })
       .catch((err: Error) => {
         if (!cancelled) setError(err.message)
@@ -88,26 +67,37 @@ export default function App() {
     }
   }, [])
   useEffect(() => {
-    if (!session?.token) return
-    const { manager } = session
-    return manager.events.addAccessTokenExpired(() => {
+    if (!profile) return
+    const onExpired = () => {
       sessionStorage.removeItem(adminModeKey)
       sessionRequest = undefined
-      void manager.removeUser().then(() => setSession({ manager }))
-    })
-  }, [session])
-  const profile = session?.profile
-  if (session?.token && profile) {
+      setProfile(null)
+    }
+    window.addEventListener(sessionExpiredEvent, onExpired)
+    return () => window.removeEventListener(sessionExpiredEvent, onExpired)
+  }, [profile])
+
+  function logout() {
+    sessionStorage.removeItem(adminModeKey)
+    const form = document.createElement("form")
+    form.method = "post"
+    form.action = operationsById.logoutBrowser[1]
+    document.body.append(form)
+    form.submit()
+  }
+
+  if (profile) {
     return (
       <BrowserRouter basename={consoleBase}>
+        {error && (
+          <Alert variant="destructive">
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
         <ConsoleSession
           key={profile.user_id}
-          token={session.token}
           profile={profile}
-          onLogout={() => {
-            sessionStorage.removeItem(adminModeKey)
-            void session.manager.removeUser().then(() => location.reload())
-          }}
+          onLogout={logout}
         />
       </BrowserRouter>
     )
@@ -129,26 +119,21 @@ export default function App() {
             <CardDescription>使用组织的 OIDC 账号登录。</CardDescription>
           </CardHeader>
           <CardContent>
-            {error ? (
-              <Alert variant="destructive">
-                <AlertDescription>{error}</AlertDescription>
+            {(error || loginFailed) && (
+              <Alert className="mb-4" variant="destructive">
+                <AlertDescription>
+                  {error || "登录未完成，请重试。"}
+                </AlertDescription>
               </Alert>
-            ) : session ? (
-              <Button
-                onClick={() =>
-                  void session.manager
-                    .signinRedirect({
-                      state:
-                        location.pathname.slice(consoleBase.length) +
-                        location.search,
-                    })
-                    .catch((err: Error) => setError(err.message))
-                }
-              >
-                <LogIn /> 登录
-              </Button>
-            ) : (
+            )}
+            {profile === undefined && !error ? (
               <Skeleton className="h-8 w-24" />
+            ) : (
+              <Button asChild>
+                <a href={loginURL}>
+                  <LogIn /> 登录
+                </a>
+              </Button>
             )}
           </CardContent>
         </Card>
@@ -158,11 +143,9 @@ export default function App() {
 }
 
 function ConsoleSession({
-  token,
   profile,
   onLogout,
 }: {
-  token: string
   profile: User
   onLogout: () => void
 }) {
@@ -173,10 +156,7 @@ function ConsoleSession({
   const navigate = useNavigate()
   const route = matchConsoleRoute(pathname)
   const admin = profile.is_global_admin && adminMode && route?.admin === true
-  const api = useMemo(
-    () => createAPI(token, admin ? "admin" : "user"),
-    [token, admin]
-  )
+  const api = useMemo(() => createAPI(admin ? "admin" : "user"), [admin])
 
   if (!route || (route.admin && !admin)) {
     return <Navigate to="/apps" replace />

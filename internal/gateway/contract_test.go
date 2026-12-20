@@ -21,7 +21,8 @@ func TestAllOpenAPIPathsAreMounted(t *testing.T) {
 		t.Fatal(err)
 	}
 	paths := regexp.MustCompile(`(?m)^  (/[A-Za-z0-9/{}_.-]+):$|^    (get|post|patch|delete):$`)
-	params := strings.NewReplacer("{appId}", testApp, "{consumerId}", newID(), "{userId}", newID())
+	params := strings.NewReplacer("{appId}", testApp, "{consumerId}", newID(), "{userId}", newID(),
+		"{eventId}", "feishu-event", "{requestId}", "feishu-request")
 	var path string
 	count := 0
 	for _, line := range paths.FindAllStringSubmatch(string(spec), -1) {
@@ -60,13 +61,17 @@ func TestFrontendAndSpecServed(t *testing.T) {
 		"/lark-gateway/apps/cli_0123456789abcdef/consumers/63f7a076-c720-4735-a824-07dedc3b7c8f/requests": 200,
 		"/lark-gateway/admin/websockets":                                                                  200,
 		"/lark-gateway/admin/users":                                                                       200,
-		"/lark-gateway/config.json":                                                                       200,
+		"/lark-gateway/config.json":                                                                       404,
+		"/lark-gateway/auth/login":                                                                        503,
+		"/lark-gateway/auth/login/callback":                                                               503,
 		"/lark-gateway/spec/openapi.yaml":                                                                 200,
 		"/lark-gateway/spec/openapi.admin.yaml":                                                           200,
 		"/lark-gateway/spec/openapi.user.yaml":                                                            200,
 		"/lark-gateway/spec/other.yaml":                                                                   404,
 		"/lark-gateway/asset.js":                                                                          404,
-		"/lark-gateway/v1/unknown":                                                                        404,
+		"/lark-gateway/api/v1/me":                                                                         401,
+		"/lark-gateway/api/v1/unknown":                                                                    404,
+		"/lark-gateway/v1/me":                                                                             404,
 		"/healthz":                                                                                        200,
 		"/readyz":                                                                                         200,
 	} {

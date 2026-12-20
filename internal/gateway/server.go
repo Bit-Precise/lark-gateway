@@ -26,8 +26,8 @@ import (
 	"github.com/google/uuid"
 )
 
-const api = "/lark-gateway/v1"
 const managementPrefix = "/lark-gateway"
+const api = managementPrefix + "/api/v1"
 
 type Server struct {
 	config        Config
@@ -36,7 +36,7 @@ type Server struct {
 	transport     *http.Transport
 	upstream      *upstreams
 	verify        func(*http.Request, bool) (identity, error)
-	discovery     browserDiscovery
+	browserOIDC   *browserOIDC
 	routes        *http.ServeMux
 	limits        *credentialLimits
 	ctx           context.Context
@@ -45,14 +45,6 @@ type Server struct {
 	eventAudit    chan eventAuditEntry
 	eventRawBytes atomic.Int64
 	policyMu      sync.Mutex // Serializes persisted consumer changes and runtime connection changes.
-}
-
-type browserDiscovery struct {
-	Authority         string `json:"authority"`
-	ClientID          string `json:"client_id"`
-	Audience          string `json:"audience"`
-	AudienceParameter string `json:"audience_parameter,omitempty"`
-	DiscoveryURL      string `json:"discovery_url,omitempty"`
 }
 
 func New(ctx context.Context, c Config) (*Server, error) {
@@ -71,10 +63,9 @@ func New(ctx context.Context, c Config) (*Server, error) {
 		return nil, err
 	}
 	s.verify = oidcVerifier(provider, c, client)
-	s.discovery = browserDiscovery{Authority: c.OIDCIssuer, ClientID: c.OIDCClientID, Audience: c.OIDCAudience, AudienceParameter: c.OIDCAudienceParameter}
-	if c.OIDCProxyTokenEndpoint {
-		s.discovery.DiscoveryURL = managementPrefix + "/oidc/discovery"
-		if err := s.registerOIDCBridge(provider); err != nil {
+	if c.OIDCClientID != "" {
+		s.browserOIDC, err = newBrowserOIDC(provider, c, client)
+		if err != nil {
 			s.Close()
 			return nil, err
 		}
@@ -111,10 +102,15 @@ func newServer(parent context.Context, c Config, client *http.Client, transport 
 	s.routes.HandleFunc("/callback/ws/endpoint", methodNotAllowed)
 	s.routes.HandleFunc("/ws/v2", methodNotAllowed)
 	s.routes.HandleFunc("/open-apis/auth/v3/tenant_access_token/internal", methodNotAllowed)
-	s.routes.HandleFunc("GET "+managementPrefix+"/config.json", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, s.discovery) })
+	s.routes.HandleFunc("GET "+browserLoginPath, s.startBrowserLogin)
+	s.routes.HandleFunc("GET "+browserCallbackPath, s.finishBrowserLogin)
+	s.routes.HandleFunc("POST "+browserLogoutPath, s.logoutBrowser)
+	s.routes.HandleFunc("GET "+browserLogoutPath, methodNotAllowed)
 	s.routes.HandleFunc("GET "+managementPrefix+"/spec/{view}", s.spec)
 	s.routes.HandleFunc("GET "+managementPrefix+"/", s.frontend)
-	s.routes.HandleFunc("GET "+api+"/", func(w http.ResponseWriter, r *http.Request) { writeError(w, r, errNotFound) })
+	for _, prefix := range []string{managementPrefix + "/api/", managementPrefix + "/v1/"} {
+		s.routes.HandleFunc("GET "+prefix, func(w http.ResponseWriter, r *http.Request) { writeError(w, r, errNotFound) })
+	}
 	s.routes.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, managementPrefix+"/", http.StatusTemporaryRedirect)
 	})

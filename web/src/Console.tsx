@@ -1424,7 +1424,7 @@ const auditFieldLabels: Record<string, string> = {
   result: "结果",
   ack_source: "回包来源",
   ack_code: "回包状态码",
-  trimmed_keys: "已裁剪字段",
+  redacted_fields: "已省略字段",
   client_ip: "客户端 IP",
   user_agent: "User-Agent",
   method: "HTTP 方法",
@@ -1464,13 +1464,17 @@ function AuditDetails({
   const load = useCallback(
     (signal: AbortSignal): Promise<EventAuditDetails | RequestAudit> => {
       if (admin) {
+        const auditId = feishuId ?? id
+        if (!auditId) return Promise.reject(new Error("缺少审计记录 ID"))
         return events
           ? api("adminGetEventAudit", {
-              query: { id, event_id: feishuId, app_id: eventApp },
+              path: { eventId: auditId },
+              query: { id, app_id: eventApp },
               signal,
             })
           : api("adminGetOpenApiAudit", {
-              query: { id, request_id: feishuId },
+              path: { requestId: auditId },
+              query: { id },
               signal,
             })
       }
@@ -1522,13 +1526,13 @@ function AuditFields({ record }: { record: object }) {
       {Object.entries(record).map(([field, value]) => (
         <div
           key={field}
-          className={field === "trimmed_keys" ? "col-span-full" : undefined}
+          className={field === "redacted_fields" ? "col-span-full" : undefined}
         >
           <dt className="text-muted-foreground">
             {auditFieldLabels[field] ?? field}
           </dt>
           <dd className="wrap-anywhere">
-            {field === "trimmed_keys" && Array.isArray(value) ? (
+            {field === "redacted_fields" && Array.isArray(value) ? (
               <ul>
                 {value.map((path: string) => (
                   <li key={path}>

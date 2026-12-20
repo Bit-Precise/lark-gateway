@@ -10,7 +10,6 @@ configuration:
   oidcAudience: https://lark-gateway.example.com
   oidcClientID: lark-gateway
   oidcAudienceParameter: resource
-  oidcProxyTokenEndpoint: false
   oidcRequireClientID: false
   admins: []
   trustedProxies: []

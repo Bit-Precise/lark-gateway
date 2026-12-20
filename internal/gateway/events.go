@@ -186,8 +186,8 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 	var registeredResponder bool
 	u.s.queueReceivedEvent(audit, payload, c.owner.botID)
 	type filteredDelivery struct {
-		frames      [][]byte
-		trimmedKeys []string
+		frames         [][]byte
+		redactedFields []string
 	}
 	filteredByConsumer := make(map[*downstream]filteredDelivery)
 	framesByPayload := make(map[string][][]byte)
@@ -213,7 +213,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 			u.s.queueEvent(audit, consumer.ID, auditDownTX, "skipped", reason, "", 0)
 			continue
 		}
-		filtered, trimmedKeys, err := filterEventPayload(consumer.Scopes, rule, envelope)
+		filtered, redactedFields, err := filterEventPayload(consumer.Scopes, rule, envelope)
 		if err != nil {
 			u.s.queueEvent(audit, consumer.ID, auditDownTX, "failed", "event_encoding", "", 0)
 			continue
@@ -225,7 +225,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 				frames = group.withPayload(filtered)
 				framesByPayload[payloadKey] = frames
 			}
-			filteredByConsumer[down] = filteredDelivery{frames: frames, trimmedKeys: trimmedKeys}
+			filteredByConsumer[down] = filteredDelivery{frames: frames, redactedFields: redactedFields}
 		}
 		d.recipients = append(d.recipients, down)
 		if consumer.AllowResponse {
@@ -245,13 +245,13 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 	for _, down := range d.recipients {
 		isResponder := down == d.responder
 		consumer := down.consumer.ID
-		filtered, trimmed := filteredByConsumer[down]
+		filtered, wasRedacted := filteredByConsumer[down]
 		frames := group.wire
 		entry := eventAuditEntry{event: audit, consumer: consumer, stage: auditDownTX, result: auditTransmitted}
-		if trimmed {
+		if wasRedacted {
 			frames = filtered.frames
 			entry.reason = reasonFieldsRedacted
-			entry.trimmedKeys = filtered.trimmedKeys
+			entry.redactedFields = filtered.redactedFields
 		}
 		result := func(err error) {
 			if err != nil {

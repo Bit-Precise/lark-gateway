@@ -68,11 +68,15 @@ func (s *Server) eventAuditHandler(admin, detail bool) action {
 			q.match("t.consumer_id=", current.ID)
 			consumer = &current
 		}
-		if eventID := r.URL.Query().Get("event_id"); eventID != "" {
+		eventID := r.URL.Query().Get("event_id")
+		if admin && detail {
+			eventID = r.PathValue("eventId")
+			q.matchAuditResource("t.data->>'event_id'", eventID)
+		} else if eventID != "" {
 			q.match("t.data->>'event_id'=", eventID)
 		}
 		if detail {
-			return s.eventAuditDetail(w, r, q, consumer)
+			return s.eventAuditDetail(w, r, q, consumer, eventID)
 		}
 		return s.listEventAudit(w, r, q)
 	}
@@ -135,11 +139,11 @@ type eventAuditDelivery struct {
 	Steps      []json.RawMessage `json:"steps"`
 }
 
-func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q auditQuery, consumer *consumerView) error {
+func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q auditQuery, consumer *consumerView, eventID string) error {
 	ctx := r.Context()
 	query := r.URL.Query()
 	id := query.Get("id")
-	if (id == "" && query.Get("event_id") == "") || (id != "" && !validUUID(id)) {
+	if (id == "" && eventID == "") || (id != "" && !validUUID(id)) {
 		return errInvalid
 	}
 	if id != "" {
@@ -177,8 +181,11 @@ func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q audi
   AND visible.consumer_id=$3 AND visible.data->>'delivery_id'=NULLIF(t.data->>'delivery_id',''))))`
 		args = append(args, consumer.ID)
 	}
-	fields := "((" + eventAuditData + `) - ARRAY['app_id','delivery_id','event_id','event_type']) ||
- jsonb_strip_nulls(jsonb_build_object('consumer_name',c.name,'stage',` + eventAuditStage + `,'result',` + eventAuditResult + `)),
+	fields := "((" + eventAuditData + `) - ARRAY['app_id','delivery_id','event_id','event_type','trimmed_keys','redacted_fields']) ||
+ jsonb_strip_nulls(jsonb_build_object(
+  'consumer_name',c.name,'stage',` + eventAuditStage + `,'result',` + eventAuditResult + `,
+  'redacted_fields',COALESCE(NULLIF(t.data->'redacted_fields','null'::jsonb),t.data->'trimmed_keys')
+ )),
  t.id,COALESCE(t.data->>'delivery_id',''),a.app_id,COALESCE(t.data->>'event_id',''),COALESCE(t.data->>'event_type',''),
  COALESCE(p.bot_open_id,''),COALESCE(p.payload,''),
  ` + eventAuditOriginalDelivered

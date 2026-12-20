@@ -88,7 +88,7 @@ func startTest(t *testing.T, upstream http.Handler) *testGateway {
 		if !amongst(subject, "admin", "maintainer", "developer", "other") {
 			return identity{}, errUnauthenticated
 		}
-		return identity{testIssuer, subject, subject, "https://idp.example.com/avatar.png", subject + "@example.com"}, nil
+		return identity{Issuer: testIssuer, Subject: subject, Nickname: subject, Picture: "https://idp.example.com/avatar.png", Email: subject + "@example.com"}, nil
 	}
 	httpServer := httptest.NewServer(s)
 	c.PublicURL, _ = url.Parse(httpServer.URL)
@@ -545,24 +545,33 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	filteredAudit := call(t, g, "GET", api+"/admin/events/detail?event_id=evt_filtered", "admin", "", 200)
+	filteredAudit := call(t, g, "GET", api+"/admin/events/evt_filtered", "admin", "", 200)
 	steps := filteredAudit["deliveries"].([]any)[0].(map[string]any)["steps"].([]any)
 	var found bool
 	for _, row := range steps {
 		step := row.(map[string]any)
-		trimmedKeys, present := step["trimmed_keys"]
+		if _, exists := step["trimmed_keys"]; exists {
+			t.Fatal("event audit exposed the previous redaction field", step)
+		}
+		redactedFields, present := step["redacted_fields"]
 		if step["stage"] == "down_tx" && step["consumer_id"] == id {
 			found = true
 			want := `["$.event.message.mentions[].id.user_id","$.event.message.user_agent","$.event.sender.sender_id.user_id"]`
-			if !present || jsonText(trimmedKeys) != want || step["reason_code"] != "fields_redacted" || step["result"] != "transmitted" {
-				t.Fatalf("unexpected trimmed field audit: %v", step)
+			if !present || jsonText(redactedFields) != want || step["reason_code"] != "fields_redacted" || step["result"] != "transmitted" {
+				t.Fatalf("unexpected redacted field audit: %v", step)
 			}
 		} else if present {
-			t.Fatalf("trimmed field paths leaked into an unrelated audit step: %v", step)
+			t.Fatalf("redacted field paths leaked into an unrelated audit step: %v", step)
 		}
 	}
 	if !found {
 		t.Fatal("missing filtered delivery audit")
+	}
+	var storedFields string
+	var storedLegacyField bool
+	if err := g.db.QueryRowContext(ctx, `SELECT (data->'redacted_fields')::text, data ? 'trimmed_keys' FROM event_audit
+		WHERE data->>'event_id'=$1 AND consumer_id=$2 AND data->>'stage'='down_tx'`, "evt_filtered", id).Scan(&storedFields, &storedLegacyField); err != nil || storedFields == "" || storedLegacyField {
+		t.Fatalf("expected redacted_fields in the stored delivery: %s, %t, %v", storedFields, storedLegacyField, err)
 	}
 	var sentSteps int
 	if err := g.db.QueryRowContext(ctx, `SELECT count(*) FROM event_audit

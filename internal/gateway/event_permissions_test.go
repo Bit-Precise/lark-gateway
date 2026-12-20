@@ -49,25 +49,25 @@ func TestConsumerEventPayloadOmitsRestrictedFields(t *testing.T) {
 	for _, tc := range []struct {
 		kind, payload, want string
 		scopes              []string
-		trimmedKeys         []string
+		redactedFields      []string
 	}{
 		{
 			kind:    messageReceiveEvent,
 			payload: `{"event":{"sender":{"sender_id":{"user_id":"hidden","open_id":"ou_sender"}},"message":{"user_agent":"hidden","mentions":[{"id":{"User_ID":"hidden","open_id":"ou_person"}}],"opaque":18446744073709551615,"content":"{\"text\":\"Hi & hello\"}"}}}`,
 			want:    `{"event":{"message":{"content":"{\"text\":\"Hi & hello\"}","mentions":[{"id":{"open_id":"ou_person"}}],"opaque":18446744073709551615},"sender":{"sender_id":{"open_id":"ou_sender"}}}}`,
 			scopes:  []string{"im:message.group_msg"},
-			trimmedKeys: []string{
+			redactedFields: []string{
 				"$.event.message.mentions[].id.User_ID",
 				"$.event.message.user_agent",
 				"$.event.sender.sender_id.user_id",
 			},
 		},
 		{
-			kind:        "drive.file.edit_v1",
-			payload:     `{"event":{"operator_id_list":[{"user_id":"hidden","open_id":"ou_editor"}],"file_token":"file"}}`,
-			want:        `{"event":{"file_token":"file","operator_id_list":[{"open_id":"ou_editor"}]}}`,
-			scopes:      []string{"docs:event.document_edited:read"},
-			trimmedKeys: []string{"$.event.operator_id_list[].user_id"},
+			kind:           "drive.file.edit_v1",
+			payload:        `{"event":{"operator_id_list":[{"user_id":"hidden","open_id":"ou_editor"}],"file_token":"file"}}`,
+			want:           `{"event":{"file_token":"file","operator_id_list":[{"open_id":"ou_editor"}]}}`,
+			scopes:         []string{"docs:event.document_edited:read"},
+			redactedFields: []string{"$.event.operator_id_list[].user_id"},
 		},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
@@ -76,15 +76,15 @@ func TestConsumerEventPayloadOmitsRestrictedFields(t *testing.T) {
 				t.Fatal(err)
 			}
 			rule := eventScopeRules[tc.kind]
-			got, trimmedKeys, err := filterEventPayload(tc.scopes, rule, envelope)
+			got, redactedFields, err := filterEventPayload(tc.scopes, rule, envelope)
 			if err != nil || string(got) != tc.want {
 				t.Fatalf("filtered event = %s, err = %v", got, err)
 			}
-			if !slices.Equal(trimmedKeys, tc.trimmedKeys) {
-				t.Fatalf("trimmed keys = %v, want %v", trimmedKeys, tc.trimmedKeys)
+			if !slices.Equal(redactedFields, tc.redactedFields) {
+				t.Fatalf("redacted fields = %v, want %v", redactedFields, tc.redactedFields)
 			}
 			fullScopes := append(tc.scopes, employeeID, "im:user_agent:read")
-			if got, trimmedKeys, err := filterEventPayload(fullScopes, rule, envelope); err != nil || got != nil || len(trimmedKeys) != 0 {
+			if got, redactedFields, err := filterEventPayload(fullScopes, rule, envelope); err != nil || got != nil || len(redactedFields) != 0 {
 				t.Fatalf("full-scope event should pass through: %s, %v", got, err)
 			}
 			if !allowFields(fullScopes, envelope, rule, "$", 0) || allowFields(tc.scopes, envelope, rule, "$", 0) {

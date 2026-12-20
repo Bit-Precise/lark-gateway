@@ -38,6 +38,10 @@ func (q *auditQuery) match(condition string, value any) {
 	q.filters = append(q.filters, condition+bind(len(q.args)))
 }
 
+func (q *auditQuery) matchAuditResource(feishuID, value string) {
+	q.match("COALESCE(NULLIF(("+feishuID+"),''),t.id)=", value)
+}
+
 func (q auditQuery) where() string {
 	if len(q.filters) == 0 {
 		return ""
@@ -97,6 +101,9 @@ func (s *Server) requestAudit(admin, detail bool) action {
 		}
 		requestID := query.Get("request_id")
 		recordID := query.Get("id")
+		if admin && detail {
+			requestID = r.PathValue("requestId")
+		}
 		if detail && ((recordID == "" && requestID == "") || (recordID != "" && !validUUID(recordID))) {
 			return errInvalid
 		}
@@ -115,7 +122,9 @@ func (s *Server) requestAudit(admin, detail bool) action {
 				return err
 			}
 		}
-		if requestID != "" {
+		if admin && detail {
+			q.matchAuditResource(feishuRequestID, requestID)
+		} else if requestID != "" {
 			q.match("("+feishuRequestID+")=", requestID)
 		}
 		const source = " FROM request_audit t JOIN apps a ON a.id=t.app_uuid"
@@ -191,7 +200,7 @@ type eventAuditEntry struct {
 	code                                    int
 	raw                                     []byte
 	botID                                   string
-	trimmedKeys                             []string
+	redactedFields                          []string
 }
 
 // Use a byte budget so a burst of large events cannot fill the metadata queue
@@ -248,8 +257,8 @@ func (s *Server) eventRecord(entry eventAuditEntry) {
 	if entry.code != 0 {
 		data["ack_code"] = entry.code
 	}
-	if len(entry.trimmedKeys) > 0 {
-		data["trimmed_keys"] = entry.trimmedKeys
+	if len(entry.redactedFields) > 0 {
+		data["redacted_fields"] = entry.redactedFields
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -290,6 +299,7 @@ func (s *Server) maintenance() {
 			}
 		}
 		s.db.ExecContext(s.ctx, "DELETE FROM tenant_tokens WHERE expires<=$1", time.Now().Unix())
+		s.db.ExecContext(s.ctx, "DELETE FROM browser_sessions WHERE expires<=$1", time.Now().Unix())
 		select {
 		case <-s.ctx.Done():
 			return

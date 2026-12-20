@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: lark-gateway · 普通用户 API
   version: 0.5.25-draft
-  description: 通过 GET /lark-gateway/v1/me 查看本人资料。其他接口按成员权限提供应用查询、消费者管理和审计。
+  description: 通过 GET /lark-gateway/api/v1/me 查看本人资料。其他接口按成员权限提供应用查询、消费者管理和审计。
 servers:
 - url: https://lark-gateway.example.com
   description: 部署时替换为网关域名
@@ -14,13 +14,14 @@ tags:
 x-rbac:
   description: |
     用户以可信 OIDC 发行方的 issuer 和 subject 标识。网关为该组合分配稳定的 user_id。
-    首次通过认证时自动登记用户。当前用户可调用 GET /lark-gateway/v1/me 获取自己的 user_id。
+    首次通过认证时自动登记用户。当前用户可调用 GET /lark-gateway/api/v1/me 获取自己的 user_id。
     登录客户端请求 openid、profile 和 email。网关在首次认证和查询本人资料时同步
     OIDC 的昵称、头像和邮箱。昵称依次取 nickname、name、preferred_username 中的首个非空值。
     使用 UserInfo 时，响应的 sub 必须与
     已认证用户的 sub 一致。发行方未提供的资料字段省略。
-    管理 API 使用签发给网关的用户 JWT access token。网关校验签名、issuer、audience、
-    有效期和用户 subject。
+    管理 API 接受签发给网关的用户 JWT access token。浏览器通过同源会话 Cookie 使用管理 API，
+    会话写请求需带 X-Lark-Gateway-Request: console。网关校验 access token 的签名、issuer、
+    audience、有效期和用户 subject。
     全局 admin 由部署配置中的 issuer 和 subject 指定。
     控制台默认使用普通用户权限。管理请求携带 X-Lark-Gateway-Mode: user 时，网关按成员权限处理，
     全局管理接口此时返回 403。/me 始终返回账号的真实全局 admin 标记，以便决定是否显示切换入口。
@@ -31,8 +32,8 @@ x-rbac:
     - developer 可管理所属消费者的配置、凭据和软删除，并查看审计及成员列表。
       成员的添加、角色修改和移除由 maintainer 或全局 admin 执行。
     - 成员可读取所属应用的信息。应用列表和消费者列表只返回调用方可访问的记录。
-    - /lark-gateway/v1/admin 下的接口均要求全局 admin。
-    - 全局 admin 通过 /lark-gateway/v1/admin/users 查询已登记用户，获取分配成员所需的 user_id。
+    - /lark-gateway/api/v1/admin 下的接口均要求全局 admin。
+    - 全局 admin 通过 /lark-gateway/api/v1/admin/users 查询已登记用户，获取分配成员所需的 user_id。
 
     创建消费者时，在同一事务中添加所有初始 maintainer，可指定多名已登记用户，默认由创建者担任。
     消费者没有 maintainer 时，仍可由全局 admin 管理成员。
@@ -78,9 +79,9 @@ x-identifiers:
 x-audit:
   description: |
     网关持久化审计记录，默认保留 30 天。应用和消费者软删除后，已有记录保留至到期。
-    普通用户使用 /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/events 或 /requests
+    普通用户使用 /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/events 或 /requests
     查询指定消费者的审计。调用方须是该消费者的当前成员。路径中的应用与消费者组合不存在时返回 HTTP 404。
-    全局 admin 通过 /lark-gateway/v1/admin/events 和 /lark-gateway/v1/admin/requests
+    全局 admin 通过 /lark-gateway/api/v1/admin/events 和 /lark-gateway/api/v1/admin/requests
     跨应用查询审计，包括未归属消费者的记录。可用 query 参数 app_id 和 consumer_id 筛选。
     两组接口均可按时间筛选。软删除后仍可按原有标识查询历史记录，普通用户查询仍须具备消费者成员身份。
     使用从 1 开始的 page 和 page_size 分页。客户端可直接请求任意有效页码，
@@ -105,48 +106,116 @@ x-audit:
     HTTP 200 表示收到上游 HTTP 响应，飞书业务码仍在原样透传的响应正文中。
     OpenAPI 请求审计仅保存上述 HTTP 元数据。
 paths:
-  /lark-gateway/config.json:
+  /lark-gateway/auth/login:
     get:
       tags:
       - Identity
-      operationId: getBrowserOIDCConfig
-      summary: 获取浏览器登录配置
+      operationId: startBrowserLogin
+      summary: 跳转到身份提供方登录
+      description: |
+        浏览器导航到此地址。网关生成 state、nonce 和 PKCE challenge，并返回 302。
+        身份提供方回调 /lark-gateway/auth/login/callback，由网关验证授权响应并建立控制台会话。
       security: []
+      parameters:
+      - name: return_to
+        in: query
+        description: 登录后返回的同源控制台路径。默认进入 /lark-gateway/apps。
+        schema:
+          type: string
+          example: /lark-gateway/apps
       responses:
-        '200':
-          description: 控制台初始化使用的公开 OIDC 配置
-          content:
-            application/json:
+        '302':
+          description: 重定向到配置的 OIDC 授权端点。
+          headers:
+            Location:
               schema:
-                type: object
-                required:
-                - authority
-                - client_id
-                - audience
-                properties:
-                  authority:
-                    type: string
-                    format: uri
-                  client_id:
-                    type: string
-                  audience:
-                    type: string
-                  audience_parameter:
-                    type: string
-                    enum:
-                    - resource
-                    - audience
-                  discovery_url:
-                    type: string
-                    description: 启用同源换票时使用的相对 discovery 路径。
-  /lark-gateway/v1/me:
+                type: string
+                format: uri
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
+  /lark-gateway/auth/login/callback:
+    get:
+      tags:
+      - Identity
+      operationId: finishBrowserLogin
+      summary: 处理 OIDC 登录回调
+      description: |
+        身份提供方通过浏览器回传授权响应。网关校验 state 和登录 Cookie，
+        使用授权码和 PKCE verifier 换票，验证令牌后建立 HttpOnly 控制台会话。
+      security: []
+      parameters:
+      - name: state
+        in: query
+        required: true
+        description: 网关发起授权时生成，由身份提供方原样回传。
+        schema:
+          type: string
+      - name: code
+        in: query
+        description: 身份提供方颁发的授权码，授权成功时回传。
+        schema:
+          type: string
+      - name: error
+        in: query
+        description: 授权失败时由身份提供方回传的错误码。
+        schema:
+          type: string
+      responses:
+        '302':
+          description: 登录成功后返回原控制台页面。授权或换票失败时返回登录页。
+          headers:
+            Location:
+              schema:
+                type: string
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '400':
+          description: 登录 Cookie 或 state 缺失、无效或已过期。
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
+  /lark-gateway/auth/logout:
+    post:
+      tags:
+      - Identity
+      operationId: logoutBrowser
+      summary: 退出控制台并跳转到身份提供方
+      description: |
+        浏览器通过同源表单提交。网关撤销服务端会话并清除会话 Cookie，
+        随后使用身份提供方公布的 end_session_endpoint 发起 OIDC 退出。
+        身份提供方完成退出后可返回 /lark-gateway/。
+        缺少身份提供方退出端点或有效会话时，网关直接返回控制台登录页。
+      security: []
+      parameters:
+      - name: Origin
+        in: header
+        required: true
+        description: 浏览器提交表单时提供，须与网关的公开地址同源。
+        schema:
+          type: string
+          format: uri
+      responses:
+        '303':
+          description: 浏览器使用 GET 访问身份提供方的退出端点或控制台登录页。
+          headers:
+            Location:
+              schema:
+                type: string
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
+  /lark-gateway/api/v1/me:
     get:
       tags:
       - Identity
       operationId: getCurrentUser
       summary: 查询当前 OIDC 用户
       description: |
-        通过 GET /lark-gateway/v1/me 返回当前用户及从 OIDC 同步的资料。
+        通过 GET /lark-gateway/api/v1/me 返回当前用户及从 OIDC 同步的资料。
         user_id 可用于添加消费者成员。
         授权请求使用 openid profile email。取到的 nickname、picture、email
         作为用户资料保存。成员权限仍以 issuer 和 subject 对应的用户身份为准。
@@ -172,7 +241,7 @@ paths:
                 is_global_admin: false
         '401':
           $ref: '#/components/responses/GatewayUnauthenticated'
-  /lark-gateway/v1/apps:
+  /lark-gateway/api/v1/apps:
     get:
       tags:
       - Apps
@@ -197,7 +266,7 @@ paths:
           $ref: '#/components/responses/GatewayUnauthenticated'
         '403':
           $ref: '#/components/responses/GatewayForbidden'
-  /lark-gateway/v1/apps/{appId}:
+  /lark-gateway/api/v1/apps/{appId}:
     parameters:
     - $ref: '#/components/parameters/AppId'
     get:
@@ -219,7 +288,7 @@ paths:
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
-  /lark-gateway/v1/apps/{appId}/options:
+  /lark-gateway/api/v1/apps/{appId}/options:
     get:
       tags:
       - Apps
@@ -242,7 +311,7 @@ paths:
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
-  /lark-gateway/v1/apps/{appId}/consumers:
+  /lark-gateway/api/v1/apps/{appId}/consumers:
     parameters:
     - $ref: '#/components/parameters/AppId'
     get:
@@ -271,7 +340,7 @@ paths:
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
-  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}:
+  /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}:
     parameters:
     - $ref: '#/components/parameters/AppId'
     - $ref: '#/components/parameters/ConsumerId'
@@ -356,7 +425,7 @@ paths:
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
-  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/websockets:
+  /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/websockets:
     parameters:
     - $ref: '#/components/parameters/AppId'
     - $ref: '#/components/parameters/ConsumerId'
@@ -384,7 +453,7 @@ paths:
           $ref: '#/components/responses/GatewayNotFound'
         '503':
           $ref: '#/components/responses/GatewayUnavailable'
-  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/rotate-secret:
+  /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/rotate-secret:
     parameters:
     - $ref: '#/components/parameters/AppId'
     - $ref: '#/components/parameters/ConsumerId'
@@ -409,7 +478,7 @@ paths:
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
-  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/members:
+  /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/members:
     parameters:
     - $ref: '#/components/parameters/AppId'
     - $ref: '#/components/parameters/ConsumerId'
@@ -475,7 +544,7 @@ paths:
           $ref: '#/components/responses/GatewayNotFound'
         '409':
           $ref: '#/components/responses/MemberAlreadyExists'
-  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/members/{userId}:
+  /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/members/{userId}:
     parameters:
     - $ref: '#/components/parameters/AppId'
     - $ref: '#/components/parameters/ConsumerId'
@@ -534,7 +603,7 @@ paths:
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
-  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/events:
+  /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/events:
     parameters:
     - $ref: '#/components/parameters/AppId'
     - $ref: '#/components/parameters/ConsumerId'
@@ -584,7 +653,7 @@ paths:
           $ref: '#/components/responses/GatewayNotFound'
         '503':
           $ref: '#/components/responses/GatewayUnavailable'
-  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/requests:
+  /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/requests:
     parameters:
     - $ref: '#/components/parameters/AppId'
     - $ref: '#/components/parameters/ConsumerId'
@@ -638,7 +707,7 @@ paths:
           $ref: '#/components/responses/GatewayNotFound'
         '503':
           $ref: '#/components/responses/GatewayUnavailable'
-  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/events/detail:
+  /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/events/detail:
     parameters:
     - $ref: '#/components/parameters/AppId'
     - $ref: '#/components/parameters/ConsumerId'
@@ -672,7 +741,7 @@ paths:
           $ref: '#/components/responses/GatewayNotFound'
         '503':
           $ref: '#/components/responses/GatewayUnavailable'
-  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/requests/detail:
+  /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/requests/detail:
     parameters:
     - $ref: '#/components/parameters/AppId'
     - $ref: '#/components/parameters/ConsumerId'
@@ -711,7 +780,8 @@ components:
       openIdConnectUrl: https://idp.example.com/.well-known/openid-configuration
       description: |
         部署时替换成实际 OIDC discovery 地址。客户端在 Authorization 发送面向网关的
-        用户 access token。登录时请求 openid profile email，以获取当前用户资料。
+        用户 access token。控制台通过同源 HttpOnly 会话 Cookie 访问。
+        登录时请求 openid profile email，以获取当前用户资料。
         角色以网关配置及当前成员记录为准。
   responses:
     GatewayUnavailable:
@@ -1256,11 +1326,11 @@ components:
         ack_code:
           type: integer
           description: 回包的 SDK 状态码，例如 200 或 500。
-        trimmed_keys:
+        redacted_fields:
           type: array
           minItems: 1
           uniqueItems: true
-          description: down_tx 投递时裁剪的字段路径，按路径排序。数组元素以 [] 表示，相同路径仅列一次。
+          description: down_tx 投递时因权限省略的字段路径，按路径排序。数组元素以 [] 表示，相同路径仅列一次。
           items:
             type: string
           example:

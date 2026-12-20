@@ -380,7 +380,7 @@ func TestFeishuGoSDKCompatibility(t *testing.T) {
 				t.Fatalf("new receives must be stored as up_rx: %q, %v", stage, err)
 			}
 		}
-		detail := call(t, g, "GET", api+"/admin/events/detail?event_id=approval_fixture", "admin", "", 200)
+		detail := call(t, g, "GET", api+"/admin/events/approval_fixture", "admin", "", 200)
 		delivery := detail["deliveries"].([]any)[0].(map[string]any)
 		if delivery["raw_event"] != rawApproval {
 			t.Fatal("event audit did not retain the original Feishu payload", delivery)

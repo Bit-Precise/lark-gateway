@@ -185,8 +185,8 @@ func readEventValue(decoder *json.Decoder, depth int) (any, error) {
 
 // A nil replacement means the original wire frames can be forwarded.
 func filterEventPayload(scopes []string, rule eventRule, envelope map[string]any) ([]byte, []string, error) {
-	trimmed := make(map[string]struct{})
-	filtered, changed := omitEventFields(scopes, rule, envelope, "$", trimmed)
+	redactedFields := make(map[string]struct{})
+	filtered, changed := omitEventFields(scopes, rule, envelope, "$", redactedFields)
 	if !changed {
 		return nil, nil, nil
 	}
@@ -196,12 +196,12 @@ func filterEventPayload(scopes []string, rule eventRule, envelope map[string]any
 	if err := encoder.Encode(filtered); err != nil {
 		return nil, nil, err
 	}
-	return bytes.TrimSuffix(body.Bytes(), []byte("\n")), slices.Sorted(maps.Keys(trimmed)), nil
+	return bytes.TrimSuffix(body.Bytes(), []byte("\n")), slices.Sorted(maps.Keys(redactedFields)), nil
 }
 
 // Clone only the branches that change so one consumer's projection cannot
 // affect the event used for another consumer.
-func omitEventFields(scopes []string, rule eventRule, value any, path string, trimmed map[string]struct{}) (any, bool) {
+func omitEventFields(scopes []string, rule eventRule, value any, path string, redactedFields map[string]struct{}) (any, bool) {
 	switch node := value.(type) {
 	case map[string]any:
 		var filtered map[string]any
@@ -213,10 +213,10 @@ func omitEventFields(scopes []string, rule eventRule, value any, path string, tr
 					filtered = maps.Clone(node)
 				}
 				delete(filtered, key)
-				trimmed[childPath] = struct{}{}
+				redactedFields[childPath] = struct{}{}
 				continue
 			}
-			if next, changed := omitEventFields(scopes, rule, child, childPath, trimmed); changed {
+			if next, changed := omitEventFields(scopes, rule, child, childPath, redactedFields); changed {
 				if filtered == nil {
 					filtered = maps.Clone(node)
 				}
@@ -232,7 +232,7 @@ func omitEventFields(scopes []string, rule eventRule, value any, path string, tr
 		}
 		var filtered []any
 		for i, child := range node {
-			if next, changed := omitEventFields(scopes, rule, child, path, trimmed); changed {
+			if next, changed := omitEventFields(scopes, rule, child, path, redactedFields); changed {
 				if filtered == nil {
 					filtered = slices.Clone(node)
 				}
