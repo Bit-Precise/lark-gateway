@@ -321,6 +321,10 @@ func TestProxyPreservesWireAndAudits(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	adminDetail := api + "/admin/requests/"
+	if got := call(t, g, "GET", adminDetail+recordID, "admin", "", 200); got["id"] != recordID || got["request_id"] != "Feishu-Log" {
+		t.Fatal("forwarded request audit detail did not preserve both identifiers", got)
+	}
 	rejected := 0
 	for _, row := range call(t, g, "GET", api+"/admin/requests?app_id="+testApp, "admin", "", 200)["data"].([]any) {
 		entry := row.(map[string]any)
@@ -328,8 +332,12 @@ func TestProxyPreservesWireAndAudits(t *testing.T) {
 			continue
 		}
 		rejected++
-		if recordID, _ := entry["id"].(string); entry["request_id"] != nil || !validUUID(recordID) {
+		id, _ := entry["id"].(string)
+		if entry["request_id"] != nil || !validUUID(id) {
 			t.Fatal("rejected request has unexpected identifiers", entry)
+		}
+		if got := call(t, g, "GET", adminDetail+id, "admin", "", 200); got["id"] != id || got["request_id"] != nil || got["status"] != "rejected" {
+			t.Fatal("rejected request audit detail did not resolve by gateway ID", got)
 		}
 	}
 	if rejected != 3 {

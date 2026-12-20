@@ -1378,7 +1378,9 @@ function RequestAudits({
           title: "飞书请求 ID",
           render: (row) => {
             const query = new URLSearchParams({ id: row.id })
-            if (row.request_id) query.set("request_id", row.request_id)
+            if (!route.admin && row.request_id) {
+              query.set("request_id", row.request_id)
+            }
             return (
               <AuditLink route={route} query={query}>
                 {row.request_id ?? "未返回"}
@@ -1464,7 +1466,7 @@ function AuditDetails({
   const load = useCallback(
     (signal: AbortSignal): Promise<EventAuditDetails | RequestAudit> => {
       if (admin) {
-        const auditId = feishuId ?? id
+        const auditId = events ? feishuId ?? id : id
         if (!auditId) return Promise.reject(new Error("缺少审计记录 ID"))
         return events
           ? api("adminGetEventAudit", {
@@ -1474,7 +1476,6 @@ function AuditDetails({
             })
           : api("adminGetOpenApiAudit", {
               path: { requestId: auditId },
-              query: { id },
               signal,
             })
       }

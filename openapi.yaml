@@ -101,7 +101,7 @@ x-identifiers:
     consumer_id 和 user_id 是网关生成的 UUID 主键。创建消费者时提交 consumer_name，
     网关在响应中返回 consumer_id。consumer_name 是可修改的显示名称，允许重名。
     成员关系用内部 UUID 区分各次记录，API 以 consumer_id 和 user_id 定位当前关系。
-    事件和 OpenAPI 请求审计记录都使用网关生成的 UUID id 作为主键。详情接口支持按飞书 ID、网关 id 或两者一起查询。
+    事件和 OpenAPI 请求审计记录都使用网关生成的 UUID id 作为主键。全局管理员请求审计详情使用网关 id。
     业务代理将自己的 id 随响应头 X-Lark-Gateway-Id 返回。
     event_id、request_id 保留飞书分配的标识。connection_id、delivery_id 用于网关链路关联。
 
@@ -211,11 +211,11 @@ x-audit:
     event_id 来自飞书事件 2.0 的 header.event_id 或事件 1.0 的 uuid。
     request_id 来自飞书响应的 X-Tt-Logid，缺失时读取飞书的 X-Request-Id。
     飞书未提供标识时省略相应字段，例如网关在转发前拒绝的请求。
-    详情查询至少提供一个标识。同时提供两个标识时须匹配同一记录。
+    全局管理员通过路径中的网关审计记录 id 获取请求详情。普通用户详情可同时提供飞书标识和网关 id，两个标识须匹配同一记录。
     事件审计按应用和飞书 event_id 聚合。详情按 delivery_id 展示每次投递的时间线。
     网关接收时按投递保存分片组装后的原始事件 JSON。原文与审计记录同时到期。
     全局管理员可在事件详情查看已保存的原文。普通用户只能查看曾完整投递给所属消费者、且按当前策略允许的原文。
-    管理端遇到跨应用的同名 event_id 时，可用 app_id 消除歧义。请求审计遇到重复的飞书 request_id 时可用 id 定位记录。
+    管理端遇到跨应用的同名 event_id 时，可用 app_id 消除歧义。普通用户请求审计遇到重复的飞书 request_id 时可用 id 定位记录。
     记录客户端 IP、User-Agent、鉴权结论、匹配的路由、上下游 HTTP 状态及耗时。
     默认使用请求的直接对端 IP。仅当直接对端是部署侧配置的受信代理时，才使用转发头，
     从右向左跳过受信代理以确定客户端 IP。转发头缺失或无效时使用直接对端 IP。
@@ -1903,9 +1903,9 @@ paths:
       summary: 全局管理员查询 OpenAPI 代理请求审计
       description: |
         跨应用查询已确认应用归属的请求，包括未归属消费者的记录。
-        可按 app_id 限定应用，多个筛选条件须同时满足。按请求开始时间和请求 ID 倒序排列。
+        可按 app_id 限定应用，多个筛选条件须同时满足。按请求开始时间和网关主键 id 倒序排列。
         无匹配记录时返回 HTTP 200、空 data 和 total=0。
-        记录涵盖认证失败、授权拒绝、已转发请求及上游故障，可按 request_id 定位。
+        记录涵盖认证失败、授权拒绝、已转发请求及上游故障。可按飞书 request_id 筛选。
         app_id 和 consumer_id 来自网关核实的身份绑定。
         进行中的记录可以在请求结束后更新。重启后无法确认的调用标记为 unknown。
       security:
@@ -1991,8 +1991,8 @@ paths:
       operationId: adminGetOpenApiAudit
       summary: 全局管理员获取 OpenAPI 请求审计详情
       description: |
-        requestId 使用飞书请求 ID。飞书未提供请求 ID 时使用网关审计记录 id。
-        飞书请求 ID 匹配多条记录时，用查询参数 id 指定其中一条。
+        requestId 使用请求审计列表返回的网关主键 id。转发前拒绝的请求也可通过此 ID 查询。
+        飞书提供的请求 ID 保存在响应的 request_id 字段。
       security:
         - userOidc: [openid]
       x-rbac: globalAdmin
@@ -2001,8 +2001,7 @@ paths:
           in: path
           required: true
           schema:
-            $ref: '#/components/schemas/RequestId'
-        - $ref: '#/components/parameters/AuditRecordId'
+            $ref: '#/components/schemas/AuditId'
       responses:
         '200':
           $ref: '#/components/responses/OpenApiAuditDetails'
@@ -2014,8 +2013,6 @@ paths:
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
-        '409':
-          $ref: '#/components/responses/AmbiguousAuditId'
         '503':
           $ref: '#/components/responses/GatewayUnavailable'
 
@@ -2687,6 +2684,9 @@ components:
     OpenApiAuthorization:
       type: string
       enum: [unauthenticated, denied, allowed]
+      description: |
+        网关对原始代理请求的鉴权结果。unauthenticated 表示未通过消费者身份认证，
+        denied 表示身份已确认但未通过网关授权，allowed 表示网关授权通过。
     RequestId:
       type: string
       description: 飞书响应头分配的请求标识。按原值保存，未收到时省略。
@@ -2735,7 +2735,10 @@ components:
         status:
           type: string
           enum: [pending, rejected, completed, failed, unknown]
-          description: completed 表示 HTTP 透传完成，unknown 表示无法确认请求结果。
+          description: |
+            网关处理进度及结果。pending 表示请求仍在处理，rejected 表示网关认证或授权未通过，
+            failed 表示授权后处理或透传失败，unknown 表示网关无法确认结果，例如处理时重启。
+            completed 表示 HTTP 透传完成，飞书返回的 HTTP 状态见 upstream_http_status。
         http_status:
           type: integer
           minimum: 100

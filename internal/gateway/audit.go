@@ -28,6 +28,8 @@ const requestAuditData = `CASE WHEN t.data->>'id' IS NULL
 	THEN (t.data - 'upstream_request_id' - 'request_id') || jsonb_strip_nulls(jsonb_build_object('id',t.id,'request_id',` + feishuRequestID + `))
 	ELSE t.data END`
 
+const requestAuditSource = " FROM request_audit t JOIN apps a ON a.id=t.app_uuid"
+
 type auditQuery struct {
 	filters []string
 	args    []any
@@ -86,6 +88,21 @@ func (q *auditQuery) filterAdmin(query url.Values) error {
 	return nil
 }
 
+func (s *Server) adminRequestAuditDetail(w http.ResponseWriter, r *http.Request, _ user) error {
+	id := r.PathValue("requestId")
+	if !validUUID(id) {
+		return errInvalid
+	}
+	record, err := scanAudit(s.db.QueryRowContext(r.Context(),
+		"SELECT "+requestAuditData+requestAuditSource+" WHERE t.id=$1", strings.ToLower(id)))
+	if err != nil {
+		return err
+	}
+	noCache(w)
+	writeJSON(w, 200, record)
+	return nil
+}
+
 func (s *Server) requestAudit(admin, detail bool) action {
 	return func(w http.ResponseWriter, r *http.Request, u user) error {
 		ctx := r.Context()
@@ -101,9 +118,6 @@ func (s *Server) requestAudit(admin, detail bool) action {
 		}
 		requestID := query.Get("request_id")
 		recordID := query.Get("id")
-		if admin && detail {
-			requestID = r.PathValue("requestId")
-		}
 		if detail && ((recordID == "" && requestID == "") || (recordID != "" && !validUUID(recordID))) {
 			return errInvalid
 		}
@@ -117,22 +131,19 @@ func (s *Server) requestAudit(admin, detail bool) action {
 			}
 			q.match("t.app_uuid=", consumer.AppUUID)
 			q.match("t.consumer_id=", consumer.ID)
-		} else if !detail {
+		} else {
 			if err := q.filterAdmin(query); err != nil {
 				return err
 			}
 		}
-		if admin && detail {
-			q.matchAuditResource(feishuRequestID, requestID)
-		} else if requestID != "" {
+		if requestID != "" {
 			q.match("("+feishuRequestID+")=", requestID)
 		}
-		const source = " FROM request_audit t JOIN apps a ON a.id=t.app_uuid"
 		if detail {
 			if recordID != "" {
 				q.match("t.id=", strings.ToLower(recordID))
 			}
-			rows, err := records(ctx, s.db, "SELECT "+requestAuditData+source+q.where()+" LIMIT 2", q.args, scanAudit)
+			rows, err := records(ctx, s.db, "SELECT "+requestAuditData+requestAuditSource+q.where()+" LIMIT 2", q.args, scanAudit)
 			if err != nil {
 				return err
 			}
@@ -161,7 +172,7 @@ func (s *Server) requestAudit(admin, detail bool) action {
 				q.match("t.data->>'"+field+"'=", value)
 			}
 		}
-		out, err := queryPage(ctx, s.db, requestAuditData, source+q.where(), "t.ts DESC,t.id DESC", q.args, p, scanAudit)
+		out, err := queryPage(ctx, s.db, requestAuditData, requestAuditSource+q.where(), "t.ts DESC,t.id DESC", q.args, p, scanAudit)
 		if err != nil {
 			return err
 		}

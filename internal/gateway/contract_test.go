@@ -22,7 +22,7 @@ func TestAllOpenAPIPathsAreMounted(t *testing.T) {
 	}
 	paths := regexp.MustCompile(`(?m)^  (/[A-Za-z0-9/{}_.-]+):$|^    (get|post|patch|delete):$`)
 	params := strings.NewReplacer("{appId}", testApp, "{consumerId}", newID(), "{userId}", newID(),
-		"{eventId}", "feishu-event", "{requestId}", "feishu-request")
+		"{eventId}", "feishu-event", "{requestId}", newID())
 	var path string
 	count := 0
 	for _, line := range paths.FindAllStringSubmatch(string(spec), -1) {

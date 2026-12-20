@@ -73,12 +73,19 @@ func TestConsumerRequestAuditPath(t *testing.T) {
 	call(t, g, "GET", path+"/detail?id=invalid", "maintainer", "", 400)
 	call(t, g, "GET", path+"/detail?id="+records[second], "maintainer", "", 404)
 	call(t, g, "GET", path+"/detail?id="+records[""], "maintainer", "", 404)
-	adminDetail := api + "/admin/requests/" + url.PathEscape(feishuID)
-	call(t, g, "GET", adminDetail+"?id="+records[first], "maintainer", "", 403)
-	call(t, g, "GET", adminDetail, "admin", "", 409)
-	got = call(t, g, "GET", adminDetail+"?id="+records[""], "admin", "", 200)
-	if got["id"] != records[""] || got["request_id"] != feishuID {
-		t.Fatal("administrator detail lost unassigned record", got)
+	adminDetail := api + "/admin/requests/"
+	call(t, g, "GET", adminDetail+records[first], "maintainer", "", 403)
+	call(t, g, "GET", adminDetail+url.PathEscape(feishuID), "admin", "", 400)
+	call(t, g, "GET", adminDetail+newID(), "admin", "", 404)
+	for consumer, id := range records {
+		got = call(t, g, "GET", adminDetail+strings.ToUpper(id), "admin", "", 200)
+		if got["id"] != id || got["request_id"] != feishuID || got["consumer_id"] != consumer {
+			t.Fatal("administrator detail did not use the audit primary key", got)
+		}
+	}
+	got = call(t, g, "GET", adminDetail+records[first]+"?id="+records[second]+"&request_id=different", "admin", "", 200)
+	if got["id"] != records[first] {
+		t.Fatal("query parameters changed the administrator detail", got)
 	}
 	call(t, g, "DELETE", adminApp+"/consumers/"+first+"/members/"+developer, "admin", "", 204)
 	call(t, g, "DELETE", adminApp+"/consumers/"+second, "admin", "", 204)
@@ -115,7 +122,7 @@ func TestAuditReadsExistingRecordsWithoutRewriting(t *testing.T) {
 			t.Fatal(err)
 		}
 		auditID := id
-		if tc.upstreamID != "" {
+		if tc.path == "/events" && tc.upstreamID != "" {
 			auditID = tc.upstreamID
 		}
 		detail := call(t, g, "GET", api+"/admin"+tc.path+"/"+url.PathEscape(auditID), "admin", "", 200)

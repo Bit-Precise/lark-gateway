@@ -739,9 +739,9 @@ export interface paths {
         /**
          * 全局管理员查询 OpenAPI 代理请求审计
          * @description 跨应用查询已确认应用归属的请求，包括未归属消费者的记录。
-         *     可按 app_id 限定应用，多个筛选条件须同时满足。按请求开始时间和请求 ID 倒序排列。
+         *     可按 app_id 限定应用，多个筛选条件须同时满足。按请求开始时间和网关主键 id 倒序排列。
          *     无匹配记录时返回 HTTP 200、空 data 和 total=0。
-         *     记录涵盖认证失败、授权拒绝、已转发请求及上游故障，可按 request_id 定位。
+         *     记录涵盖认证失败、授权拒绝、已转发请求及上游故障。可按飞书 request_id 筛选。
          *     app_id 和 consumer_id 来自网关核实的身份绑定。
          *     进行中的记录可以在请求结束后更新。重启后无法确认的调用标记为 unknown。
          */
@@ -785,8 +785,8 @@ export interface paths {
         };
         /**
          * 全局管理员获取 OpenAPI 请求审计详情
-         * @description requestId 使用飞书请求 ID。飞书未提供请求 ID 时使用网关审计记录 id。
-         *     飞书请求 ID 匹配多条记录时，用查询参数 id 指定其中一条。
+         * @description requestId 使用请求审计列表返回的网关主键 id。转发前拒绝的请求也可通过此 ID 查询。
+         *     飞书提供的请求 ID 保存在响应的 request_id 字段。
          */
         get: operations["adminGetOpenApiAudit"];
         put?: never;
@@ -948,7 +948,11 @@ export interface components {
             /** @description 由网关生成的原因码。投递成功但省略了字段时为 fields_redacted，跳过或失败时可能为 scope_denied、consumer_offline 或 ack_timeout。 */
             reason_code?: string;
         };
-        /** @enum {string} */
+        /**
+         * @description 网关对原始代理请求的鉴权结果。unauthenticated 表示未通过消费者身份认证，
+         *     denied 表示身份已确认但未通过网关授权，allowed 表示网关授权通过。
+         * @enum {string}
+         */
         OpenApiAuthorization: "unauthenticated" | "denied" | "allowed";
         /**
          * @description 飞书响应头分配的请求标识。按原值保存，未收到时省略。
@@ -982,7 +986,9 @@ export interface components {
             path_template?: string;
             authorization: components["schemas"]["OpenApiAuthorization"];
             /**
-             * @description completed 表示 HTTP 透传完成，unknown 表示无法确认请求结果。
+             * @description 网关处理进度及结果。pending 表示请求仍在处理，rejected 表示网关认证或授权未通过，
+             *     failed 表示授权后处理或透传失败，unknown 表示网关无法确认结果，例如处理时重启。
+             *     completed 表示 HTTP 透传完成，飞书返回的 HTTP 状态见 upstream_http_status。
              * @enum {string}
              */
             status: "pending" | "rejected" | "completed" | "failed" | "unknown";
@@ -2935,12 +2941,10 @@ export interface operations {
     };
     adminGetOpenApiAudit: {
         parameters: {
-            query?: {
-                id?: components["parameters"]["AuditRecordId"];
-            };
+            query?: never;
             header?: never;
             path: {
-                requestId: components["schemas"]["RequestId"];
+                requestId: components["schemas"]["AuditId"];
             };
             cookie?: never;
         };
@@ -2951,7 +2955,6 @@ export interface operations {
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
-            409: components["responses"]["AmbiguousAuditId"];
             503: components["responses"]["GatewayUnavailable"];
         };
     };

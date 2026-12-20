@@ -50,7 +50,7 @@ func (s *Server) management() {
 	s.route("GET "+admin+"/events", true, s.eventAuditHandler(true, false))
 	s.route("GET "+admin+"/events/{eventId}", true, s.eventAuditHandler(true, true))
 	s.route("GET "+admin+"/requests", true, s.requestAudit(true, false))
-	s.route("GET "+admin+"/requests/{requestId}", true, s.requestAudit(true, true))
+	s.route("GET "+admin+"/requests/{requestId}", true, s.adminRequestAuditDetail)
 	s.route("GET "+consumer+"/events", false, s.eventAuditHandler(false, false))
 	s.route("GET "+consumer+"/events/detail", false, s.eventAuditHandler(false, true))
 	s.route("GET "+consumer+"/requests", false, s.requestAudit(false, false))
