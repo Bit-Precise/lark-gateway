@@ -23,7 +23,6 @@ func (s *Server) management() {
 	s.route("PATCH "+admin+"/apps/{appId}", true, s.updateApp)
 	s.route("DELETE "+admin+"/apps/{appId}", true, s.deleteApp)
 	s.route("POST "+admin+"/apps/{appId}/consumers", true, s.createConsumer)
-	s.route("GET "+admin+"/websockets", true, s.listWebSockets)
 	for _, base := range []string{api, admin} {
 		restricted := base == admin
 		apps := base + "/apps"
@@ -39,6 +38,7 @@ func (s *Server) management() {
 		s.route("GET "+consumer, restricted, s.getConsumer)
 		s.route("PATCH "+consumer, restricted, s.updateConsumer)
 		s.route("DELETE "+consumer, restricted, s.deleteConsumer)
+		s.route("GET "+consumer+"/websockets", restricted, s.getWebSocket)
 		s.route("POST "+consumer+"/rotate-secret", restricted, s.rotateConsumer)
 		s.route("GET "+members, restricted, s.listMembers)
 		s.route("POST "+members, restricted, s.addMember)
@@ -46,15 +46,14 @@ func (s *Server) management() {
 		s.route("DELETE "+member, restricted, s.deleteMember)
 	}
 	consumer := api + "/apps/{appId}/consumers/{consumerId}"
-	s.route("GET "+consumer+"/websockets", false, s.getWebSocket)
 	s.route("GET "+admin+"/events", true, s.eventAuditHandler(true, false))
 	s.route("GET "+admin+"/events/{eventId}", true, s.eventAuditHandler(true, true))
 	s.route("GET "+admin+"/requests", true, s.requestAudit(true, false))
-	s.route("GET "+admin+"/requests/{requestId}", true, s.adminRequestAuditDetail)
+	s.route("GET "+admin+"/requests/{requestId}", true, s.requestAudit(true, true))
 	s.route("GET "+consumer+"/events", false, s.eventAuditHandler(false, false))
-	s.route("GET "+consumer+"/events/detail", false, s.eventAuditHandler(false, true))
+	s.route("GET "+consumer+"/events/{eventId}", false, s.eventAuditHandler(false, true))
 	s.route("GET "+consumer+"/requests", false, s.requestAudit(false, false))
-	s.route("GET "+consumer+"/requests/detail", false, s.requestAudit(false, true))
+	s.route("GET "+consumer+"/requests/{requestId}", false, s.requestAudit(false, true))
 }
 
 func (s *Server) route(pattern string, admin bool, handler action) {

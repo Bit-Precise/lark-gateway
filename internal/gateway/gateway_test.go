@@ -164,6 +164,7 @@ func TestManagementLifecycle(t *testing.T) {
 	}
 	addConsumer(t, g, `{"consumer_name":"rollback","event_types":[],"scopes":[],"maintainer_user_ids":["`+newID()+`"]}`, 404)
 	addConsumer(t, g, `{"consumer_name":"invalid","event_types":[],"scopes":[],"allow_websocket_response":null}`, 400)
+	addConsumer(t, g, `{"consumer_name":"invalid","event_types":[],"scopes":[],"chat_ids":["oc_legacy"]}`, 400)
 	id, _ := addConsumer(t, g, `{"consumer_name":"responder","event_types":[],"scopes":[],"allow_websocket_response":true,"maintainer_user_ids":["`+maintainer+`"]}`, 201)
 	addConsumer(t, g, `{"consumer_name":"second","status":"disabled","event_types":[],"scopes":[],"allow_websocket_response":true}`, 409)
 	ordinary := api + "/apps/" + testApp + "/consumers/" + id
@@ -175,7 +176,10 @@ func TestManagementLifecycle(t *testing.T) {
 	}
 	call(t, g, "POST", admin+"/members", "admin", `{"user_id":"`+developer+`","role":"developer"}`, 201)
 	call(t, g, "POST", ordinary+"/members", "developer", `{"user_id":"`+developer+`","role":"maintainer"}`, 403)
-	call(t, g, "PATCH", ordinary, "developer", `{"consumer_name":"new name","chat_ids":null}`, 200)
+	call(t, g, "GET", ordinary+"/websockets", "developer", "", 200)
+	call(t, g, "GET", admin+"/websockets", "developer", "", 403)
+	call(t, g, "PATCH", ordinary, "developer", `{"consumer_name":"new name","chat_ids":null}`, 400)
+	call(t, g, "PATCH", ordinary, "developer", `{"consumer_name":"new name"}`, 200)
 	secret := call(t, g, "POST", admin+"/rotate-secret", "admin", "", 200)
 	if len(secret) != 1 || len(secret["app_secret"].(string)) < 32 {
 		t.Fatal("rotation response did not contain exactly one secret")
@@ -185,6 +189,7 @@ func TestManagementLifecycle(t *testing.T) {
 	call(t, g, "DELETE", admin+"/members/"+developer, "admin", "", 204)
 	call(t, g, "GET", ordinary, "developer", "", 403)
 	call(t, g, "DELETE", admin, "admin", "", 204)
+	call(t, g, "GET", admin+"/websockets", "admin", "", 404)
 	call(t, g, "DELETE", api+"/admin/apps/"+testApp, "admin", "", 204)
 	call(t, g, "DELETE", api+"/admin/apps/"+testApp, "admin", "", 204)
 	deleted := call(t, g, "GET", ordinary, "maintainer", "", 200)
@@ -302,6 +307,7 @@ func TestProxyPreservesWireAndAudits(t *testing.T) {
 		t.Fatalf("response: %d %x", response.StatusCode, body)
 	}
 	call(t, g, "GET", "/open-apis/im/v1/messages", token, "", 403)
+	call(t, g, "GET", "/open-apis/im/v1/chats", token, "", 403)
 	call(t, g, "POST", "/open-apis/im/v1/foo/../messages", token, "{}", 400)
 	call(t, g, "POST", "/open-apis/auth/v3/app_access_token/internal", token, "{}", 403)
 	deadline := time.Now().Add(2 * time.Second)
@@ -322,29 +328,54 @@ func TestProxyPreservesWireAndAudits(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	adminDetail := api + "/admin/requests/"
-	if got := call(t, g, "GET", adminDetail+recordID, "admin", "", 200); got["id"] != recordID || got["request_id"] != "Feishu-Log" {
+	consumerDetail := api + "/apps/" + testApp + "/consumers/" + id + "/requests/"
+	if got := call(t, g, "GET", adminDetail+recordID, "admin", "", 200); got["id"] != recordID || got["request_id"] != "Feishu-Log" || got["authorization"] != nil {
 		t.Fatal("forwarded request audit detail did not preserve both identifiers", got)
 	}
-	rejected := 0
+	var duration int64
+	var legacyDuration bool
+	if err := g.db.QueryRowContext(t.Context(), `SELECT (data->>'duration')::bigint, data ? 'duration_ms' FROM request_audit WHERE id=$1`, recordID).Scan(&duration, &legacyDuration); err != nil || duration < 0 || legacyDuration {
+		t.Fatalf("unexpected stored duration: %d, legacy field: %t, error: %v", duration, legacyDuration, err)
+	}
+	rejected := map[string]int{}
 	for _, row := range call(t, g, "GET", api+"/admin/requests?app_id="+testApp, "admin", "", 200)["data"].([]any) {
 		entry := row.(map[string]any)
 		if entry["status"] != "rejected" {
 			continue
 		}
-		rejected++
+		rejected[entry["reason_code"].(string)]++
 		id, _ := entry["id"].(string)
-		if entry["request_id"] != nil || !validUUID(id) {
+		if entry["request_id"] != nil || entry["authorization"] != nil || !validUUID(id) {
 			t.Fatal("rejected request has unexpected identifiers", entry)
 		}
-		if got := call(t, g, "GET", adminDetail+id, "admin", "", 200); got["id"] != id || got["request_id"] != nil || got["status"] != "rejected" {
+		if got := call(t, g, "GET", adminDetail+id, "admin", "", 200); got["id"] != id || got["request_id"] != nil || got["status"] != "rejected" || got["reason_code"] != entry["reason_code"] || got["authorization"] != nil {
 			t.Fatal("rejected request audit detail did not resolve by gateway ID", got)
 		}
+		if got := call(t, g, "GET", consumerDetail+id, "admin", "", 200); got["id"] != id || got["request_id"] != nil || got["status"] != "rejected" {
+			t.Fatal("consumer member could not look up a rejected request without a Feishu ID", got)
+		}
 	}
-	if rejected != 3 {
-		t.Fatalf("got %d rejected audit records, want 3", rejected)
+	if rejected["route_denied"] != 1 || rejected["scope_denied"] != 2 || rejected["ambiguous_path"] != 1 || len(rejected) != 3 {
+		t.Fatalf("unexpected rejected audit records: %v", rejected)
 	}
+	expiredToken := call(t, g, "POST", "/open-apis/auth/v3/tenant_access_token/internal", "", credentials, 200)["tenant_access_token"].(string)
+	if _, err := g.db.ExecContext(t.Context(), "UPDATE tenant_tokens SET expires=0 WHERE hash=$1", digest(expiredToken)); err != nil {
+		t.Fatal(err)
+	}
+	assertNotLogged := func(credential string) {
+		t.Helper()
+		denied := call(t, g, "POST", "/open-apis/im/v1/messages", credential, "{}", 401)
+		requestID := denied["error"].(map[string]any)["id"].(string)
+		var logged bool
+		if err := g.db.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM request_audit WHERE id=$1)`, requestID).Scan(&logged); err != nil || logged {
+			t.Fatalf("unauthenticated request was logged: %t, %v", logged, err)
+		}
+	}
+	assertNotLogged("")
+	assertNotLogged("t-gw-" + newSecret())
+	assertNotLogged(expiredToken)
 	call(t, g, "POST", api+"/admin/apps/"+testApp+"/consumers/"+id+"/rotate-secret", "admin", "", 200)
-	call(t, g, "POST", "/open-apis/im/v1/messages", token, "{}", 401)
+	assertNotLogged(token)
 	if got := call(t, g, "POST", "/open-apis/auth/v3/tenant_access_token/internal", "", credentials, 200)["code"]; got == float64(0) {
 		t.Fatal("old secret still works")
 	}
@@ -393,37 +424,70 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("upstream not connected")
 	}
-	config := `{"consumer_name":"target","event_types":["im.message.receive_v1","card.action.trigger"],"scopes":["im:message.p2p_msg:readonly","im:message.group_msg"],"allow_websocket_response":true}`
+	config := `{"consumer_name":"target","event_types":["im.message.receive_v1","card.action.trigger","example.undocumented_v1"],"scopes":["im:message.p2p_msg:readonly","im:message.group_msg"],"allow_websocket_response":true}`
 	id, secret := addConsumer(t, g, config, 201)
-	_, observerSecret := addConsumer(t, g, `{"consumer_name":"observer","event_types":["im.message.receive_v1","card.action.trigger"],"scopes":["im:message.p2p_msg:readonly","im:message.group_msg","contact:user.employee_id:readonly","im:user_agent:read"]}`, 201)
-	connect := func(secret string) (*websocket.Conn, string) {
+	// An upgraded database can still have the old column and saved filters.
+	if _, err := g.db.ExecContext(t.Context(), `ALTER TABLE consumers ADD COLUMN IF NOT EXISTS chat_ids TEXT`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.db.ExecContext(t.Context(), `UPDATE consumers SET chat_ids='["oc_legacy"]' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if detail := call(t, g, "GET", api+"/admin/apps/"+testApp+"/consumers/"+id, "admin", "", 200); detail["chat_ids"] != nil {
+		t.Fatal("consumer detail exposed the old chat filter", detail)
+	}
+	_, observerSecret := addConsumer(t, g, `{"consumer_name":"observer","event_types":["im.message.receive_v1","card.action.trigger","example.undocumented_v1"],"scopes":["im:message.p2p_msg:readonly","im:message.group_msg","contact:user.employee_id:readonly","im:user_agent:read"]}`, 201)
+	ticketURL := func(secret string) string {
 		t.Helper()
-		var endpoint string
 		deadline := time.Now().Add(3 * time.Second)
 		for {
 			info := call(t, g, "POST", "/callback/ws/endpoint", "", jsonText(map[string]string{"AppID": testApp, "AppSecret": secret}), 200)
 			if info["code"] == float64(0) {
-				endpoint = info["data"].(map[string]any)["URL"].(string)
-				break
+				return info["data"].(map[string]any)["URL"].(string)
 			}
 			if time.Now().After(deadline) {
 				t.Fatal(info)
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
+	}
+	connect := func(endpoint string) *websocket.Conn {
+		t.Helper()
 		headers := http.Header{"User-Agent": {"botmux-test"}, "X-Forwarded-For": {"2001:db8::11, 10.0.0.1"}}
 		conn, _, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{HTTPHeader: headers})
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { conn.CloseNow() })
-		return conn, endpoint
+		return conn
 	}
-	responder, ticket := connect(secret)
+	ticket := ticketURL(secret)
+	httpTicket := strings.Replace(ticket, "ws://", "http://", 1)
+	for _, handshake := range []struct {
+		header http.Header
+		status int
+	}{
+		{nil, http.StatusBadRequest},
+		{http.Header{"Connection": {"Upgrade"}, "Upgrade": {"websocket"}, "Sec-Websocket-Version": {"13"}, "Sec-Websocket-Key": {"invalid"}}, http.StatusBadRequest},
+		{http.Header{"Connection": {"Upgrade"}, "Upgrade": {"websocket"}, "Sec-Websocket-Version": {"13"}, "Sec-Websocket-Key": {base64.StdEncoding.EncodeToString(make([]byte, 16))}, "Origin": {"https://other.example"}}, http.StatusForbidden},
+	} {
+		request := httptest.NewRequest(http.MethodGet, httpTicket, nil)
+		request.Header = handshake.header
+		response := httptest.NewRecorder()
+		g.ServeHTTP(response, request)
+		var envelope struct {
+			Error struct{ Code, Message, ID string }
+		}
+		if response.Code != handshake.status || !strings.HasPrefix(response.Header().Get("Content-Type"), "application/json") ||
+			json.Unmarshal(response.Body.Bytes(), &envelope) != nil || envelope.Error.Code == "" || !validUUID(envelope.Error.ID) {
+			t.Fatalf("unexpected handshake failure: %d %s", response.Code, response.Body)
+		}
+	}
+	responder := connect(ticket)
 	if _, resp, err := websocket.Dial(ctx, ticket, nil); err == nil || resp == nil || resp.StatusCode != 401 {
 		t.Fatal("ticket could be reused")
 	}
-	observer, _ := connect(observerSecret)
+	observer := connect(ticketURL(observerSecret))
 	read := func(conn *websocket.Conn) []byte {
 		t.Helper()
 		_, body, err := conn.Read(ctx)
@@ -632,6 +696,31 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 		}
 	}
 
+	unknown := event
+	unknown.headers = append([]header(nil), event.headers...)
+	unknown.headers[1].value = "wire_undocumented"
+	unknown.payload = []byte(`{"schema":"2.0","header":{"event_type":"example.undocumented_v1"},"event":{"email":"event@example.test","user_id":"u_example"}}`)
+	write(peer, unknown.bytes())
+	if !bytes.Equal(read(responder), unknown.bytes()) || !bytes.Equal(read(observer), unknown.bytes()) {
+		t.Fatal("an event without policy metadata did not pass through")
+	}
+	unknown.headers = append(unknown.headers, header{"biz_rt", "5"})
+	unknown.payload = []byte(jsonText(responsePayload{
+		Code: 200, Headers: map[string]string{"X-Example": "value"}, Data: []byte(`{"email":"reply@example.test"}`),
+	}))
+	write(responder, unknown.bytes())
+	select {
+	case wire := <-upstreamFrames:
+		if !bytes.Equal(wire, unknown.bytes()) {
+			t.Fatal("response for an undocumented event changed")
+		}
+	case <-ctx.Done():
+		t.Fatal("response for an undocumented event did not reach upstream")
+	}
+	if !bytes.Equal(read(observer), unknown.bytes()) {
+		t.Fatal("response copy for an undocumented event changed")
+	}
+
 	callback := event
 	callback.headers = append([]header(nil), event.headers...)
 	callback.headers[1].value = "wire_callback"
@@ -653,16 +742,17 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 	if !bytes.Equal(read(observer), callback.bytes()) {
 		t.Fatal("callback response copy changed")
 	}
-	path := api + "/apps/" + testApp + "/consumers/" + id + "/websockets"
-	detail := call(t, g, "GET", path, "admin", "", 200)
+	path := "/apps/" + testApp + "/consumers/" + id + "/websockets"
+	detail := call(t, g, "GET", api+"/admin"+path, "admin", "", 200)
 	meta := detail["connection"].(map[string]any)
 	if meta["client_ip"] != "2001:db8::11" || meta["user_agent"] != "botmux-test" {
 		t.Fatal(meta)
 	}
-	list := call(t, g, "GET", api+"/admin/websockets?consumer_id="+id, "admin", "", 200)
-	if list["total"] != float64(1) {
-		t.Fatal(list)
+	ordinaryDetail := call(t, g, "GET", api+path, "admin", "", 200)
+	if ordinaryDetail["state"] != "connected" || ordinaryDetail["connection"].(map[string]any)["connection_id"] != meta["connection_id"] {
+		t.Fatal("consumer and administrator queries returned different connections", ordinaryDetail, detail)
 	}
+	call(t, g, "GET", api+path, "other", "", 403)
 	event.headers[1].value = "wire_late"
 	write(peer, event.bytes())
 	read(responder)
@@ -671,7 +761,9 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 	if _, _, err := responder.Read(ctx); err == nil {
 		t.Fatal("socket survived app disable")
 	}
-	call(t, g, "GET", path, "admin", "", 200)
+	if disabled := call(t, g, "GET", api+"/admin"+path, "admin", "", 200); disabled["state"] != "disabled" || disabled["connection"] != nil {
+		t.Fatal("disabled consumer still has an active connection", disabled)
+	}
 }
 
 func TestRestartMarksUnfinishedAuditsUnknown(t *testing.T) {

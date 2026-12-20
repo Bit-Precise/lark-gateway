@@ -10,12 +10,11 @@ import (
 )
 
 type consumerChanges struct {
-	Name          optional[*string]   `json:"consumer_name"`
-	Status        optional[*string]   `json:"status"`
-	EventTypes    optional[[]string]  `json:"event_types"`
-	Scopes        optional[[]string]  `json:"scopes"`
-	ChatIDs       optional[*[]string] `json:"chat_ids"`
-	AllowResponse optional[*bool]     `json:"allow_websocket_response"`
+	Name          optional[*string]  `json:"consumer_name"`
+	Status        optional[*string]  `json:"status"`
+	EventTypes    optional[[]string] `json:"event_types"`
+	Scopes        optional[[]string] `json:"scopes"`
+	AllowResponse optional[*bool]    `json:"allow_websocket_response"`
 }
 
 func uniqueValid(list []string, accept func(string) bool) bool {
@@ -30,10 +29,10 @@ func uniqueValid(list []string, accept func(string) bool) bool {
 }
 
 func (in consumerChanges) apply(c *consumerView, create bool) error {
-	if !in.Name.Set && !in.Status.Set && !in.EventTypes.Set && !in.Scopes.Set && !in.ChatIDs.Set && !in.AllowResponse.Set {
+	if !in.Name.Set && !in.Status.Set && !in.EventTypes.Set && !in.Scopes.Set && !in.AllowResponse.Set {
 		return errInvalid
 	}
-	if create && (!in.Name.Set || !in.EventTypes.Set || !in.Scopes.Set || (in.ChatIDs.Set && in.ChatIDs.Value == nil)) {
+	if create && (!in.Name.Set || !in.EventTypes.Set || !in.Scopes.Set) {
 		return errInvalid
 	}
 	if in.Name.Set {
@@ -59,12 +58,6 @@ func (in consumerChanges) apply(c *consumerView, create bool) error {
 			return errInvalid
 		}
 		c.Scopes = in.Scopes.Value
-	}
-	if in.ChatIDs.Set {
-		if in.ChatIDs.Value != nil && !uniqueValid(*in.ChatIDs.Value, chatPattern.MatchString) {
-			return errInvalid
-		}
-		c.ChatIDs = in.ChatIDs.Value
 	}
 	if in.AllowResponse.Set {
 		if in.AllowResponse.Value == nil {
@@ -165,8 +158,8 @@ func (s *Server) createConsumer(w http.ResponseWriter, r *http.Request, u user) 
 	}
 	c.AppUUID, c.AppID, c.AppStatus = a.ID, a.AppID, a.Status
 	secret := newSecret()
-	_, err = tx.ExecContext(ctx, `INSERT INTO consumers(id,app_uuid,name,status,secret_hash,allow_response,event_types,scopes,chat_ids)
-	VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, c.ID, a.ID, c.Name, c.Status, digest(secret), c.AllowResponse, jsonText(c.EventTypes), jsonText(c.Scopes), nullableJSON(c.ChatIDs))
+	_, err = tx.ExecContext(ctx, `INSERT INTO consumers(id,app_uuid,name,status,secret_hash,allow_response,event_types,scopes)
+	VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, c.ID, a.ID, c.Name, c.Status, digest(secret), c.AllowResponse, jsonText(c.EventTypes), jsonText(c.Scopes))
 	if isUnique(err) {
 		return errUplink
 	}
@@ -207,8 +200,8 @@ func (s *Server) updateConsumer(w http.ResponseWriter, r *http.Request, u user) 
 	if err := input.apply(&c, false); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE consumers SET name=$1,status=$2,allow_response=$3,event_types=$4,scopes=$5,chat_ids=$6 WHERE id=$7`,
-		c.Name, c.Status, c.AllowResponse, jsonText(c.EventTypes), jsonText(c.Scopes), nullableJSON(c.ChatIDs), c.ID)
+	_, err = tx.ExecContext(ctx, `UPDATE consumers SET name=$1,status=$2,allow_response=$3,event_types=$4,scopes=$5 WHERE id=$6`,
+		c.Name, c.Status, c.AllowResponse, jsonText(c.EventTypes), jsonText(c.Scopes), c.ID)
 	if isUnique(err) {
 		return errUplink
 	}
@@ -224,7 +217,7 @@ func (s *Server) updateConsumer(w http.ResponseWriter, r *http.Request, u user) 
 		return err
 	}
 	if previous.Status != c.Status || previous.AllowResponse != c.AllowResponse || !slices.Equal(previous.EventTypes, c.EventTypes) ||
-		!slices.Equal(previous.Scopes, c.Scopes) || nullableJSON(previous.ChatIDs) != nullableJSON(c.ChatIDs) {
+		!slices.Equal(previous.Scopes, c.Scopes) {
 		s.upstream.revokeConsumer(c.AppUUID, c.ID)
 	}
 	writeJSON(w, 200, c)

@@ -39,25 +39,51 @@ func canonicalPath(r *http.Request) (string, error) {
 
 func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	started := time.Now().UTC()
+	ctx := r.Context()
+	token := bearer(r)
+	if !strings.HasPrefix(token, "t-gw-") || len(token) != 48 {
+		writeError(w, r, errUnauthenticated)
+		return
+	}
+	var consumerID string
+	var expiry int64
+	var version int
+	err := s.db.QueryRowContext(ctx, "SELECT consumer_id,version,expires FROM tenant_tokens WHERE hash=$1", digest(token)).Scan(&consumerID, &version, &expiry)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, r, errUnauthenticated)
+		return
+	}
+	if err != nil {
+		writeError(w, r, errUnavailable)
+		return
+	}
+	consumer, err := scanConsumer(s.db.QueryRowContext(ctx, "SELECT "+consumerColumns+consumerJoin+"WHERE c.id=$1", consumerID))
+	if err != nil {
+		writeError(w, r, errUnavailable)
+		return
+	}
+	app, err := lookupApp(ctx, s.db, consumer.AppID)
+	if err != nil {
+		writeError(w, r, errUnavailable)
+		return
+	}
+	if expiry <= time.Now().Unix() || consumer.Version != version || consumer.Status != "enabled" || app.Status != "enabled" {
+		writeError(w, r, errUnauthenticated)
+		return
+	}
+
 	id := gatewayID(r)
-	record := map[string]any{"id": id, "started_at": started, "client_ip": s.clientIP(r), "user_agent": userAgent(r), "method": r.Method, "authorization": "unauthenticated", "status": "pending"}
-	var app appRow
-	var consumer consumerView
+	record := map[string]any{
+		"id": id, "started_at": started, "app_id": app.AppID, "consumer_id": consumer.ID,
+		"client_ip": s.clientIP(r), "user_agent": userAgent(r), "method": r.Method, "status": "pending",
+	}
 	status := 0
 	upstreamStatus := 0
+	result := "unknown"
 	var reason string
 	inserted := false
 	defer func() {
-		switch {
-		case status == 0:
-			record["status"] = "unknown"
-		case record["authorization"] != "allowed":
-			record["status"] = "rejected"
-		case reason != "":
-			record["status"] = "failed"
-		default:
-			record["status"] = "completed"
-		}
+		record["status"] = result
 		if status != 0 {
 			record["http_status"] = status
 		}
@@ -67,101 +93,78 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		if reason != "" {
 			record["reason_code"] = reason
 		}
-		record["duration_ms"] = time.Since(started).Milliseconds()
+		record["duration"] = time.Since(started).Milliseconds()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		var err error
 		if inserted {
 			_, err = s.db.ExecContext(ctx, "UPDATE request_audit SET data=$1 WHERE id=$2", jsonText(record), id)
 		} else {
-			_, err = s.db.ExecContext(ctx, "INSERT INTO request_audit(id,ts,app_uuid,consumer_id,data) VALUES($1,$2,$3,$4,$5)", id, started.UnixNano(), nullString(app.ID), nullString(consumer.ID), jsonText(record))
+			_, err = s.db.ExecContext(ctx, "INSERT INTO request_audit(id,ts,app_uuid,consumer_id,data) VALUES($1,$2,$3,$4,$5)", id, started.UnixNano(), app.ID, consumer.ID, jsonText(record))
 		}
 		if err != nil {
 			slog.Error("write request audit", "id", id)
 		}
 	}()
-	reject := func(err *apiError, why string) { status = err.status; reason = why; writeError(w, r, err) }
-	token := bearer(r)
-	// Read the token's verified binding before checking current enablement.
-	if strings.HasPrefix(token, "t-gw-") && len(token) == 48 {
-		var expiry int64
-		var version int
-		err := s.db.QueryRowContext(r.Context(), "SELECT consumer_id,version,expires FROM tenant_tokens WHERE hash=$1", digest(token)).Scan(&consumer.ID, &version, &expiry)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			reject(errUnavailable, "gateway_error")
-			return
-		}
-		if err == nil {
-			consumer, err = scanConsumer(s.db.QueryRowContext(r.Context(), "SELECT "+consumerColumns+consumerJoin+"WHERE c.id=$1", consumer.ID))
-			if err != nil {
-				reject(errUnavailable, "gateway_error")
-				return
-			}
-			app, err = lookupApp(r.Context(), s.db, consumer.AppID)
-			if err != nil {
-				reject(errUnavailable, "gateway_error")
-				return
-			}
-			record["app_id"], record["consumer_id"] = app.AppID, consumer.ID
-			if expiry <= time.Now().Unix() || consumer.Version != version || consumer.Status != "enabled" || app.Status != "enabled" {
-				reject(errUnauthenticated, "token_inactive")
-				return
-			}
-		}
+	respondError := func(err *apiError, outcome, reasonCode string) {
+		status, result, reason = err.status, outcome, reasonCode
+		writeError(w, r, err)
 	}
-	if consumer.ID == "" {
-		reject(errUnauthenticated, "invalid_token")
-		return
-	}
-	record["authorization"] = "denied"
 	p, err := canonicalPath(r)
 	if err != nil || p == "" {
-		reject(errInvalid, "ambiguous_path")
+		respondError(errInvalid, "rejected", "ambiguous_path")
 		return
 	}
 	route := openAPIRule(r.Method, p)
-	if route == nil {
-		reject(errForbidden, "route_denied")
+	// Credential endpoints belong to the gateway, even when the Feishu
+	// catalog has no entry for a particular method or version.
+	if strings.HasPrefix(p, "/open-apis/auth/") ||
+		strings.HasPrefix(p, "/open-apis/authen/") ||
+		strings.HasPrefix(p, "/open-apis/jssdk/") {
+		respondError(errForbidden, "rejected", "route_denied")
 		return
 	}
-	record["path_template"] = route.template
-	if route.ownApp && p != "/open-apis/application/v6/applications/"+app.AppID {
-		reject(errForbidden, "app_mismatch")
-		return
+	if route != nil {
+		record["path_template"] = route.template
+		if route.excluded != "" {
+			respondError(errForbidden, "rejected", "route_denied")
+			return
+		}
+		if !route.allows(consumer.Scopes, p, app.AppID) {
+			respondError(errForbidden, "rejected", "scope_denied")
+			return
+		}
 	}
-	if !route.allows(consumer.Scopes, p, app.AppID) {
-		reject(errForbidden, "scope_denied")
-		return
-	}
-	record["authorization"] = "allowed"
-	upstreamToken, err := s.upstream.accessToken(r.Context(), app)
+	// Feishu's application model can contain the shared upstream app secret.
+	// Protect that credential on the application detail endpoint.
+	applicationDetails := route != nil && r.Method == http.MethodGet &&
+		route.template == "/open-apis/application/v6/applications/{app_id}"
+	upstreamToken, err := s.upstream.accessToken(ctx, app)
 	if err != nil {
-		reject(errUnavailable, "upstream_token")
+		respondError(errUnavailable, "failed", "upstream_token")
 		return
 	}
-	if len(route.fields) > 0 && !hasFieldScopes(route.fields, consumer.Scopes) {
-		granted, err := s.upstream.grantedScopes(r.Context(), app, upstreamToken)
+	if route != nil && len(route.fields) > 0 && !hasFieldScopes(route.fields, consumer.Scopes) {
+		granted, err := s.upstream.grantedScopes(ctx, app, upstreamToken)
 		if err != nil || exposesDeniedFields(route.fields, granted, consumer.Scopes) {
-			record["authorization"] = "denied"
-			reject(errForbidden, "field_scope_denied")
+			respondError(errForbidden, "rejected", "field_scope_denied")
 			return
 		}
 	}
 	// Recheck the binding and policy after a potentially slow upstream token fetch.
 	var stillValid bool
-	err = s.db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM tenant_tokens t JOIN consumers c ON c.id=t.consumer_id JOIN apps a ON a.id=c.app_uuid WHERE t.hash=$1 AND t.expires>$2 AND t.version=c.version AND c.status='enabled' AND a.status='enabled' AND a.credential_version=$3 AND c.scopes=$4)`,
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tenant_tokens t JOIN consumers c ON c.id=t.consumer_id JOIN apps a ON a.id=c.app_uuid WHERE t.hash=$1 AND t.expires>$2 AND t.version=c.version AND c.status='enabled' AND a.status='enabled' AND a.credential_version=$3 AND c.scopes=$4)`,
 		digest(token), time.Now().Unix(), app.Version, jsonText(consumer.Scopes)).Scan(&stillValid)
 	if err != nil {
-		reject(errUnavailable, "gateway_error")
+		respondError(errUnavailable, "failed", "gateway_error")
 		return
 	}
 	if !stillValid {
-		record["authorization"] = "denied"
-		reject(errForbidden, "policy_changed")
+		respondError(errForbidden, "rejected", "policy_changed")
 		return
 	}
-	if _, err := s.db.ExecContext(r.Context(), "INSERT INTO request_audit(id,ts,app_uuid,consumer_id,data) VALUES($1,$2,$3,$4,$5)", id, started.UnixNano(), app.ID, consumer.ID, jsonText(record)); err != nil {
-		reject(errUnavailable, "audit_unavailable")
+	if _, err := s.db.ExecContext(ctx, "INSERT INTO request_audit(id,ts,app_uuid,consumer_id,data) VALUES($1,$2,$3,$4,$5)", id, started.UnixNano(), app.ID, consumer.ID, jsonText(record)); err != nil {
+		respondError(errUnavailable, "failed", "audit_unavailable")
 		return
 	}
 	inserted = true
@@ -180,7 +183,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		up.Header.Del(header)
 	}
 	up.Header.Set("Authorization", "Bearer "+upstreamToken)
-	if route.ownApp {
+	if applicationDetails {
 		up.Header.Set("Accept-Encoding", "identity")
 		up.Header.Del("Range")
 	}
@@ -189,7 +192,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 	response, err := s.transport.RoundTrip(up)
 	if err != nil {
-		reject(errUnavailable, "upstream_transport")
+		respondError(errUnavailable, "failed", "upstream_transport")
 		return
 	}
 	defer response.Body.Close()
@@ -198,10 +201,10 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		record["request_id"] = upstreamID
 	}
 	var body io.Reader = response.Body
-	if route.ownApp && upstreamStatus == http.StatusOK {
+	if applicationDetails && upstreamStatus >= 200 && upstreamStatus < 300 && upstreamStatus != http.StatusNoContent {
 		body, err = applicationDetailsBody(response)
 		if err != nil {
-			reject(errUnavailable, "upstream_application_details")
+			respondError(errUnavailable, "failed", "upstream_application_details")
 			return
 		}
 	}
@@ -218,7 +221,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	status = response.StatusCode
 	w.WriteHeader(status)
 	if _, err := io.Copy(w, body); err != nil {
-		reason = "stream_interrupted"
+		result, reason = "failed", "stream_interrupted"
+	} else {
+		result = "completed"
 	}
 }
 

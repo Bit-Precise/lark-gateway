@@ -52,7 +52,7 @@ func TestEventAuditGroupsAndScopesTimeline(t *testing.T) {
 	if _, err := g.db.ExecContext(t.Context(), `UPDATE event_audit SET data = data || jsonb_build_object('trimmed_keys',$1::jsonb) WHERE id=$2`, legacyFields, firstRow); err != nil {
 		t.Fatal(err)
 	}
-	privateRow := add(a, eventID, delivery, second, "delivery", "written")
+	add(a, eventID, delivery, second, "delivery", "written")
 	add(a, eventID, delivery, first, "consumer_reply", "accepted")
 	add(a, eventID, delivery, first, "upstream_ack", "written")
 	copyID := add(a, eventID, delivery, second, "reply_copy", "written")
@@ -64,7 +64,8 @@ func TestEventAuditGroupsAndScopesTimeline(t *testing.T) {
 	privateRetry := newID()
 	add(a, eventID, privateRetry, "", "received", "received")
 	add(a, eventID, privateRetry, second, "delivery", "written")
-	add(other, eventID, newID(), "", "received", "received")
+	const privateEventID = "private-event"
+	add(a, privateEventID, newID(), second, "delivery", "written")
 	unnamed := newID()
 	add(a, "", unnamed, "", "received", "received")
 	unnamedRow := add(a, "", unnamed, first, "delivery", "written")
@@ -105,7 +106,8 @@ func TestEventAuditGroupsAndScopesTimeline(t *testing.T) {
 			}
 		}
 	}
-	userDetail := call(t, g, "GET", path+"/detail?"+filter, "maintainer", "", 200)
+	userResource := path + "/" + url.PathEscape(eventID)
+	userDetail := call(t, g, "GET", userResource, "maintainer", "", 200)
 	if userDetail["app_id"] != testApp || userDetail["event_id"] != eventID || userDetail["event_type"] != "im.message.receive_v1" {
 		t.Fatal("missing event metadata", userDetail)
 	}
@@ -128,20 +130,26 @@ func TestEventAuditGroupsAndScopesTimeline(t *testing.T) {
 		t.Fatal("consumer timeline did not normalize the legacy redaction field", firstDelivery)
 	}
 	assertStages(steps(userDetail, 1), "up_rx", "down_tx", "up_tx")
-	assertStages(steps(call(t, g, "GET", path+"/detail?id="+unnamedRow, "maintainer", "", 200), 0), "up_rx", "down_tx")
-	call(t, g, "GET", path+"/detail?id="+privateRow, "maintainer", "", 404)
-	call(t, g, "GET", path+"/detail?"+filter, "admin", "", 403)
+	withUserQuery := call(t, g, "GET", userResource+"?id="+unnamedRow+"&event_id="+privateEventID, "maintainer", "", 200)
+	if jsonText(withUserQuery) != jsonText(userDetail) {
+		t.Fatal("query parameters changed the consumer event detail", withUserQuery)
+	}
+	call(t, g, "GET", path+"/"+unnamedRow, "maintainer", "", 404)
+	call(t, g, "GET", path+"/"+privateEventID, "maintainer", "", 404)
+	call(t, g, "GET", path+"/detail?"+filter, "maintainer", "", 404)
+	call(t, g, "GET", userResource, "admin", "", 403)
 
 	adminPath := api + "/admin/events"
-	page = call(t, g, "GET", adminPath+"?"+filter, "admin", "", 200)
-	if page["total"] != float64(2) {
-		t.Fatal("different apps must not be merged", page)
-	}
 	adminResource := adminPath + "/" + url.PathEscape(eventID)
-	call(t, g, "GET", adminResource, "admin", "", 409)
-	adminDetail := call(t, g, "GET", adminResource+"?app_id="+testApp+"&consumer_id="+first, "admin", "", 200)
+	call(t, g, "GET", adminResource, "maintainer", "", 403)
+	call(t, g, "GET", adminPath+"/"+unnamedRow+"?"+filter, "admin", "", 404)
+	adminDetail := call(t, g, "GET", adminResource, "admin", "", 200)
 	if len(adminDetail["deliveries"].([]any)) != 3 {
 		t.Fatal("admin timeline should expand all deliveries", adminDetail)
+	}
+	withQuery := call(t, g, "GET", adminResource+"?app_id="+otherApp+"&consumer_id="+second+"&id="+unnamedRow+"&event_id=unknown", "admin", "", 200)
+	if jsonText(withQuery) != jsonText(adminDetail) {
+		t.Fatal("query parameters changed the administrator event detail", withQuery)
 	}
 	rows := steps(adminDetail, 0)
 	assertStages(rows, "up_rx", "down_tx", "down_tx", "down_rx", "up_tx", "down_tx")
@@ -164,6 +172,14 @@ func TestEventAuditGroupsAndScopesTimeline(t *testing.T) {
 	if page["total"] != float64(1) || page["data"].([]any)[0].(map[string]any)["id"] != copyID {
 		t.Fatal("down_tx filter must include legacy ACK copies", page)
 	}
+	add(other, eventID, newID(), "", "received", "received")
+	page = call(t, g, "GET", adminPath+"?"+filter, "admin", "", 200)
+	if page["total"] != float64(2) {
+		t.Fatal("different apps must not be merged", page)
+	}
+	call(t, g, "GET", adminResource, "admin", "", 409)
+	call(t, g, "GET", adminResource+"?app_id="+testApp+"&id="+firstRow, "admin", "", 409)
+	call(t, g, "GET", userResource, "maintainer", "", 200)
 }
 
 func TestEventAuditRawEventAccess(t *testing.T) {
@@ -219,8 +235,7 @@ func TestEventAuditRawEventAccess(t *testing.T) {
 			}
 		}
 	}
-	query := "/events/detail?event_id=" + eventID
-	userPath := api + "/apps/" + testApp + "/consumers/" + consumer + query
+	userPath := api + "/apps/" + testApp + "/consumers/" + consumer + "/events/" + url.PathEscape(eventID)
 	adminPath := api + "/admin/events/" + url.PathEscape(eventID)
 	adminRaw := map[string]string{sent.id: payload, legacySent.id: payload, failed.id: payload, redacted.id: payload}
 	assertRaw(call(t, g, "GET", adminPath, "admin", "", 200), adminRaw)

@@ -351,7 +351,7 @@ export interface paths {
         /**
          * 查询消费者的 OpenAPI 代理请求审计
          * @description 返回已确认归属该消费者的请求，按请求开始时间和请求 ID 倒序排列。
-         *     包括已归属的认证失败、授权拒绝、已转发请求及上游故障，可按 request_id 定位。
+         *     包括凭据认证通过后因路由或权限被拒绝的请求、已转发请求及上游故障。可按飞书 request_id 筛选。
          *     app_id 和 consumer_id 来自网关核实的身份绑定。
          *     进行中的记录可以在请求结束后更新。重启后无法确认的调用标记为 unknown。
          */
@@ -364,7 +364,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/events/detail": {
+    "/lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/events/{eventId}": {
         parameters: {
             query?: never;
             header?: never;
@@ -376,10 +376,10 @@ export interface paths {
         };
         /**
          * 获取消费者的事件处理时间线
-         * @description 查询至少包含飞书 event_id 或该消费者可见的审计记录 id。
-         *     返回该消费者的处理环节，以及它可见的投递对应的网关接收和网关自行回包记录。
-         *     每次投递按时间升序展示，其他消费者的记录由管理员查询。
-         *     消费者曾完整收到该次投递，且当前策略允许接收全部字段时，详情包含已保存的原始事件 JSON。
+         * @description 通过事件审计列表中的飞书 event_id 查询。
+         *     按投递返回该消费者的处理环节，以及对应的网关接收和网关自行回包记录。各环节按时间升序排列。
+         *     消费者曾完整收到该次投递且当前策略允许读取全部字段时，已保存的原始事件 JSON 随对应投递返回。
+         *     调用方须是该消费者的当前成员。查不到该消费者可见的记录时返回 HTTP 404。
          */
         get: operations["getEventAudit"];
         put?: never;
@@ -390,7 +390,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/requests/detail": {
+    "/lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/requests/{requestId}": {
         parameters: {
             query?: never;
             header?: never;
@@ -402,7 +402,9 @@ export interface paths {
         };
         /**
          * 获取消费者的 OpenAPI 请求审计详情
-         * @description 查询至少包含飞书 ID 或网关 id。记录不存在或归属其他消费者时返回 404。
+         * @description requestId 使用请求审计列表返回的网关主键 id。凭据认证通过后被网关拒绝的请求也可通过此 ID 查询。
+         *     飞书提供的请求 ID 保存在响应的 request_id 字段。
+         *     调用方须是该消费者的当前成员。查不到归属该消费者的记录时返回 HTTP 404。
          */
         get: operations["getOpenApiAudit"];
         put?: never;
@@ -604,6 +606,30 @@ export interface paths {
         patch: operations["adminUpdateConsumer"];
         trace?: never;
     };
+    "/lark-gateway/api/v1/admin/apps/{appId}/consumers/{consumerId}/websockets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                appId: components["parameters"]["AppId"];
+                consumerId: components["parameters"]["ConsumerId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 全局管理员查询指定消费者的 WebSocket 连接情况
+         * @description 返回该消费者连接到网关的实时状态。在线时返回当前连接的 ID、建连时间、客户端 IP、
+         *     User-Agent 和最近一次 SDK 心跳时间。应用或消费者已软删除时返回 404。
+         */
+        get: operations["adminGetConsumerWebSocket"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/lark-gateway/api/v1/admin/apps/{appId}/consumers/{consumerId}/rotate-secret": {
         parameters: {
             query?: never;
@@ -685,29 +711,6 @@ export interface paths {
         patch: operations["adminUpdateConsumerMember"];
         trace?: never;
     };
-    "/lark-gateway/api/v1/admin/websockets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * 全局管理员查询消费者的 WebSocket 连接情况
-         * @description 跨应用查询下游 WebSocket 的实时状态，每个消费者一条记录，覆盖已连接、离线和停用。
-         *     仅查询未软删除的应用及消费者。可按 app_id、consumer_id、state 筛选，多个条件须同时满足。
-         *     按 app_id、consumer_id 升序返回。total 为分页前符合条件的记录数。
-         *     无匹配记录或页码超出范围时返回空 data。查询实时状态失败时返回 503。
-         */
-        get: operations["adminListConsumerWebSockets"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/lark-gateway/api/v1/admin/events": {
         parameters: {
             query?: never;
@@ -738,10 +741,10 @@ export interface paths {
         };
         /**
          * 全局管理员查询 OpenAPI 代理请求审计
-         * @description 跨应用查询已确认应用归属的请求，包括未归属消费者的记录。
+         * @description 跨应用查询请求审计。
          *     可按 app_id 限定应用，多个筛选条件须同时满足。按请求开始时间和网关主键 id 倒序排列。
          *     无匹配记录时返回 HTTP 200、空 data 和 total=0。
-         *     记录涵盖认证失败、授权拒绝、已转发请求及上游故障。可按飞书 request_id 筛选。
+         *     记录涵盖凭据认证通过后因路由或权限被拒绝的请求、已转发请求及上游故障。可按飞书 request_id 筛选。
          *     app_id 和 consumer_id 来自网关核实的身份绑定。
          *     进行中的记录可以在请求结束后更新。重启后无法确认的调用标记为 unknown。
          */
@@ -763,9 +766,8 @@ export interface paths {
         };
         /**
          * 全局管理员获取事件处理时间线
-         * @description eventId 使用飞书事件 ID。飞书未提供事件 ID 时使用网关审计记录 id。可用 app_id 确定应用。
-         *     consumer_id 用于筛选可定位的事件。找到事件后返回该应用内每次投递的完整时间线。
-         *     已保存的原始事件 JSON 随对应投递返回。
+         * @description 通过飞书事件 ID 查询该事件每次投递的完整时间线，已保存的原始事件 JSON 随对应投递返回。
+         *     查不到该飞书事件 ID 时返回 HTTP 404。该 ID 匹配多个应用时返回 HTTP 409。
          */
         get: operations["adminGetEventAudit"];
         put?: never;
@@ -785,7 +787,7 @@ export interface paths {
         };
         /**
          * 全局管理员获取 OpenAPI 请求审计详情
-         * @description requestId 使用请求审计列表返回的网关主键 id。转发前拒绝的请求也可通过此 ID 查询。
+         * @description requestId 使用请求审计列表返回的网关主键 id。凭据认证通过后被网关拒绝的请求也可通过此 ID 查询。
          *     飞书提供的请求 ID 保存在响应的 request_id 字段。
          */
         get: operations["adminGetOpenApiAudit"];
@@ -891,7 +893,7 @@ export interface components {
          */
         AuditId: string;
         EventAuditSummary: {
-            /** @description 该事件的一条匹配记录的 ID。event_id 缺失时可用于打开详情。 */
+            /** @description 该事件的一条匹配记录的 ID。 */
             id: components["schemas"]["AuditId"];
             app_id: components["schemas"]["AppId"];
             event_id?: string;
@@ -949,12 +951,6 @@ export interface components {
             reason_code?: string;
         };
         /**
-         * @description 网关对原始代理请求的鉴权结果。unauthenticated 表示未通过消费者身份认证，
-         *     denied 表示身份已确认但未通过网关授权，allowed 表示网关授权通过。
-         * @enum {string}
-         */
-        OpenApiAuthorization: "unauthenticated" | "denied" | "allowed";
-        /**
          * @description 飞书响应头分配的请求标识。按原值保存，未收到时省略。
          * @example 20261219080500A9CC34E6B147D8F6E523
          */
@@ -984,10 +980,9 @@ export interface components {
              * @example /open-apis/im/v1/messages/{messageId}/reply
              */
             path_template?: string;
-            authorization: components["schemas"]["OpenApiAuthorization"];
             /**
-             * @description 网关处理进度及结果。pending 表示请求仍在处理，rejected 表示网关认证或授权未通过，
-             *     failed 表示授权后处理或透传失败，unknown 表示网关无法确认结果，例如处理时重启。
+             * @description 网关处理进度及结果。pending 表示请求仍在处理，rejected 表示凭据认证通过后被网关拒绝，
+             *     failed 表示处理或透传失败，unknown 表示网关无法确认结果，例如处理时重启。
              *     completed 表示 HTTP 透传完成，飞书返回的 HTTP 状态见 upstream_http_status。
              * @enum {string}
              */
@@ -996,8 +991,8 @@ export interface components {
             http_status?: number;
             /** @description 飞书返回的 HTTP 状态。未收到上游响应时省略。 */
             upstream_http_status?: number;
-            /** @description 从网关接收请求到该次请求结束的耗时。 */
-            duration_ms?: number;
+            /** @description 从网关接收请求到该次请求结束的耗时，单位为毫秒。 */
+            duration?: number;
             /** @description 由网关生成的原因码，例如 route_denied、scope_denied 或 upstream_timeout。 */
             reason_code?: string;
         };
@@ -1132,11 +1127,6 @@ export interface components {
             /** @default false */
             allow_websocket_response?: components["schemas"]["AllowWebSocketResponse"];
             scopes: components["schemas"]["Scopes"];
-            /**
-             * @description 省略表示不额外限制会话，空数组表示不允许任何会话。此限制
-             *     只适用于 WebSocket 事件投递。设为 null 可在 PATCH 中清除。
-             */
-            chat_ids?: string[];
         };
         CreateConsumer: components["schemas"]["ConsumerPolicy"] & {
             consumer_name: components["schemas"]["ConsumerName"];
@@ -1152,7 +1142,6 @@ export interface components {
             event_types?: components["schemas"]["EventTypes"];
             allow_websocket_response?: components["schemas"]["AllowWebSocketResponse"];
             scopes?: components["schemas"]["Scopes"];
-            chat_ids?: string[] | null;
         };
         Consumer: components["schemas"]["ConsumerPolicy"] & {
             app_id: components["schemas"]["AppId"];
@@ -1170,6 +1159,11 @@ export interface components {
         SdkCredentials: {
             AppID: components["schemas"]["AppId"];
             AppSecret: components["schemas"]["ConsumerSecret"];
+            /**
+             * @description 官方 SDK 使用 App Secret 认证时可发送空字符串。
+             * @constant
+             */
+            ClientAssertion?: "";
         };
         TokenCredentials: {
             app_id: components["schemas"]["AppId"];
@@ -1277,8 +1271,8 @@ export interface components {
         };
         /**
          * @description 从飞书应用信息或租户授权状态读取应用身份权限。飞书权限列表暂不可用时 scopes 为 null。
-         *     事件候选项仅含网关支持的类型。飞书应用信息或已发布版本未提供事件或回调列表时，
-         *     对缺失的类别使用网关支持的类型作为候选。
+         *     优先使用飞书应用信息或已发布版本中的事件和回调列表，排除明确要求其他订阅身份的类型。
+         *     飞书未提供某一类别时，使用文档和 CLI 目录中的对应类型作为候选。
          *     该接口提供候选项，消费者配置 API 仍接受已有的 scopes 和 event_types。
          */
         ConsumerOptions: {
@@ -1407,11 +1401,10 @@ export interface components {
                  *           "user_agent": "botmux/3.81.0",
                  *           "method": "POST",
                  *           "path_template": "/open-apis/im/v1/messages",
-                 *           "authorization": "allowed",
                  *           "status": "completed",
                  *           "http_status": 200,
                  *           "upstream_http_status": 200,
-                 *           "duration_ms": 46
+                 *           "duration": 46
                  *         }
                  *       ]
                  *     }
@@ -1506,7 +1499,7 @@ export interface components {
                 "application/json": components["schemas"]["GatewayError"];
             };
         };
-        /** @description 调用方缺少该操作所需权限，或消费者已停用 */
+        /** @description 调用方缺少所需 scope、角色或成员权限，或消费者已停用 */
         GatewayForbidden: {
             headers: {
                 [name: string]: unknown;
@@ -1524,7 +1517,7 @@ export interface components {
                 "application/json": components["schemas"]["GatewayError"];
             };
         };
-        /** @description 飞书事件 ID 跨应用重复时可指定 app_id，飞书请求 ID 重复时可指定 id */
+        /** @description 飞书事件 ID 匹配多个应用。 */
         AmbiguousAuditId: {
             headers: {
                 [name: string]: unknown;
@@ -1617,7 +1610,14 @@ export interface components {
         };
     };
     parameters: {
-        AuditRecordId: components["schemas"]["AuditId"];
+        /** @description 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。 */
+        ConsoleWriteOrigin: string;
+        /** @description 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。 */
+        ConsoleWriteRequest: "console";
+        /** @description 飞书事件 ID，取自事件日志中的 event_id。 */
+        EventAuditPathId: string;
+        /** @description 网关审计记录主键，取自审计列表中的 id。 */
+        RequestAuditPathId: components["schemas"]["AuditId"];
         /** @description 精确匹配飞书事件 ID。 */
         FeishuEventId: string;
         /** @description 精确匹配飞书请求 ID。 */
@@ -1631,7 +1631,7 @@ export interface components {
         AuditConsumerId: components["schemas"]["ConsumerId"];
         /** @description 筛选开始时间，含该时刻 */
         AuditFrom: string;
-        /** @description 筛选结束时间，截止到该时刻之前 */
+        /** @description 筛选结束时间，截止到该时刻之前。同时提供起止时间时，结束时间须晚于开始时间。 */
         AuditTo: string;
         /**
          * @description 从 1 开始，可直接指定页码。超出结果范围时返回空 data 和当前 total。
@@ -1762,6 +1762,8 @@ export interface operations {
                 };
             };
             401: components["responses"]["GatewayUnauthenticated"];
+            403: components["responses"]["GatewayForbidden"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     listApps: {
@@ -1784,6 +1786,7 @@ export interface operations {
             400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     getApp: {
@@ -1798,9 +1801,11 @@ export interface operations {
         requestBody?: never;
         responses: {
             200: components["responses"]["AppDetails"];
+            400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     getConsumerOptions: {
@@ -1819,6 +1824,7 @@ export interface operations {
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     listConsumers: {
@@ -1844,6 +1850,7 @@ export interface operations {
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     getConsumer: {
@@ -1859,15 +1866,22 @@ export interface operations {
         requestBody?: never;
         responses: {
             200: components["responses"]["ConsumerDetails"];
+            400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     deleteConsumer: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。 */
+                Origin?: components["parameters"]["ConsoleWriteOrigin"];
+                /** @description 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。 */
+                "X-Lark-Gateway-Request"?: components["parameters"]["ConsoleWriteRequest"];
+            };
             path: {
                 appId: components["parameters"]["AppId"];
                 consumerId: components["parameters"]["ConsumerId"];
@@ -1883,15 +1897,22 @@ export interface operations {
                 };
                 content?: never;
             };
+            400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     updateConsumer: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。 */
+                Origin?: components["parameters"]["ConsoleWriteOrigin"];
+                /** @description 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。 */
+                "X-Lark-Gateway-Request"?: components["parameters"]["ConsoleWriteRequest"];
+            };
             path: {
                 appId: components["parameters"]["AppId"];
                 consumerId: components["parameters"]["ConsumerId"];
@@ -1923,6 +1944,7 @@ export interface operations {
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
             409: components["responses"]["GatewayConflict"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     getConsumerWebSocket: {
@@ -1938,6 +1960,7 @@ export interface operations {
         requestBody?: never;
         responses: {
             200: components["responses"]["ConsumerWebSocketDetails"];
+            400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
@@ -1947,7 +1970,12 @@ export interface operations {
     rotateConsumerSecret: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。 */
+                Origin?: components["parameters"]["ConsoleWriteOrigin"];
+                /** @description 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。 */
+                "X-Lark-Gateway-Request"?: components["parameters"]["ConsoleWriteRequest"];
+            };
             path: {
                 appId: components["parameters"]["AppId"];
                 consumerId: components["parameters"]["ConsumerId"];
@@ -1957,9 +1985,11 @@ export interface operations {
         requestBody?: never;
         responses: {
             200: components["responses"]["RotatedConsumerSecret"];
+            400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     listConsumerMembers: {
@@ -1986,12 +2016,18 @@ export interface operations {
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     addConsumerMember: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。 */
+                Origin?: components["parameters"]["ConsoleWriteOrigin"];
+                /** @description 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。 */
+                "X-Lark-Gateway-Request"?: components["parameters"]["ConsoleWriteRequest"];
+            };
             path: {
                 appId: components["parameters"]["AppId"];
                 consumerId: components["parameters"]["ConsumerId"];
@@ -2024,12 +2060,18 @@ export interface operations {
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
             409: components["responses"]["MemberAlreadyExists"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     deleteConsumerMember: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。 */
+                Origin?: components["parameters"]["ConsoleWriteOrigin"];
+                /** @description 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。 */
+                "X-Lark-Gateway-Request"?: components["parameters"]["ConsoleWriteRequest"];
+            };
             path: {
                 appId: components["parameters"]["AppId"];
                 consumerId: components["parameters"]["ConsumerId"];
@@ -2046,15 +2088,22 @@ export interface operations {
                 };
                 content?: never;
             };
+            400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     updateConsumerMember: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。 */
+                Origin?: components["parameters"]["ConsoleWriteOrigin"];
+                /** @description 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。 */
+                "X-Lark-Gateway-Request"?: components["parameters"]["ConsoleWriteRequest"];
+            };
             path: {
                 appId: components["parameters"]["AppId"];
                 consumerId: components["parameters"]["ConsumerId"];
@@ -2086,6 +2135,7 @@ export interface operations {
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     listEventAudit: {
@@ -2093,7 +2143,7 @@ export interface operations {
             query?: {
                 /** @description 筛选开始时间，含该时刻 */
                 from?: components["parameters"]["AuditFrom"];
-                /** @description 筛选结束时间，截止到该时刻之前 */
+                /** @description 筛选结束时间，截止到该时刻之前。同时提供起止时间时，结束时间须晚于开始时间。 */
                 to?: components["parameters"]["AuditTo"];
                 /**
                  * @description 从 1 开始，可直接指定页码。超出结果范围时返回空 data 和当前 total。
@@ -2132,7 +2182,7 @@ export interface operations {
             query?: {
                 /** @description 筛选开始时间，含该时刻 */
                 from?: components["parameters"]["AuditFrom"];
-                /** @description 筛选结束时间，截止到该时刻之前 */
+                /** @description 筛选结束时间，截止到该时刻之前。同时提供起止时间时，结束时间须晚于开始时间。 */
                 to?: components["parameters"]["AuditTo"];
                 /**
                  * @description 从 1 开始，可直接指定页码。超出结果范围时返回空 data 和当前 total。
@@ -2146,8 +2196,6 @@ export interface operations {
                 method?: string;
                 /** @description 网关权限表的路由模板 */
                 path_template?: string;
-                /** @description 网关鉴权结果 */
-                authorization?: components["schemas"]["OpenApiAuthorization"];
             };
             header?: never;
             path: {
@@ -2168,15 +2216,13 @@ export interface operations {
     };
     getEventAudit: {
         parameters: {
-            query?: {
-                /** @description 精确匹配飞书事件 ID。 */
-                event_id?: components["parameters"]["FeishuEventId"];
-                id?: components["parameters"]["AuditRecordId"];
-            };
+            query?: never;
             header?: never;
             path: {
                 appId: components["parameters"]["AppId"];
                 consumerId: components["parameters"]["ConsumerId"];
+                /** @description 飞书事件 ID，取自事件日志中的 event_id。 */
+                eventId: components["parameters"]["EventAuditPathId"];
             };
             cookie?: never;
         };
@@ -2192,15 +2238,13 @@ export interface operations {
     };
     getOpenApiAudit: {
         parameters: {
-            query?: {
-                /** @description 精确匹配飞书请求 ID。 */
-                request_id?: components["parameters"]["FeishuRequestId"];
-                id?: components["parameters"]["AuditRecordId"];
-            };
+            query?: never;
             header?: never;
             path: {
                 appId: components["parameters"]["AppId"];
                 consumerId: components["parameters"]["ConsumerId"];
+                /** @description 网关审计记录主键，取自审计列表中的 id。 */
+                requestId: components["parameters"]["RequestAuditPathId"];
             };
             cookie?: never;
         };
@@ -2211,7 +2255,6 @@ export interface operations {
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
-            409: components["responses"]["AmbiguousAuditId"];
             503: components["responses"]["GatewayUnavailable"];
         };
     };
@@ -2270,6 +2313,7 @@ export interface operations {
             400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     adminGetUser: {
@@ -2306,6 +2350,7 @@ export interface operations {
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     adminListApps: {
@@ -2328,12 +2373,18 @@ export interface operations {
             400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     registerApp: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。 */
+                Origin?: components["parameters"]["ConsoleWriteOrigin"];
+                /** @description 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。 */
+                "X-Lark-Gateway-Request"?: components["parameters"]["ConsoleWriteRequest"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -2363,6 +2414,7 @@ export interface operations {
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             409: components["responses"]["GatewayConflict"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     adminGetApp: {
@@ -2377,15 +2429,22 @@ export interface operations {
         requestBody?: never;
         responses: {
             200: components["responses"]["AppDetails"];
+            400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     deleteApp: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。 */
+                Origin?: components["parameters"]["ConsoleWriteOrigin"];
+                /** @description 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。 */
+                "X-Lark-Gateway-Request"?: components["parameters"]["ConsoleWriteRequest"];
+            };
             path: {
                 appId: components["parameters"]["AppId"];
             };
@@ -2400,16 +2459,23 @@ export interface operations {
                 };
                 content?: never;
             };
+            400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
             409: components["responses"]["AppHasUndeletedConsumers"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     updateApp: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。 */
+                Origin?: components["parameters"]["ConsoleWriteOrigin"];
+                /** @description 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。 */
+                "X-Lark-Gateway-Request"?: components["parameters"]["ConsoleWriteRequest"];
+            };
             path: {
                 appId: components["parameters"]["AppId"];
             };
@@ -2440,6 +2506,7 @@ export interface operations {
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
             409: components["responses"]["GatewayConflict"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     adminGetConsumerOptions: {
@@ -2458,6 +2525,7 @@ export interface operations {
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     adminListConsumers: {
@@ -2483,12 +2551,18 @@ export interface operations {
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     createConsumer: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。 */
+                Origin?: components["parameters"]["ConsoleWriteOrigin"];
+                /** @description 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。 */
+                "X-Lark-Gateway-Request"?: components["parameters"]["ConsoleWriteRequest"];
+            };
             path: {
                 appId: components["parameters"]["AppId"];
             };
@@ -2546,6 +2620,7 @@ export interface operations {
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
             409: components["responses"]["GatewayConflict"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     adminGetConsumer: {
@@ -2561,15 +2636,22 @@ export interface operations {
         requestBody?: never;
         responses: {
             200: components["responses"]["ConsumerDetails"];
+            400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     adminDeleteConsumer: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。 */
+                Origin?: components["parameters"]["ConsoleWriteOrigin"];
+                /** @description 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。 */
+                "X-Lark-Gateway-Request"?: components["parameters"]["ConsoleWriteRequest"];
+            };
             path: {
                 appId: components["parameters"]["AppId"];
                 consumerId: components["parameters"]["ConsumerId"];
@@ -2585,15 +2667,22 @@ export interface operations {
                 };
                 content?: never;
             };
+            400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     adminUpdateConsumer: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。 */
+                Origin?: components["parameters"]["ConsoleWriteOrigin"];
+                /** @description 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。 */
+                "X-Lark-Gateway-Request"?: components["parameters"]["ConsoleWriteRequest"];
+            };
             path: {
                 appId: components["parameters"]["AppId"];
                 consumerId: components["parameters"]["ConsumerId"];
@@ -2625,9 +2714,10 @@ export interface operations {
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
             409: components["responses"]["GatewayConflict"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
-    adminRotateConsumerSecret: {
+    adminGetConsumerWebSocket: {
         parameters: {
             query?: never;
             header?: never;
@@ -2639,10 +2729,37 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            200: components["responses"]["RotatedConsumerSecret"];
+            200: components["responses"]["ConsumerWebSocketDetails"];
+            400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
+        };
+    };
+    adminRotateConsumerSecret: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。 */
+                Origin?: components["parameters"]["ConsoleWriteOrigin"];
+                /** @description 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。 */
+                "X-Lark-Gateway-Request"?: components["parameters"]["ConsoleWriteRequest"];
+            };
+            path: {
+                appId: components["parameters"]["AppId"];
+                consumerId: components["parameters"]["ConsumerId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["RotatedConsumerSecret"];
+            400: components["responses"]["GatewayBadRequest"];
+            401: components["responses"]["GatewayUnauthenticated"];
+            403: components["responses"]["GatewayForbidden"];
+            404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     adminListConsumerMembers: {
@@ -2669,12 +2786,18 @@ export interface operations {
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     adminAddConsumerMember: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。 */
+                Origin?: components["parameters"]["ConsoleWriteOrigin"];
+                /** @description 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。 */
+                "X-Lark-Gateway-Request"?: components["parameters"]["ConsoleWriteRequest"];
+            };
             path: {
                 appId: components["parameters"]["AppId"];
                 consumerId: components["parameters"]["ConsumerId"];
@@ -2707,12 +2830,18 @@ export interface operations {
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
             409: components["responses"]["MemberAlreadyExists"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     adminDeleteConsumerMember: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。 */
+                Origin?: components["parameters"]["ConsoleWriteOrigin"];
+                /** @description 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。 */
+                "X-Lark-Gateway-Request"?: components["parameters"]["ConsoleWriteRequest"];
+            };
             path: {
                 appId: components["parameters"]["AppId"];
                 consumerId: components["parameters"]["ConsumerId"];
@@ -2729,15 +2858,22 @@ export interface operations {
                 };
                 content?: never;
             };
+            400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
         };
     };
     adminUpdateConsumerMember: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。 */
+                Origin?: components["parameters"]["ConsoleWriteOrigin"];
+                /** @description 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。 */
+                "X-Lark-Gateway-Request"?: components["parameters"]["ConsoleWriteRequest"];
+            };
             path: {
                 appId: components["parameters"]["AppId"];
                 consumerId: components["parameters"]["ConsumerId"];
@@ -2769,69 +2905,6 @@ export interface operations {
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
-        };
-    };
-    adminListConsumerWebSockets: {
-        parameters: {
-            query?: {
-                /** @description 精确匹配飞书应用 App ID。 */
-                app_id?: components["schemas"]["AppId"];
-                /** @description 精确匹配消费者 UUID。 */
-                consumer_id?: components["schemas"]["ConsumerId"];
-                /** @description 按下游连接状态筛选。 */
-                state?: components["schemas"]["ConsumerWebSocketState"];
-                /**
-                 * @description 从 1 开始，可直接指定页码。超出结果范围时返回空 data 和当前 total。
-                 *     无效分页参数返回 HTTP 400。
-                 */
-                page?: components["parameters"]["Page"];
-                page_size?: components["parameters"]["PageSize"];
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description 消费者的下游 WebSocket 状态列表 */
-            200: {
-                headers: {
-                    "Cache-Control": components["headers"]["NoStore"];
-                    [name: string]: unknown;
-                };
-                content: {
-                    /**
-                     * @example {
-                     *       "data": [
-                     *         {
-                     *           "app_id": "cli_0123456789abcdef",
-                     *           "consumer_id": "63f7a076-c720-4735-a824-07dedc3b7c8f",
-                     *           "state": "connected",
-                     *           "connection": {
-                     *             "connection_id": "ws_example_001",
-                     *             "connected_at": "2026-12-19T08:00:00Z",
-                     *             "client_ip": "203.0.113.10",
-                     *             "user_agent": "botmux/3.81.0",
-                     *             "last_ping_at": "2026-12-19T08:05:00Z"
-                     *           }
-                     *         }
-                     *       ],
-                     *       "total": 1,
-                     *       "page": 1,
-                     *       "page_size": 50
-                     *     }
-                     */
-                    "application/json": {
-                        data: components["schemas"]["ConsumerWebSocketStatus"][];
-                        total: components["schemas"]["TotalCount"];
-                        page: components["schemas"]["Page"];
-                        page_size: components["schemas"]["PageSize"];
-                    };
-                };
-            };
-            400: components["responses"]["GatewayBadRequest"];
-            401: components["responses"]["GatewayUnauthenticated"];
-            403: components["responses"]["GatewayForbidden"];
             503: components["responses"]["GatewayUnavailable"];
         };
     };
@@ -2844,7 +2917,7 @@ export interface operations {
                 consumer_id?: components["parameters"]["AuditConsumerId"];
                 /** @description 筛选开始时间，含该时刻 */
                 from?: components["parameters"]["AuditFrom"];
-                /** @description 筛选结束时间，截止到该时刻之前 */
+                /** @description 筛选结束时间，截止到该时刻之前。同时提供起止时间时，结束时间须晚于开始时间。 */
                 to?: components["parameters"]["AuditTo"];
                 /**
                  * @description 从 1 开始，可直接指定页码。超出结果范围时返回空 data 和当前 total。
@@ -2883,7 +2956,7 @@ export interface operations {
                 consumer_id?: components["parameters"]["AuditConsumerId"];
                 /** @description 筛选开始时间，含该时刻 */
                 from?: components["parameters"]["AuditFrom"];
-                /** @description 筛选结束时间，截止到该时刻之前 */
+                /** @description 筛选结束时间，截止到该时刻之前。同时提供起止时间时，结束时间须晚于开始时间。 */
                 to?: components["parameters"]["AuditTo"];
                 /**
                  * @description 从 1 开始，可直接指定页码。超出结果范围时返回空 data 和当前 total。
@@ -2897,8 +2970,6 @@ export interface operations {
                 method?: string;
                 /** @description 网关权限表的路由模板 */
                 path_template?: string;
-                /** @description 网关鉴权结果 */
-                authorization?: components["schemas"]["OpenApiAuthorization"];
             };
             header?: never;
             path?: never;
@@ -2915,23 +2986,17 @@ export interface operations {
     };
     adminGetEventAudit: {
         parameters: {
-            query?: {
-                /** @description 精确匹配飞书 App ID。省略时查询所有应用。 */
-                app_id?: components["parameters"]["AuditAppId"];
-                /** @description 精确匹配消费者 UUID。 */
-                consumer_id?: components["parameters"]["AuditConsumerId"];
-                id?: components["parameters"]["AuditRecordId"];
-            };
+            query?: never;
             header?: never;
             path: {
-                eventId: string;
+                /** @description 飞书事件 ID，取自事件日志中的 event_id。 */
+                eventId: components["parameters"]["EventAuditPathId"];
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
             200: components["responses"]["EventAuditDetails"];
-            400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
@@ -2944,7 +3009,8 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                requestId: components["schemas"]["AuditId"];
+                /** @description 网关审计记录主键，取自审计列表中的 id。 */
+                requestId: components["parameters"]["RequestAuditPathId"];
             };
             cookie?: never;
         };
@@ -2980,8 +3046,8 @@ export const operationsById = {
   deleteConsumerMember: ["delete", "/lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/members/{userId}"],
   listEventAudit: ["get", "/lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/events"],
   listOpenApiAudit: ["get", "/lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/requests"],
-  getEventAudit: ["get", "/lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/events/detail"],
-  getOpenApiAudit: ["get", "/lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/requests/detail"],
+  getEventAudit: ["get", "/lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/events/{eventId}"],
+  getOpenApiAudit: ["get", "/lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/requests/{requestId}"],
   adminListUsers: ["get", "/lark-gateway/api/v1/admin/users"],
   adminGetUser: ["get", "/lark-gateway/api/v1/admin/users/{userId}"],
   adminListApps: ["get", "/lark-gateway/api/v1/admin/apps"],
@@ -2995,12 +3061,12 @@ export const operationsById = {
   adminGetConsumer: ["get", "/lark-gateway/api/v1/admin/apps/{appId}/consumers/{consumerId}"],
   adminUpdateConsumer: ["patch", "/lark-gateway/api/v1/admin/apps/{appId}/consumers/{consumerId}"],
   adminDeleteConsumer: ["delete", "/lark-gateway/api/v1/admin/apps/{appId}/consumers/{consumerId}"],
+  adminGetConsumerWebSocket: ["get", "/lark-gateway/api/v1/admin/apps/{appId}/consumers/{consumerId}/websockets"],
   adminRotateConsumerSecret: ["post", "/lark-gateway/api/v1/admin/apps/{appId}/consumers/{consumerId}/rotate-secret"],
   adminListConsumerMembers: ["get", "/lark-gateway/api/v1/admin/apps/{appId}/consumers/{consumerId}/members"],
   adminAddConsumerMember: ["post", "/lark-gateway/api/v1/admin/apps/{appId}/consumers/{consumerId}/members"],
   adminUpdateConsumerMember: ["patch", "/lark-gateway/api/v1/admin/apps/{appId}/consumers/{consumerId}/members/{userId}"],
   adminDeleteConsumerMember: ["delete", "/lark-gateway/api/v1/admin/apps/{appId}/consumers/{consumerId}/members/{userId}"],
-  adminListConsumerWebSockets: ["get", "/lark-gateway/api/v1/admin/websockets"],
   adminListEventAudit: ["get", "/lark-gateway/api/v1/admin/events"],
   adminListOpenApiAudit: ["get", "/lark-gateway/api/v1/admin/requests"],
   adminGetEventAudit: ["get", "/lark-gateway/api/v1/admin/events/{eventId}"],

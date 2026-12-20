@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/mail"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -51,11 +52,13 @@ func oidcVerifier(provider *oidc.Provider, config Config, client *http.Client) f
 	verifier := provider.VerifierContext(oidc.ClientContext(context.Background(), &verificationClient), &oidc.Config{ClientID: config.OIDCAudience})
 	type claims struct {
 		profileClaims
-		Type      string `json:"typ"`
-		NotBefore int64  `json:"nbf"`
-		ClientID  string `json:"client_id"`
-		TokenID   string `json:"jti"`
-		Nonce     string `json:"nonce"`
+		Type      string          `json:"typ"`
+		NotBefore int64           `json:"nbf"`
+		ClientID  string          `json:"client_id"`
+		TokenID   string          `json:"jti"`
+		Nonce     string          `json:"nonce"`
+		Scope     *string         `json:"scope"`
+		Scopes    json.RawMessage `json:"scp"`
 	}
 	return func(r *http.Request, profile bool) (identity, error) {
 		raw := bearer(r)
@@ -90,6 +93,9 @@ func oidcVerifier(provider *oidc.Provider, config Config, client *http.Client) f
 		if !isAccessToken || c.NotBefore > time.Now().Unix() {
 			return identity{}, errUnauthenticated
 		}
+		if !hasOpenIDScope(c.Scope, c.Scopes) {
+			return identity{}, errInsufficientScope
+		}
 		id := identity{token.Issuer, token.Subject, c.displayName(), c.Picture, c.Email, token.Expiry}
 		if profile {
 			info, err := provider.UserInfo(ctx, oauth2.StaticTokenSource(&oauth2.Token{AccessToken: raw, TokenType: "Bearer"}))
@@ -105,6 +111,18 @@ func oidcVerifier(provider *oidc.Provider, config Config, client *http.Client) f
 		}
 		return id, nil
 	}
+}
+
+func hasOpenIDScope(scope *string, scp json.RawMessage) bool {
+	if scope != nil {
+		return slices.Contains(strings.Split(*scope, " "), oidc.ScopeOpenID)
+	}
+	var scopes []string
+	if json.Unmarshal(scp, &scopes) == nil {
+		return slices.Contains(scopes, oidc.ScopeOpenID)
+	}
+	var spaceSeparated string
+	return json.Unmarshal(scp, &spaceSeparated) == nil && slices.Contains(strings.Split(spaceSeparated, " "), oidc.ScopeOpenID)
 }
 
 func (s *Server) isAdmin(issuer, subject string) bool {

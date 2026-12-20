@@ -1,7 +1,6 @@
 import { matchPath } from "react-router-dom"
 
-export type ConsoleTab =
-  "apps" | "consumers" | "websockets" | "events" | "requests" | "users"
+export type ConsoleTab = "apps" | "consumers" | "events" | "requests" | "users"
 
 export type ConsoleRoute = {
   admin: boolean
@@ -23,7 +22,7 @@ export function consolePath({
   const base = admin ? "/admin" : ""
   const detail = auditDetail ? "/detail" : ""
   if (admin && auditDetail) return base + "/" + tab + detail
-  if (!appId || tab === "users" || tab === "websockets") return base + "/" + tab
+  if (!appId || tab === "users") return base + "/" + tab
   const app = base + "/apps/" + encodeURIComponent(appId)
   if (tab === "apps") return app
   const consumers = app + "/consumers"
@@ -47,9 +46,7 @@ export function matchConsoleRoute(pathname: string): ConsoleRoute | undefined {
     if (match("/" + tab)) return { admin, tab }
   }
   if (admin) {
-    for (const tab of ["websockets", "users"] as const) {
-      if (match("/" + tab)) return { admin, tab }
-    }
+    if (match("/users")) return { admin, tab: "users" }
     const appId = match("/apps/:appId/consumers/new")?.appId
     if (appId && appIDPattern.test(appId))
       return { admin, tab: "consumers", appId, createConsumer: true }

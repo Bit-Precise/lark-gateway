@@ -32,10 +32,17 @@ func TestConsumerRequestAuditPath(t *testing.T) {
 		recordID := newID()
 		records[id] = recordID
 		_, err := g.db.ExecContext(t.Context(), "INSERT INTO request_audit(id,ts,app_uuid,consumer_id,data) VALUES($1,$2,$3,$4,$5)",
-			recordID, time.Now().UnixNano(), a.ID, nullString(id), jsonText(map[string]string{"id": recordID, "request_id": feishuID, "consumer_id": id}))
+			recordID, time.Now().UnixNano(), a.ID, nullString(id), jsonText(map[string]any{
+				"id": recordID, "request_id": feishuID, "consumer_id": id, "authorization": "allowed", "duration_ms": 46,
+			}))
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+	legacyID := newID()
+	if _, err := g.db.ExecContext(t.Context(), "INSERT INTO request_audit(id,ts,app_uuid,consumer_id,data) VALUES($1,$2,$3,$4,$5)",
+		legacyID, time.Now().UnixNano(), a.ID, first, jsonText(map[string]string{"id": legacyID, "status": "rejected", "authorization": "unauthenticated", "reason_code": "token_inactive"})); err != nil {
+		t.Fatal(err)
 	}
 
 	path := consumerPath + "/requests"
@@ -43,12 +50,27 @@ func TestConsumerRequestAuditPath(t *testing.T) {
 		t.Helper()
 		result := call(t, g, "GET", path, token, "", 200)
 		rows := result["data"].([]any)
-		if result["total"] != float64(1) || len(rows) != 1 || rows[0].(map[string]any)["consumer_id"] != first {
+		if result["total"] != float64(1) || len(rows) != 1 {
 			t.Fatalf("expected one record for %s, got %v", first, result)
+		}
+		row := rows[0].(map[string]any)
+		if row["id"] != records[first] || row["consumer_id"] != first || row["authorization"] != nil {
+			t.Fatalf("unexpected request audit row: %v", row)
+		}
+		if row["duration"] != float64(46) || row["duration_ms"] != nil {
+			t.Fatalf("unexpected request audit duration: %v", row)
 		}
 	}
 	assertOnlyFirst(path+"?page=1&page_size=1", "maintainer")
 	assertOnlyFirst(path+"?"+byFeishuID, "maintainer")
+	assertOnlyFirst(path+"?from=1699-12-31t23:59:59z&to=9999-12-31t23:59:59z", "maintainer")
+	for _, filter := range []string{"to=1600-01-01T00:00:00Z", "from=3000-01-01T00:00:00Z"} {
+		if got := call(t, g, "GET", path+"?"+filter, "maintainer", "", 200); got["total"] != float64(0) {
+			t.Fatal("out-of-range filter matched stored rows", got)
+		}
+	}
+	call(t, g, "GET", path+"?from=", "maintainer", "", 400)
+	call(t, g, "GET", path+"?from=2026-01-01T00:00:00Z&to=0001-01-01T00:00:00Z", "maintainer", "", 400)
 	assertOnlyFirst(path+"?consumer_id="+second, "developer")
 	assertOnlyFirst(appPath+"/consumers/"+strings.ToUpper(first)+"/requests", "developer")
 	call(t, g, "GET", path, "", "", 401)
@@ -59,28 +81,34 @@ func TestConsumerRequestAuditPath(t *testing.T) {
 	call(t, g, "GET", appPath+"/requests", "maintainer", "", 404)
 	assertOnlyFirst(api+"/admin/requests?app_id="+testApp+"&consumer_id="+first, "admin")
 
-	detail := path + "/detail?" + byFeishuID + "&id=" + records[first]
+	detail := path + "/" + records[first]
 	got := call(t, g, "GET", detail, "developer", "", 200)
-	if got["id"] != records[first] || got["request_id"] != feishuID || got["consumer_id"] != first {
+	if got["id"] != records[first] || got["request_id"] != feishuID || got["consumer_id"] != first || got["authorization"] != nil {
 		t.Fatal("unexpected detail", got)
 	}
-	call(t, g, "GET", path+"/detail?"+byFeishuID, "developer", "", 200)
-	call(t, g, "GET", detail+"&page=invalid", "developer", "", 200)
-	call(t, g, "GET", path+"/detail?id="+records[first]+"&request_id=different", "developer", "", 404)
+	withQuery := call(t, g, "GET", detail+"?id="+records[second]+"&request_id=different&page=invalid", "developer", "", 200)
+	if withQuery["id"] != records[first] {
+		t.Fatal("query parameters changed the consumer request detail", withQuery)
+	}
 	call(t, g, "GET", detail, "", "", 401)
 	call(t, g, "GET", detail, "admin", "", 403)
-	call(t, g, "GET", path+"/detail", "maintainer", "", 400)
-	call(t, g, "GET", path+"/detail?id=invalid", "maintainer", "", 400)
-	call(t, g, "GET", path+"/detail?id="+records[second], "maintainer", "", 404)
-	call(t, g, "GET", path+"/detail?id="+records[""], "maintainer", "", 404)
+	call(t, g, "GET", path+"/detail?id="+records[first], "maintainer", "", 400)
+	call(t, g, "GET", path+"/"+url.PathEscape(feishuID), "maintainer", "", 400)
+	call(t, g, "GET", path+"/"+records[second], "maintainer", "", 404)
+	call(t, g, "GET", path+"/"+records[""], "maintainer", "", 404)
+	call(t, g, "GET", path+"/"+legacyID, "maintainer", "", 404)
 	adminDetail := api + "/admin/requests/"
 	call(t, g, "GET", adminDetail+records[first], "maintainer", "", 403)
 	call(t, g, "GET", adminDetail+url.PathEscape(feishuID), "admin", "", 400)
 	call(t, g, "GET", adminDetail+newID(), "admin", "", 404)
+	call(t, g, "GET", adminDetail+legacyID, "admin", "", 404)
 	for consumer, id := range records {
 		got = call(t, g, "GET", adminDetail+strings.ToUpper(id), "admin", "", 200)
-		if got["id"] != id || got["request_id"] != feishuID || got["consumer_id"] != consumer {
+		if got["id"] != id || got["request_id"] != feishuID || got["consumer_id"] != consumer || got["authorization"] != nil {
 			t.Fatal("administrator detail did not use the audit primary key", got)
+		}
+		if got["duration"] != float64(46) || got["duration_ms"] != nil {
+			t.Fatal("administrator detail did not expose the historical duration", got)
 		}
 	}
 	got = call(t, g, "GET", adminDetail+records[first]+"?id="+records[second]+"&request_id=different", "admin", "", 200)
@@ -117,6 +145,15 @@ func TestAuditReadsExistingRecordsWithoutRewriting(t *testing.T) {
 		if tc.upstreamID != "" {
 			payload[tc.upstreamField] = tc.upstreamID
 		}
+		if tc.path == "/requests" {
+			payload["authorization"] = "allowed"
+			payload["status"] = "completed"
+			if tc.upstreamID == "" {
+				payload["authorization"] = "denied"
+				payload["status"] = "rejected"
+				payload["reason_code"] = "scope_denied"
+			}
+		}
 		if _, err := g.db.ExecContext(t.Context(), "INSERT INTO "+tc.table+"(id,ts,app_uuid,data) VALUES($1,$2,$3,$4)",
 			id, time.Now().UnixNano(), a.ID, jsonText(payload)); err != nil {
 			t.Fatal(err)
@@ -130,11 +167,14 @@ func TestAuditReadsExistingRecordsWithoutRewriting(t *testing.T) {
 		if tc.path == "/events" {
 			got = got["deliveries"].([]any)[0].(map[string]any)["steps"].([]any)[0].(map[string]any)
 		}
-		if got["id"] != id || got["audit_id"] != nil || got["upstream_request_id"] != nil {
+		if got["id"] != id || got["audit_id"] != nil || got["upstream_request_id"] != nil || got["authorization"] != nil {
 			t.Fatal(got)
 		}
 		if tc.upstreamID == "" && detail[tc.field] != nil || tc.upstreamID != "" && detail[tc.field] != tc.upstreamID {
 			t.Fatal("unexpected Feishu identifier", detail)
+		}
+		if tc.path == "/requests" && tc.upstreamID == "" && (got["status"] != "rejected" || got["reason_code"] != "scope_denied") {
+			t.Fatal("historical authorization denial lost its outcome", got)
 		}
 		var unchanged bool
 		if err := g.db.QueryRowContext(t.Context(), "SELECT data=$1 FROM "+tc.table+" WHERE id=$2", jsonText(payload), id).Scan(&unchanged); err != nil || !unchanged {

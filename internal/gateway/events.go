@@ -157,7 +157,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 	if eventID == "" {
 		eventID = stringField(envelope, "uuid")
 	}
-	rule, supported := eventScopeRules[kind]
+	rule := eventScopeRules[kind]
 	audit := auditEvent{c.owner.a, newID(), kind, eventID, f.get("message_id"), f.get("trace_id")}
 	d := &delivery{event: audit, frame: f, deadline: group.first.Add(ackWindow - 70*time.Millisecond), delivered: make(chan struct{})}
 	if !time.Now().Before(d.deadline) {
@@ -195,7 +195,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 		if !subscribed(consumer, kind) {
 			continue
 		}
-		if supported && consumer.AllowResponse {
+		if rule.Excluded == "" && consumer.AllowResponse {
 			registeredResponder = true
 		}
 		down := c.owner.clients[consumer.ID]
@@ -204,7 +204,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 			reason = "consumer_disabled"
 		} else if down == nil || down.ctx.Err() != nil {
 			reason = "consumer_offline"
-		} else if !supported {
+		} else if rule.Excluded != "" {
 			reason = "unsupported_event_type"
 		} else if !eventAllowed(consumer, rule, event, c.owner.botID) {
 			reason = "scope_denied"
@@ -350,10 +350,6 @@ func (c *upstreamConnection) reply(u *upstreams, down *downstream, f frame, wire
 		if other == down {
 			continue
 		}
-		if len(result.Headers) != 0 || (len(result.Data) != 0 && !replyDataAllowed(d.event.eventType, other.consumer.Scopes, result.Data)) {
-			u.s.queueEvent(d.event, other.consumer.ID, auditDownTX, "skipped", "scope_denied", "", result.Code)
-			continue
-		}
 		complete := func(err error) {
 			state := auditTransmitted
 			if err != nil {
@@ -375,39 +371,6 @@ func matchesResponseFrame(a, b frame) bool {
 	}
 	for _, h := range a.headers {
 		if b.get(h.key) != h.value {
-			return false
-		}
-	}
-	return true
-}
-
-func replyDataAllowed(event string, scopes []string, raw []byte) bool {
-	var obj map[string]json.RawMessage
-	if decodeJSON(raw, &obj) != nil || obj == nil || !fieldsAllowed(scopes, raw) {
-		return false
-	}
-	for key, field := range obj {
-		var nested map[string]json.RawMessage
-		if decodeJSON(field, &nested) != nil || nested == nil {
-			return false
-		}
-		switch {
-		case key == "toast" && event == cardActionCallback:
-			for name := range nested {
-				if !amongst(name, "type", "content", "i18n") {
-					return false
-				}
-			}
-		case key == "card" && amongst(event, "card.action.trigger", "url.preview.get"):
-			var kind string
-			var data map[string]json.RawMessage
-			if len(nested) != 2 || decodeJSON(nested["type"], &kind) != nil || !amongst(kind, "raw", "template") || decodeJSON(nested["data"], &data) != nil || data == nil {
-				return false
-			}
-		case key == "inline" && event == urlPreviewCallback:
-			// The inline preview follows the documented JSON object structure;
-			// field authorization above covers its nested data as well.
-		default:
 			return false
 		}
 	}

@@ -82,15 +82,15 @@ python3 scripts/import-sqlite.py /path/to/gateway-backup.db
 3. 将飞书 App ID、消费者的 App Secret 和网关域名配置为 botmux 的 `larkAppId`、`larkAppSecret` 和 `openApiBaseUrl`。同一进程中并用多个消费者时，为每个身份配置独立的 SDK token 缓存。
 4. 使用原始 WebSocket 客户端读取其他消费者的回包副本时，先按 pbbp2 的 `biz_rt` 和响应体识别回包。
 
-网关按 HTTP 方法、路径模板和消费者 scopes 授权，再携带真实应用的 tenant token 流式转发原始请求与响应。权限表优先采用飞书官方 CLI 目录声明的身份和操作 scopes，其余路由由飞书公开文档补充。`scopes` 满足任意一项即可，声明了 `requiredScopes` 的接口须同时满足该列表中的全部权限。字段权限取自飞书文档和 CLI 字段注解，由网关依据真实应用和消费者的 scopes 检查。凭据和应用授权接口使用网关自己的规则，仅支持用户身份的业务路由返回 403。[路由权限表](internal/gateway/feishu_permissions.json) · [飞书 CLI 目录](https://github.com/larksuite/cli/tree/ed1250820a5838b150a94488a8ecde50a0bdf009/internal/registry/catalog)
+网关按 HTTP 方法、路径模板和消费者 scopes 授权，再携带真实应用的 tenant token 流式转发原始请求与响应。权限表优先采用飞书官方 CLI 目录声明的身份和操作 scopes，其余路由由飞书公开文档补充。`scopes` 满足任意一项即可，声明了 `requiredScopes` 的接口须同时满足该列表中的全部权限。字段权限取自飞书文档和 CLI 字段注解，由网关依据真实应用和消费者的 scopes 检查。资料未明确规定权限的业务请求在消费者凭据认证后透传，由飞书执行原生权限校验。凭据和应用授权接口由网关保留，仅支持用户身份的业务路由返回 403。[路由权限表](internal/gateway/feishu_permissions.json) · [飞书 CLI 目录](https://github.com/larksuite/cli/tree/ed1250820a5838b150a94488a8ecde50a0bdf009/internal/registry/catalog)
 
 本次同步后，`/open-apis/drive/v1/user/{subscription,remove_subscription,subscription_status}` 对应的消费者 scope 为 `docs:document.comment:read`。读取单封或批量读取邮件时，同时需要 `mail:user_mailbox.message:readonly` 以及邮件主题、地址和正文的读取权限。
 
-WebSocket 按事件类型、消费者订阅和会话范围授权投递。网关按消费者 scopes 省略无权读取的字段，全字段获授权时按原帧转发。生成器读取飞书 CLI 的 `event list --json` 快照，核对事件类型、应用身份和回调类型，并补充公开文档未收录的事件。已有公开文档的事件使用原始帧的订阅 scope 和字段权限，另有画板更新和任务变更等由 CLI 目录补充的事件。仅支持用户身份的订阅会被排除。按资源订阅的事件仍需按飞书要求完成资源订阅。[网关事件权限表](internal/gateway/feishu_events.json) · [飞书 CLI 事件目录](https://github.com/larksuite/cli/blob/ed1250820a5838b150a94488a8ecde50a0bdf009/cmd/event/testdata/golden/list_json.golden)
+WebSocket 按消费者订阅的事件类型和 scopes 授权投递。网关按消费者 scopes 省略无权读取的字段，全字段获授权时按原帧转发。生成器读取飞书 CLI 的 `event list --json` 快照，核对事件类型、应用身份和回调类型，并补充公开文档未收录的事件。已有公开文档的事件使用原始帧的订阅 scope 和字段权限，另有画板更新和任务变更等由 CLI 目录补充的事件。仅支持用户身份的订阅会被排除。按资源订阅的事件仍需按飞书要求完成资源订阅。[网关事件权限表](internal/gateway/feishu_events.json) · [飞书 CLI 事件目录](https://github.com/larksuite/cli/blob/ed1250820a5838b150a94488a8ecde50a0bdf009/cmd/event/testdata/golden/list_json.golden)
 
 运行 `python3 scripts/build-feishu-permissions.py --cache /tmp/lark-gateway-feishu-docs` 更新两份权限表。脚本从 `CLI_REVISION` 指定的提交读取 manifest，校验各服务文件的 SHA-256。生成结果保留官方来源及排除原因。应用内嵌该快照，部署后使用随构建发布的规则。
 
-事件目录 [feishu_events.json](internal/gateway/feishu_events.json) 的 `field_paths` 来自官方文档中的事件 JSON 示例。例如 `$.event.message.mentions[].id.user_id` 指向每个被提及成员的用户 ID，配置值引用同一事件的 `fields` scope。网关优先匹配完整路径，再按事件目录中的字段名匹配示例未覆盖的字段。网关补充的通用保护规则记录在 [feishu_event_fields.json](internal/gateway/feishu_event_fields.json) 的 `fallback_fields`。
+事件目录的 `field_paths` 来自该事件的官方字段权限说明及 JSON 示例。例如 `$.event.message.mentions[].id.user_id` 指向每个被提及成员的用户 ID，规则要求 `contact:user.employee_id:readonly`。缺少明确字段权限说明时，字段原样投递。飞书返回但目录未收录的事件仍可供消费者订阅。[事件权限表](internal/gateway/feishu_events.json)
 
 更新权限时，按目录里的 `source` 对照飞书事件文档检查字段位置、数组层级和 scope，再核对官方 `lark-cli` 目录中的事件类型、订阅身份和 OpenAPI 路由。审阅生成的差异后运行 Go 测试，分别验证有字段权限时的原帧转发、缺字段权限时的裁剪和缺订阅权限时的拒绝。
 

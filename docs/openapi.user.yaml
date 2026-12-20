@@ -20,8 +20,8 @@ x-rbac:
     使用 UserInfo 时，响应的 sub 必须与
     已认证用户的 sub 一致。发行方未提供的资料字段省略。
     管理 API 接受签发给网关的用户 JWT access token。浏览器通过同源会话 Cookie 使用管理 API，
-    会话写请求需带 X-Lark-Gateway-Request: console。网关校验 access token 的签名、issuer、
-    audience、有效期和用户 subject。
+    会话写请求需带同源 Origin 和 X-Lark-Gateway-Request: console。
+    网关校验 access token 的签名、issuer、audience、有效期和用户 subject，并要求 openid scope。
     全局 admin 由部署配置中的 issuer 和 subject 指定。
     控制台默认使用普通用户权限。管理请求携带 X-Lark-Gateway-Mode: user 时，网关按成员权限处理，
     全局管理接口此时返回 403。/me 始终返回账号的真实全局 admin 标记，以便决定是否显示切换入口。
@@ -82,7 +82,7 @@ x-audit:
     普通用户使用 /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/events 或 /requests
     查询指定消费者的审计。调用方须是该消费者的当前成员。路径中的应用与消费者组合不存在时返回 HTTP 404。
     全局 admin 通过 /lark-gateway/api/v1/admin/events 和 /lark-gateway/api/v1/admin/requests
-    跨应用查询审计，包括未归属消费者的记录。可用 query 参数 app_id 和 consumer_id 筛选。
+    跨应用查询审计。可用 query 参数 app_id 和 consumer_id 筛选。事件审计包括未归属消费者的记录。
     两组接口均可按时间筛选。软删除后仍可按原有标识查询历史记录，普通用户查询仍须具备消费者成员身份。
     使用从 1 开始的 page 和 page_size 分页。客户端可直接请求任意有效页码，
     例如 page=3&page_size=20。每次查询先按当前权限和筛选条件计算 total，再取该页数据。
@@ -92,17 +92,17 @@ x-audit:
     每次飞书投递都有独立的 delivery_id，同一次投递的各环节共用该 ID。
     event_id 来自飞书事件 2.0 的 header.event_id 或事件 1.0 的 uuid。
     request_id 来自飞书响应的 X-Tt-Logid，缺失时读取飞书的 X-Request-Id。
-    飞书未提供标识时省略相应字段，例如网关在转发前拒绝的请求。
-    全局管理员通过路径中的网关审计记录 id 获取请求详情。普通用户详情可同时提供飞书标识和网关 id，两个标识须匹配同一记录。
+    飞书未提供标识时省略相应字段，例如通过凭据认证后被网关拒绝的请求。
+    请求详情使用路径中的网关审计记录 id。事件详情使用路径中的飞书 event_id。
     事件审计按应用和飞书 event_id 聚合。详情按 delivery_id 展示每次投递的时间线。
     网关接收时按投递保存分片组装后的原始事件 JSON。原文与审计记录同时到期。
     全局管理员可在事件详情查看已保存的原文。普通用户只能查看曾完整投递给所属消费者、且按当前策略允许的原文。
-    管理端遇到跨应用的同名 event_id 时，可用 app_id 消除歧义。普通用户请求审计遇到重复的飞书 request_id 时可用 id 定位记录。
-    记录客户端 IP、User-Agent、鉴权结论、匹配的路由、上下游 HTTP 状态及耗时。
+    管理员查询事件详情时，同一 event_id 匹配多个应用则返回 HTTP 409。
+    请求日志从消费者凭据认证通过后开始记录，覆盖路由或权限拒绝、已转发的请求及上游故障。
+    记录客户端 IP、User-Agent、匹配的路由、处理状态、原因码、上下游 HTTP 状态及耗时。
     默认使用请求的直接对端 IP。仅当直接对端是部署侧配置的受信代理时，才使用转发头，
     从右向左跳过受信代理以确定客户端 IP。转发头缺失或无效时使用直接对端 IP。
-    请求未提供 User-Agent 时记录 null。鉴权失败时，能确认消费者归属的记录可由其成员查询。
-    未归属消费者的请求记录可由全局 admin 查询。无法确认应用归属的请求仅保留在网关内部审计中。
+    请求未提供 User-Agent 时记录 null。凭据缺失或无效的请求不写入请求日志。
     HTTP 200 表示收到上游 HTTP 响应，飞书业务码仍在原样透传的响应正文中。
     OpenAPI 请求审计仅保存上述 HTTP 元数据。
 paths:
@@ -241,6 +241,10 @@ paths:
                 is_global_admin: false
         '401':
           $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
   /lark-gateway/api/v1/apps:
     get:
       tags:
@@ -266,6 +270,8 @@ paths:
           $ref: '#/components/responses/GatewayUnauthenticated'
         '403':
           $ref: '#/components/responses/GatewayForbidden'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
   /lark-gateway/api/v1/apps/{appId}:
     parameters:
     - $ref: '#/components/parameters/AppId'
@@ -282,12 +288,16 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/AppDetails'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
         '401':
           $ref: '#/components/responses/GatewayUnauthenticated'
         '403':
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
   /lark-gateway/api/v1/apps/{appId}/options:
     get:
       tags:
@@ -311,6 +321,8 @@ paths:
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
   /lark-gateway/api/v1/apps/{appId}/consumers:
     parameters:
     - $ref: '#/components/parameters/AppId'
@@ -340,6 +352,8 @@ paths:
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
   /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}:
     parameters:
     - $ref: '#/components/parameters/AppId'
@@ -357,12 +371,16 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/ConsumerDetails'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
         '401':
           $ref: '#/components/responses/GatewayUnauthenticated'
         '403':
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
     patch:
       tags:
       - Apps
@@ -379,6 +397,9 @@ paths:
       - userOidc:
         - openid
       x-rbac: consumerMember
+      parameters:
+      - $ref: '#/components/parameters/ConsoleWriteOrigin'
+      - $ref: '#/components/parameters/ConsoleWriteRequest'
       requestBody:
         required: true
         content:
@@ -404,6 +425,8 @@ paths:
           $ref: '#/components/responses/GatewayNotFound'
         '409':
           $ref: '#/components/responses/GatewayConflict'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
     delete:
       tags:
       - Apps
@@ -416,15 +439,22 @@ paths:
       - userOidc:
         - openid
       x-rbac: consumerMember
+      parameters:
+      - $ref: '#/components/parameters/ConsoleWriteOrigin'
+      - $ref: '#/components/parameters/ConsoleWriteRequest'
       responses:
         '204':
           description: 消费者已软删除，其凭据和连接均已撤销
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
         '401':
           $ref: '#/components/responses/GatewayUnauthenticated'
         '403':
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
   /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/websockets:
     parameters:
     - $ref: '#/components/parameters/AppId'
@@ -445,6 +475,8 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/ConsumerWebSocketDetails'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
         '401':
           $ref: '#/components/responses/GatewayUnauthenticated'
         '403':
@@ -469,15 +501,22 @@ paths:
       - userOidc:
         - openid
       x-rbac: consumerMember
+      parameters:
+      - $ref: '#/components/parameters/ConsoleWriteOrigin'
+      - $ref: '#/components/parameters/ConsoleWriteRequest'
       responses:
         '200':
           $ref: '#/components/responses/RotatedConsumerSecret'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
         '401':
           $ref: '#/components/responses/GatewayUnauthenticated'
         '403':
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
   /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/members:
     parameters:
     - $ref: '#/components/parameters/AppId'
@@ -506,6 +545,8 @@ paths:
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
     post:
       tags:
       - Apps
@@ -518,6 +559,9 @@ paths:
       - userOidc:
         - openid
       x-rbac: consumerMaintainer
+      parameters:
+      - $ref: '#/components/parameters/ConsoleWriteOrigin'
+      - $ref: '#/components/parameters/ConsoleWriteRequest'
       requestBody:
         required: true
         content:
@@ -544,6 +588,8 @@ paths:
           $ref: '#/components/responses/GatewayNotFound'
         '409':
           $ref: '#/components/responses/MemberAlreadyExists'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
   /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/members/{userId}:
     parameters:
     - $ref: '#/components/parameters/AppId'
@@ -559,6 +605,9 @@ paths:
       - userOidc:
         - openid
       x-rbac: consumerMaintainer
+      parameters:
+      - $ref: '#/components/parameters/ConsoleWriteOrigin'
+      - $ref: '#/components/parameters/ConsoleWriteRequest'
       requestBody:
         required: true
         content:
@@ -582,6 +631,8 @@ paths:
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
     delete:
       tags:
       - Apps
@@ -594,15 +645,22 @@ paths:
       - userOidc:
         - openid
       x-rbac: consumerMaintainer
+      parameters:
+      - $ref: '#/components/parameters/ConsoleWriteOrigin'
+      - $ref: '#/components/parameters/ConsoleWriteRequest'
       responses:
         '204':
           description: 成员关系已软删除
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
         '401':
           $ref: '#/components/responses/GatewayUnauthenticated'
         '403':
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
   /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/events:
     parameters:
     - $ref: '#/components/parameters/AppId'
@@ -664,7 +722,7 @@ paths:
       summary: 查询消费者的 OpenAPI 代理请求审计
       description: |
         返回已确认归属该消费者的请求，按请求开始时间和请求 ID 倒序排列。
-        包括已归属的认证失败、授权拒绝、已转发请求及上游故障，可按 request_id 定位。
+        包括凭据认证通过后因路由或权限被拒绝的请求、已转发请求及上游故障。可按飞书 request_id 筛选。
         app_id 和 consumer_id 来自网关核实的身份绑定。
         进行中的记录可以在请求结束后更新。重启后无法确认的调用标记为 unknown。
       security:
@@ -689,11 +747,6 @@ paths:
         schema:
           type: string
           example: /open-apis/im/v1/messages
-      - name: authorization
-        in: query
-        description: 网关鉴权结果
-        schema:
-          $ref: '#/components/schemas/OpenApiAuthorization'
       responses:
         '200':
           $ref: '#/components/responses/OpenApiAuditList'
@@ -707,7 +760,7 @@ paths:
           $ref: '#/components/responses/GatewayNotFound'
         '503':
           $ref: '#/components/responses/GatewayUnavailable'
-  /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/events/detail:
+  /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/events/{eventId}:
     parameters:
     - $ref: '#/components/parameters/AppId'
     - $ref: '#/components/parameters/ConsumerId'
@@ -717,17 +770,16 @@ paths:
       operationId: getEventAudit
       summary: 获取消费者的事件处理时间线
       description: |
-        查询至少包含飞书 event_id 或该消费者可见的审计记录 id。
-        返回该消费者的处理环节，以及它可见的投递对应的网关接收和网关自行回包记录。
-        每次投递按时间升序展示，其他消费者的记录由管理员查询。
-        消费者曾完整收到该次投递，且当前策略允许接收全部字段时，详情包含已保存的原始事件 JSON。
+        通过事件审计列表中的飞书 event_id 查询。
+        按投递返回该消费者的处理环节，以及对应的网关接收和网关自行回包记录。各环节按时间升序排列。
+        消费者曾完整收到该次投递且当前策略允许读取全部字段时，已保存的原始事件 JSON 随对应投递返回。
+        调用方须是该消费者的当前成员。查不到该消费者可见的记录时返回 HTTP 404。
       security:
       - userOidc:
         - openid
       x-rbac: consumerAudit
       parameters:
-      - $ref: '#/components/parameters/FeishuEventId'
-      - $ref: '#/components/parameters/AuditRecordId'
+      - $ref: '#/components/parameters/EventAuditPathId'
       responses:
         '200':
           $ref: '#/components/responses/EventAuditDetails'
@@ -741,7 +793,7 @@ paths:
           $ref: '#/components/responses/GatewayNotFound'
         '503':
           $ref: '#/components/responses/GatewayUnavailable'
-  /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/requests/detail:
+  /lark-gateway/api/v1/apps/{appId}/consumers/{consumerId}/requests/{requestId}:
     parameters:
     - $ref: '#/components/parameters/AppId'
     - $ref: '#/components/parameters/ConsumerId'
@@ -750,14 +802,16 @@ paths:
       - Apps
       operationId: getOpenApiAudit
       summary: 获取消费者的 OpenAPI 请求审计详情
-      description: 查询至少包含飞书 ID 或网关 id。记录不存在或归属其他消费者时返回 404。
+      description: |
+        requestId 使用请求审计列表返回的网关主键 id。凭据认证通过后被网关拒绝的请求也可通过此 ID 查询。
+        飞书提供的请求 ID 保存在响应的 request_id 字段。
+        调用方须是该消费者的当前成员。查不到归属该消费者的记录时返回 HTTP 404。
       security:
       - userOidc:
         - openid
       x-rbac: consumerAudit
       parameters:
-      - $ref: '#/components/parameters/FeishuRequestId'
-      - $ref: '#/components/parameters/AuditRecordId'
+      - $ref: '#/components/parameters/RequestAuditPathId'
       responses:
         '200':
           $ref: '#/components/responses/OpenApiAuditDetails'
@@ -769,8 +823,6 @@ paths:
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
-        '409':
-          $ref: '#/components/responses/AmbiguousAuditId'
         '503':
           $ref: '#/components/responses/GatewayUnavailable'
 components:
@@ -781,17 +833,12 @@ components:
       description: |
         部署时替换成实际 OIDC discovery 地址。客户端在 Authorization 发送面向网关的
         用户 access token。控制台通过同源 HttpOnly 会话 Cookie 访问。
+        access token 须在 scope 或 scp 声明中包含 openid。
         登录时请求 openid profile email，以获取当前用户资料。
         角色以网关配置及当前成员记录为准。
   responses:
     GatewayUnavailable:
       description: 上游未就绪或服务暂时不可用
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/GatewayError'
-    AmbiguousAuditId:
-      description: 飞书事件 ID 跨应用重复时可指定 app_id，飞书请求 ID 重复时可指定 id
       content:
         application/json:
           schema:
@@ -803,7 +850,7 @@ components:
           schema:
             $ref: '#/components/schemas/GatewayError'
     GatewayForbidden:
-      description: 调用方缺少该操作所需权限，或消费者已停用
+      description: 调用方缺少所需 scope、角色或成员权限，或消费者已停用
       content:
         application/json:
           schema:
@@ -868,11 +915,10 @@ components:
               user_agent: botmux/3.81.0
               method: POST
               path_template: /open-apis/im/v1/messages
-              authorization: allowed
               status: completed
               http_status: 200
               upstream_http_status: 200
-              duration_ms: 46
+              duration: 46
     EventAuditList:
       description: 聚合后的事件记录
       content:
@@ -1069,8 +1115,8 @@ components:
     ConsumerOptions:
       description: |
         从飞书应用信息或租户授权状态读取应用身份权限。飞书权限列表暂不可用时 scopes 为 null。
-        事件候选项仅含网关支持的类型。飞书应用信息或已发布版本未提供事件或回调列表时，
-        对缺失的类别使用网关支持的类型作为候选。
+        优先使用飞书应用信息或已发布版本中的事件和回调列表，排除明确要求其他订阅身份的类型。
+        飞书未提供某一类别时，使用文档和 CLI 目录中的对应类型作为候选。
         该接口提供候选项，消费者配置 API 仍接受已有的 scopes 和 event_types。
       headers:
         Cache-Control:
@@ -1165,7 +1211,6 @@ components:
       - client_ip
       - user_agent
       - method
-      - authorization
       - status
       properties:
         id:
@@ -1190,8 +1235,6 @@ components:
           type: string
           description: 命中权限规则时记录路径模板。未匹配的请求省略。
           example: /open-apis/im/v1/messages/{messageId}/reply
-        authorization:
-          $ref: '#/components/schemas/OpenApiAuthorization'
         status:
           type: string
           enum:
@@ -1201,8 +1244,8 @@ components:
           - failed
           - unknown
           description: |
-            网关处理进度及结果。pending 表示请求仍在处理，rejected 表示网关认证或授权未通过，
-            failed 表示授权后处理或透传失败，unknown 表示网关无法确认结果，例如处理时重启。
+            网关处理进度及结果。pending 表示请求仍在处理，rejected 表示凭据认证通过后被网关拒绝，
+            failed 表示处理或透传失败，unknown 表示网关无法确认结果，例如处理时重启。
             completed 表示 HTTP 透传完成，飞书返回的 HTTP 状态见 upstream_http_status。
         http_status:
           type: integer
@@ -1214,22 +1257,13 @@ components:
           minimum: 100
           maximum: 599
           description: 飞书返回的 HTTP 状态。未收到上游响应时省略。
-        duration_ms:
+        duration:
           type: integer
           minimum: 0
-          description: 从网关接收请求到该次请求结束的耗时。
+          description: 从网关接收请求到该次请求结束的耗时，单位为毫秒。
         reason_code:
           type: string
           description: 由网关生成的原因码，例如 route_denied、scope_denied 或 upstream_timeout。
-    OpenApiAuthorization:
-      type: string
-      enum:
-      - unauthenticated
-      - denied
-      - allowed
-      description: |
-        网关对原始代理请求的鉴权结果。unauthenticated 表示未通过消费者身份认证，
-        denied 表示身份已确认但未通过网关授权，allowed 表示网关授权通过。
     UserAgent:
       type:
       - string
@@ -1401,7 +1435,7 @@ components:
       properties:
         id:
           $ref: '#/components/schemas/AuditId'
-          description: 该事件的一条匹配记录的 ID。event_id 缺失时可用于打开详情。
+          description: 该事件的一条匹配记录的 ID。
         app_id:
           $ref: '#/components/schemas/AppId'
         event_id:
@@ -1609,15 +1643,6 @@ components:
           default: false
         scopes:
           $ref: '#/components/schemas/Scopes'
-        chat_ids:
-          type: array
-          uniqueItems: true
-          items:
-            type: string
-            pattern: ^oc_[A-Za-z0-9]+$
-          description: |
-            省略表示不额外限制会话，空数组表示不允许任何会话。此限制
-            只适用于 WebSocket 事件投递。设为 null 可在 PATCH 中清除。
     Scopes:
       type: array
       uniqueItems: true
@@ -1645,14 +1670,6 @@ components:
           $ref: '#/components/schemas/AllowWebSocketResponse'
         scopes:
           $ref: '#/components/schemas/Scopes'
-        chat_ids:
-          oneOf:
-          - type: array
-            uniqueItems: true
-            items:
-              type: string
-              pattern: ^oc_[A-Za-z0-9]+$
-          - type: 'null'
     EventTypes:
       type: array
       uniqueItems: true
@@ -1749,17 +1766,13 @@ components:
         is_global_admin:
           type: boolean
   parameters:
-    AuditRecordId:
-      name: id
-      in: query
+    RequestAuditPathId:
+      name: requestId
+      in: path
+      required: true
+      description: 网关审计记录主键，取自审计列表中的 id。
       schema:
         $ref: '#/components/schemas/AuditId'
-    FeishuRequestId:
-      name: request_id
-      in: query
-      description: 精确匹配飞书请求 ID。
-      schema:
-        $ref: '#/components/schemas/RequestId'
     ConsumerId:
       name: consumerId
       in: path
@@ -1772,12 +1785,20 @@ components:
       required: true
       schema:
         $ref: '#/components/schemas/AppId'
-    FeishuEventId:
-      name: event_id
-      in: query
-      description: 精确匹配飞书事件 ID。
+    EventAuditPathId:
+      name: eventId
+      in: path
+      required: true
+      description: 飞书事件 ID，取自事件日志中的 event_id。
       schema:
         type: string
+        minLength: 1
+    FeishuRequestId:
+      name: request_id
+      in: query
+      description: 精确匹配飞书请求 ID。
+      schema:
+        $ref: '#/components/schemas/RequestId'
     PageSize:
       name: page_size
       in: query
@@ -1796,7 +1817,7 @@ components:
     AuditTo:
       name: to
       in: query
-      description: 筛选结束时间，截止到该时刻之前
+      description: 筛选结束时间，截止到该时刻之前。同时提供起止时间时，结束时间须晚于开始时间。
       schema:
         type: string
         format: date-time
@@ -1807,6 +1828,26 @@ components:
       schema:
         type: string
         format: date-time
+    FeishuEventId:
+      name: event_id
+      in: query
+      description: 精确匹配飞书事件 ID。
+      schema:
+        type: string
+    ConsoleWriteRequest:
+      name: X-Lark-Gateway-Request
+      in: header
+      description: 使用控制台会话 Cookie 时必填。使用 Bearer token 时可省略。
+      schema:
+        type: string
+        const: console
+    ConsoleWriteOrigin:
+      name: Origin
+      in: header
+      description: 使用控制台会话 Cookie 时必填，须与网关公开地址同源。使用 Bearer token 时可省略。
+      schema:
+        type: string
+        format: uri
     UserId:
       name: userId
       in: path

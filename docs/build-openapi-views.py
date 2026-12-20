@@ -97,8 +97,7 @@ def main():
         title="lark-gateway · 全局管理员 API",
         description=(
             "全局 admin 在 /lark-gateway/api/v1/admin/apps 下管理应用、消费者及其成员。"
-            "通过 /lark-gateway/api/v1/admin/users 查询已登记用户，"
-            "通过 /lark-gateway/api/v1/admin/websockets 查询消费者连接状态。"
+            "通过 /lark-gateway/api/v1/admin/users 查询已登记用户。"
             "通过 /lark-gateway/api/v1/admin/events 和 /lark-gateway/api/v1/admin/requests 查询审计。"
         ),
         path_pattern=r"^/lark-gateway/api/v1/admin/",

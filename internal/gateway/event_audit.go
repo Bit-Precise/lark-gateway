@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"net/http"
-	"strings"
 	"time"
 )
 
@@ -52,11 +51,7 @@ func (s *Server) eventAuditHandler(admin, detail bool) action {
 	return func(w http.ResponseWriter, r *http.Request, u user) error {
 		var q auditQuery
 		var consumer *consumerView
-		if admin {
-			if err := q.filterAdmin(r.URL.Query()); err != nil {
-				return err
-			}
-		} else {
+		if !admin {
 			s.policyMu.Lock()
 			defer s.policyMu.Unlock()
 			u.Admin = false
@@ -68,15 +63,18 @@ func (s *Server) eventAuditHandler(admin, detail bool) action {
 			q.match("t.consumer_id=", current.ID)
 			consumer = &current
 		}
-		eventID := r.URL.Query().Get("event_id")
-		if admin && detail {
-			eventID = r.PathValue("eventId")
-			q.matchAuditResource("t.data->>'event_id'", eventID)
-		} else if eventID != "" {
-			q.match("t.data->>'event_id'=", eventID)
-		}
 		if detail {
-			return s.eventAuditDetail(w, r, q, consumer, eventID)
+			q.match("t.data->>'event_id'=", r.PathValue("eventId"))
+			return s.eventAuditDetail(w, r, q, consumer)
+		}
+		query := r.URL.Query()
+		if admin {
+			if err := q.filterAdmin(query); err != nil {
+				return err
+			}
+		}
+		if eventID := query.Get("event_id"); eventID != "" {
+			q.match("t.data->>'event_id'=", eventID)
 		}
 		return s.listEventAudit(w, r, q)
 	}
@@ -139,16 +137,8 @@ type eventAuditDelivery struct {
 	Steps      []json.RawMessage `json:"steps"`
 }
 
-func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q auditQuery, consumer *consumerView, eventID string) error {
+func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q auditQuery, consumer *consumerView) error {
 	ctx := r.Context()
-	query := r.URL.Query()
-	id := query.Get("id")
-	if (id == "" && eventID == "") || (id != "" && !validUUID(id)) {
-		return errInvalid
-	}
-	if id != "" {
-		q.match("t.id=", strings.ToLower(id))
-	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return err
@@ -167,7 +157,7 @@ func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q audi
 		return errNotFound
 	}
 	if len(groups) > 1 {
-		return problem(409, "ambiguous_audit_id", "multiple applications match the Feishu event ID; specify app_id or id")
+		return problem(409, "ambiguous_audit_id", "multiple applications match the Feishu event ID")
 	}
 	group := groups[0]
 	args := []any{group.appUUID, group.key}
@@ -246,10 +236,10 @@ func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q audi
 }
 
 func auditPayloadAllowed(consumer consumerView, step eventAuditStep) bool {
-	rule, supported := eventScopeRules[step.EventType]
-	if !supported || !subscribed(consumer, step.EventType) {
+	if !subscribed(consumer, step.EventType) {
 		return false
 	}
+	rule := eventScopeRules[step.EventType]
 	envelope, err := decodeEventEnvelope([]byte(step.RawEvent))
 	return err == nil && eventAllowed(consumer, rule, objectField(envelope, "event"), step.BotID) &&
 		allowFields(consumer.Scopes, envelope, rule, "$", 0)

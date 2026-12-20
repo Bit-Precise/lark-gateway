@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"path"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -115,7 +117,7 @@ func newServer(parent context.Context, c Config, client *http.Client, transport 
 		http.Redirect(w, r, managementPrefix+"/", http.StatusTemporaryRedirect)
 	})
 	s.management()
-	slog.Info("loaded Feishu OpenAPI permissions", "version", permissionSetVersion, "routes", openAPIRouteCount, "event_types", len(eventScopeRules))
+	slog.Info("loaded Feishu OpenAPI permissions", "version", permissionSetVersion, "routes", openAPIRouteCount, "event_types", supportedEventTypeCount)
 	s.wg.Go(s.writeEventAudit)
 	s.wg.Go(s.maintenance)
 	return s, nil
@@ -199,12 +201,13 @@ func (e *apiError) Error() string                        { return e.message }
 func problem(status int, code, message string) *apiError { return &apiError{status, code, message} }
 
 var (
-	errInvalid         = problem(400, "invalid_request", "invalid request")
-	errUnauthenticated = problem(401, "unauthenticated", "invalid or missing credentials")
-	errForbidden       = problem(403, "forbidden", "permission denied")
-	errNotFound        = problem(404, "not_found", "resource not found")
-	errUnavailable     = problem(503, "unavailable", "service temporarily unavailable")
-	errUplink          = problem(409, "uplink_consumer_conflict", "this application already has a consumer allowed to respond")
+	errInvalid           = problem(400, "invalid_request", "invalid request")
+	errUnauthenticated   = problem(401, "unauthenticated", "invalid or missing credentials")
+	errForbidden         = problem(403, "forbidden", "permission denied")
+	errInsufficientScope = problem(403, "insufficient_scope", "the access token requires the openid scope")
+	errNotFound          = problem(404, "not_found", "resource not found")
+	errUnavailable       = problem(503, "unavailable", "service temporarily unavailable")
+	errUplink            = problem(409, "uplink_consumer_conflict", "this application already has a consumer allowed to respond")
 )
 
 func writeJSON(w http.ResponseWriter, status int, data any) {
@@ -227,10 +230,17 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		slog.Error("gateway request failed", "id", gatewayID(r), "error_type", fmt.Sprintf("%T", err))
 		e = errUnavailable
 	}
+	if e == errInsufficientScope {
+		w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_scope", scope="openid"`)
+	}
 	writeJSON(w, e.status, map[string]any{"error": map[string]string{"code": e.code, "message": e.message, "id": gatewayID(r)}})
 }
 
 func decode(w http.ResponseWriter, r *http.Request, out any) error {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		return errInvalid
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 256<<10)
 	d := json.NewDecoder(r.Body)
 	var raw json.RawMessage
@@ -238,6 +248,24 @@ func decode(w http.ResponseWriter, r *http.Request, out any) error {
 		return errInvalid
 	}
 	if err := d.Decode(new(any)); err != io.EOF {
+		return errInvalid
+	}
+	// encoding/json also matches names case-insensitively. The request schemas
+	// use the exact JSON tags, including the fields of embedded consumer changes.
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &object); err != nil {
+		return errInvalid
+	}
+	for _, field := range reflect.VisibleFields(reflect.TypeOf(out).Elem()) {
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		if name != "" && name != "-" && field.IsExported() {
+			if bytes.Equal(object[name], []byte("null")) {
+				return errInvalid
+			}
+			delete(object, name)
+		}
+	}
+	if len(object) != 0 {
 		return errInvalid
 	}
 	fields := json.NewDecoder(bytes.NewReader(raw))
@@ -262,7 +290,6 @@ func (o *optional[T]) UnmarshalJSON(b []byte) error {
 var (
 	appIDPattern  = regexp.MustCompile(`^cli_[0-9a-f]{16}$`)
 	eventPattern  = regexp.MustCompile(`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$`)
-	chatPattern   = regexp.MustCompile(`^oc_[A-Za-z0-9]+$`)
 	methodPattern = regexp.MustCompile(`^[A-Z]+$`)
 )
 

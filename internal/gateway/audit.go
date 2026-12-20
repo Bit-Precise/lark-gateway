@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -24,11 +25,15 @@ const eventAuditData = `CASE WHEN t.data->>'id' IS NULL
 const feishuRequestID = `CASE WHEN t.data->>'id' IS NULL
 	THEN t.data->>'upstream_request_id' ELSE t.data->>'request_id' END`
 
-const requestAuditData = `CASE WHEN t.data->>'id' IS NULL
+const requestAuditData = `((CASE WHEN t.data->>'id' IS NULL
 	THEN (t.data - 'upstream_request_id' - 'request_id') || jsonb_strip_nulls(jsonb_build_object('id',t.id,'request_id',` + feishuRequestID + `))
-	ELSE t.data END`
+	ELSE t.data END) - 'authorization' - 'duration_ms')
+	|| jsonb_strip_nulls(jsonb_build_object('duration',COALESCE(t.data->'duration',t.data->'duration_ms')))`
 
 const requestAuditSource = " FROM request_audit t JOIN apps a ON a.id=t.app_uuid"
+
+// Exclude historical authentication failures while preserving authorization denials.
+const requestAuditVisible = `t.data->>'authorization' IS DISTINCT FROM 'unauthenticated'`
 
 type auditQuery struct {
 	filters []string
@@ -38,10 +43,6 @@ type auditQuery struct {
 func (q *auditQuery) match(condition string, value any) {
 	q.args = append(q.args, value)
 	q.filters = append(q.filters, condition+bind(len(q.args)))
-}
-
-func (q *auditQuery) matchAuditResource(feishuID, value string) {
-	q.match("COALESCE(NULLIF(("+feishuID+"),''),t.id)=", value)
 }
 
 func (q auditQuery) where() string {
@@ -57,16 +58,34 @@ func (q *auditQuery) filterTime(query url.Values) error {
 		key, condition string
 		value          *time.Time
 	}{{"from", "t.ts>=", &from}, {"to", "t.ts<", &to}} {
-		if value := query.Get(bound.key); value != "" {
-			when, err := time.Parse(time.RFC3339Nano, value)
-			if err != nil || when.Year() < 1700 || when.Year() > 2250 {
-				return errInvalid
+		values, present := query[bound.key]
+		if !present {
+			continue
+		}
+		if len(values) != 1 {
+			return errInvalid
+		}
+		when, err := time.Parse(time.RFC3339Nano, strings.ToUpper(values[0]))
+		if err != nil {
+			return errInvalid
+		}
+		*bound.value = when
+		// Audit timestamps are signed 64-bit Unix nanoseconds. A bound outside
+		// that range either matches all stored rows or matches none of them.
+		switch {
+		case when.Before(time.Unix(0, math.MinInt64)):
+			if bound.key == "to" {
+				q.filters = append(q.filters, "FALSE")
 			}
-			*bound.value = when
+		case when.After(time.Unix(0, math.MaxInt64)):
+			if bound.key == "from" {
+				q.filters = append(q.filters, "FALSE")
+			}
+		default:
 			q.match(bound.condition, when.UnixNano())
 		}
 	}
-	if !from.IsZero() && !to.IsZero() && !from.Before(to) {
+	if query.Has("from") && query.Has("to") && !from.Before(to) {
 		return errInvalid
 	}
 	return nil
@@ -88,38 +107,23 @@ func (q *auditQuery) filterAdmin(query url.Values) error {
 	return nil
 }
 
-func (s *Server) adminRequestAuditDetail(w http.ResponseWriter, r *http.Request, _ user) error {
-	id := r.PathValue("requestId")
-	if !validUUID(id) {
-		return errInvalid
-	}
-	record, err := scanAudit(s.db.QueryRowContext(r.Context(),
-		"SELECT "+requestAuditData+requestAuditSource+" WHERE t.id=$1", strings.ToLower(id)))
-	if err != nil {
-		return err
-	}
-	noCache(w)
-	writeJSON(w, 200, record)
-	return nil
-}
-
 func (s *Server) requestAudit(admin, detail bool) action {
 	return func(w http.ResponseWriter, r *http.Request, u user) error {
 		ctx := r.Context()
-		query := r.URL.Query()
-		var q auditQuery
+		q := auditQuery{filters: []string{requestAuditVisible}}
 		var p pagination
-		if !detail {
+		if detail {
+			id := r.PathValue("requestId")
+			if !validUUID(id) {
+				return errInvalid
+			}
+			q.match("t.id=", strings.ToLower(id))
+		} else {
 			var err error
 			p, err = pageParams(r)
 			if err != nil {
 				return err
 			}
-		}
-		requestID := query.Get("request_id")
-		recordID := query.Get("id")
-		if detail && ((recordID == "" && requestID == "") || (recordID != "" && !validUUID(recordID))) {
-			return errInvalid
 		}
 		if !admin {
 			s.policyMu.Lock()
@@ -131,46 +135,36 @@ func (s *Server) requestAudit(admin, detail bool) action {
 			}
 			q.match("t.app_uuid=", consumer.AppUUID)
 			q.match("t.consumer_id=", consumer.ID)
-		} else {
+		}
+		if detail {
+			record, err := scanAudit(s.db.QueryRowContext(ctx, "SELECT "+requestAuditData+requestAuditSource+q.where(), q.args...))
+			if err != nil {
+				return err
+			}
+			noCache(w)
+			writeJSON(w, 200, record)
+			return nil
+		}
+		query := r.URL.Query()
+		if admin {
 			if err := q.filterAdmin(query); err != nil {
 				return err
 			}
 		}
-		if requestID != "" {
+		if requestID := query.Get("request_id"); requestID != "" {
 			q.match("("+feishuRequestID+")=", requestID)
-		}
-		if detail {
-			if recordID != "" {
-				q.match("t.id=", strings.ToLower(recordID))
-			}
-			rows, err := records(ctx, s.db, "SELECT "+requestAuditData+requestAuditSource+q.where()+" LIMIT 2", q.args, scanAudit)
-			if err != nil {
-				return err
-			}
-			if len(rows) == 0 {
-				return errNotFound
-			}
-			if len(rows) > 1 {
-				return problem(409, "ambiguous_audit_id", "multiple audit records match the Feishu ID; specify id")
-			}
-			noCache(w)
-			writeJSON(w, 200, rows[0])
-			return nil
 		}
 		if err := q.filterTime(query); err != nil {
 			return err
 		}
-		fields := map[string]func(string) bool{
-			"method": methodPattern.MatchString, "path_template": nil,
-			"authorization": func(x string) bool { return amongst(x, "unauthenticated", "denied", "allowed") },
-		}
-		for field, validate := range fields {
-			if value := query.Get(field); value != "" {
-				if validate != nil && !validate(value) {
-					return errInvalid
-				}
-				q.match("t.data->>'"+field+"'=", value)
+		if method := query.Get("method"); method != "" {
+			if !methodPattern.MatchString(method) {
+				return errInvalid
 			}
+			q.match("t.data->>'method'=", method)
+		}
+		if path := query.Get("path_template"); path != "" {
+			q.match("t.data->>'path_template'=", path)
 		}
 		out, err := queryPage(ctx, s.db, requestAuditData, requestAuditSource+q.where(), "t.ts DESC,t.id DESC", q.args, p, scanAudit)
 		if err != nil {

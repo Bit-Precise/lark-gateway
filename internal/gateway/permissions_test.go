@@ -10,11 +10,14 @@ import (
 
 func TestCatalogRoutesThroughProxy(t *testing.T) {
 	appPath := "/open-apis/application/v6/applications/" + testApp
+	otherAppPath := "/open-apis/application/v6/applications/cli_aaaaaaaaaaaaaaaa"
 	documentPath := "/open-apis/docx/v1/documents/example"
 	calendarPath := "/open-apis/calendar/v4/calendars/example@group.calendar.feishu.cn"
 	chatBotsPath := "/open-apis/im/v1/chats/oc_example/members/bots"
 	const chatBotsResponse = `{"code":0,"data":{"items":[{"bot_id":"ou_example","bot_name":"Example"}]}}`
 	batchPath := "/open-apis/message/v4/batch_send/"
+	unlistedPath := "/open-apis/example/v1/unlisted"
+	unknownScopePath := "/open-apis/helpdesk/v1/categories"
 	payload := []byte{0, 1, 0xff}
 	g := startTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -24,11 +27,20 @@ func TestCatalogRoutesThroughProxy(t *testing.T) {
 			http.NotFound(w, r)
 		case appPath:
 			w.Write([]byte(`{"code":0,"data":{"app":{"app_id":"` + testApp + `","app_name":"示例应用","secret":"private-secret","encryption":{"verification_token":"private-token"},"scopes":[{"scope":"contact:user.employee_id:readonly","token_types":["tenant"]}]}}}`))
+		case otherAppPath:
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"app": map[string]any{
+				"app_id": "cli_aaaaaaaaaaaaaaaa", "secret": "private-secret",
+			}}})
 		case documentPath, calendarPath:
 			if r.Header.Get("Authorization") != "Bearer upstream-token" || r.URL.RawQuery != "x=%2B" {
 				t.Errorf("unexpected upstream request: %s", r.URL)
 			}
 			writeJSON(w, 200, map[string]any{"code": 0})
+		case unlistedPath, unknownScopePath, "/open-apis/application/v6/scopes", "/open-apis/im/v1/files/file_example",
+			"/open-apis/im/v1/messages", "/open-apis/im/v1/messages/om_example/resources/file_example":
+			writeJSON(w, 200, map[string]any{"code": 0, "forwarded": true})
+		case "/open-apis/application/v6/app_badge/set":
+			writeJSON(w, 200, map[string]any{"code": 0, "forwarded": true})
 		case chatBotsPath:
 			if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer upstream-token" {
 				t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL)
@@ -51,7 +63,7 @@ func TestCatalogRoutesThroughProxy(t *testing.T) {
 	register(t, g, "enabled")
 	newToken := func(name string, scopes ...string) string {
 		t.Helper()
-		_, secret := addConsumer(t, g, jsonText(map[string]any{"consumer_name": name, "event_types": []string{}, "scopes": scopes}), 201)
+		_, secret := addConsumer(t, g, jsonText(map[string]any{"consumer_name": name, "event_types": []string{}, "scopes": append([]string{}, scopes...)}), 201)
 		credentials := jsonText(map[string]string{"app_id": testApp, "app_secret": secret})
 		return call(t, g, "POST", "/open-apis/auth/v3/tenant_access_token/internal", "", credentials, 200)["tenant_access_token"].(string)
 	}
@@ -59,11 +71,31 @@ func TestCatalogRoutesThroughProxy(t *testing.T) {
 	call(t, g, "GET", documentPath+"?x=%2B", reader, "", 200)
 	call(t, g, "GET", calendarPath+"?x=%2B", reader, "", 200)
 	call(t, g, "PATCH", calendarPath, reader, "{}", 403)
+	noScopes := newToken("no scopes")
+	for _, path := range []string{unlistedPath, unknownScopePath, "/open-apis/application/v6/scopes", "/open-apis/im/v1/files/file_example"} {
+		if got := call(t, g, "GET", path, noScopes, "", 200); got["forwarded"] != true {
+			t.Fatal(got)
+		}
+	}
+	call(t, g, "GET", unlistedPath, "", "", 401)
+	call(t, g, "POST", "/open-apis/auth/v999/token", noScopes, "{}", 403)
+	appConfig := "/open-apis/application/v7/applications/" + testApp
+	call(t, g, "PATCH", appConfig+"/config", noScopes, "{}", 403)
+	call(t, g, "POST", appConfig+"/publish", noScopes, "{}", 403)
+	call(t, g, "POST", "/open-apis/application/v6/app_badge/set", newToken("badge", employeeID), "{}", 200)
+	messageReader := newToken("message reader", "im:message:readonly")
+	call(t, g, "GET", "/open-apis/im/v1/messages", messageReader, "", 200)
+	call(t, g, "GET", "/open-apis/im/v1/messages/om_example/resources/file_example", messageReader, "", 200)
 	call(t, g, "GET", "/open-apis/drive/v1/files", reader, "", 403)
 	appReader := newToken("app details", "application:application:self_manage", employeeID)
 	details := call(t, g, "GET", appPath, appReader, "", 200)["data"].(map[string]any)["app"].(map[string]any)
 	if details["app_name"] != "示例应用" || details["secret"] != nil || details["encryption"] != nil {
 		t.Fatal(details)
+	}
+	call(t, g, "GET", otherAppPath, appReader, "", 403)
+	tenantAppReader := newToken("app info", "admin:app.info:readonly", employeeID)
+	if app := call(t, g, "GET", otherAppPath, tenantAppReader, "", 200)["data"].(map[string]any)["app"].(map[string]any); app["app_id"] != "cli_aaaaaaaaaaaaaaaa" || app["secret"] != nil {
+		t.Fatal(app)
 	}
 	call(t, g, "GET", "/open-apis/application/v6/applications/cli_aaaaaaaaaaaaaaaa/app_versions", reader, "", 403)
 	call(t, g, "POST", "/open-apis/application/v6/scopes/apply", reader, "{}", 403)
@@ -76,14 +108,13 @@ func TestCatalogRoutesThroughProxy(t *testing.T) {
 			t.Fatalf("group bot list for %s: %v", scope, got)
 		}
 	}
+	call(t, g, "POST", batchPath, newToken("missing batch scope", "im:message"), "{}", 403)
 	batchSender := newToken("batch", "im:message", "im:message:send_multi_users")
-	call(t, g, "POST", batchPath, batchSender, "{}", 403)
-	allTargets := newToken("batch all targets", "im:message", "im:message:send_multi_users", "im:message:send_multi_depts", employeeID)
 	request, err := http.NewRequest(http.MethodPost, g.http.URL+batchPath+"?x=%2B", bytes.NewReader(payload))
 	if err != nil {
 		t.Fatal(err)
 	}
-	request.Header.Set("Authorization", "Bearer "+allTargets)
+	request.Header.Set("Authorization", "Bearer "+batchSender)
 	response, err := g.http.Client().Do(request)
 	if err != nil {
 		t.Fatal(err)
@@ -172,8 +203,8 @@ func TestCatalogRoutesRespectLiteralSegments(t *testing.T) {
 	for _, tc := range []struct{ method, path, template string }{
 		{"GET", "/open-apis/contact/v3/users/batch", "/open-apis/contact/v3/users/batch"},
 		{"GET", "/open-apis/contact/v3/users/ou_123", "/open-apis/contact/v3/users/{user_id}"},
-		{"GET", "/open-apis/approval/v4/instances/detail", ""},
-		{"POST", "/open-apis/calendar/v4/calendars/subscription", ""},
+		{"GET", "/open-apis/approval/v4/instances/detail", "/open-apis/approval/v4/instances/detail"},
+		{"POST", "/open-apis/calendar/v4/calendars/subscription", "/open-apis/calendar/v4/calendars/subscription"},
 		{"GET", "/open-apis/calendar/v4/calendars//", ""},
 		{"GET", "/open-apis/app/v1/ambiguous", ""},
 	} {

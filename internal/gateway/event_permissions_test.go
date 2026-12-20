@@ -20,6 +20,10 @@ func TestEventPermissionsCheckScopesAndFields(t *testing.T) {
 		{"menu subscription with a restricted field", "application.bot.menu_v6", `{"event":{"operator_name":"Example"}}`, nil, true},
 		{"menu operator name allowed", "application.bot.menu_v6", `{"event":{"operator_name":"Example"}}`, []string{"application:application.bot.operator_name:readonly"}, true},
 		{"reaction admits documented narrow scope", "im.message.reaction.created_v1", `{"event":{"message_id":"om_example"}}`, []string{"im:message.reactions:read"}, true},
+		{"recall admits documented read scope", "im.message.recalled_v1", `{"event":{"chat_id":"oc_example"}}`, []string{"im:message:readonly"}, true},
+		{"recall still requires a documented scope", "im.message.recalled_v1", `{"event":{"chat_id":"oc_example"}}`, nil, false},
+		{"calendar subscription requires user identity", "calendar.calendar.changed_v4", `{"event":{}}`, []string{"calendar:calendar:readonly"}, false},
+		{"store app credential event", "app_ticket", `{"event":{}}`, nil, false},
 		{"whiteboard requires subscription scope", "board.whiteboard.updated_v1", `{"event":{"whiteboard_id":"example"}}`, nil, false},
 		{"whiteboard scope", "board.whiteboard.updated_v1", `{"event":{"whiteboard_id":"example"}}`, []string{"board:whiteboard:node:read"}, true},
 		{"task update scope", "task.task.update_user_access_v2", `{"event":{"task_guid":"example"}}`, []string{"task:task:read"}, true},
@@ -53,11 +57,11 @@ func TestConsumerEventPayloadOmitsRestrictedFields(t *testing.T) {
 	}{
 		{
 			kind:    messageReceiveEvent,
-			payload: `{"event":{"sender":{"sender_id":{"user_id":"hidden","open_id":"ou_sender"}},"message":{"user_agent":"hidden","mentions":[{"id":{"User_ID":"hidden","open_id":"ou_person"}}],"opaque":18446744073709551615,"content":"{\"text\":\"Hi & hello\"}"}}}`,
+			payload: `{"event":{"sender":{"sender_id":{"user_id":"hidden","open_id":"ou_sender"}},"message":{"user_agent":"hidden","mentions":[{"id":{"user_id":"hidden","open_id":"ou_person"}}],"opaque":18446744073709551615,"content":"{\"text\":\"Hi & hello\"}"}}}`,
 			want:    `{"event":{"message":{"content":"{\"text\":\"Hi & hello\"}","mentions":[{"id":{"open_id":"ou_person"}}],"opaque":18446744073709551615},"sender":{"sender_id":{"open_id":"ou_sender"}}}}`,
 			scopes:  []string{"im:message.group_msg"},
 			redactedFields: []string{
-				"$.event.message.mentions[].id.User_ID",
+				"$.event.message.mentions[].id.user_id",
 				"$.event.message.user_agent",
 				"$.event.sender.sender_id.user_id",
 			},
@@ -106,33 +110,23 @@ func TestDecodeEventRejectsAmbiguousFields(t *testing.T) {
 	}
 }
 
-func TestFieldPolicyPrefersExactPaths(t *testing.T) {
-	rule := eventRule{
-		Fields: map[string][][]string{"name": {{"event:read"}}},
-		fieldPaths: map[string][][]string{
-			"$.event.members[].name": {{"member:read"}},
-		},
-	}
+func TestFieldPolicyOnlyUsesDocumentedPaths(t *testing.T) {
+	rule := eventScopeRules["helpdesk.ticket_message.created_v1"]
 	envelope, err := decodeEventEnvelope([]byte(`{"event":{
-		"name":"group name",
-		"members":[{"name":"Alice","email":"private@example.test"}],
-		"members[]":{"name":"literal key"}
+		"sender_id":{"user_id":"u_sender","open_id":"ou_sender"},
+		"ticket":{"comments":{"user_id":42},"agent_owner":{"email":"agent@example.test"}},
+		"sender_id.user_id":"literal key"
 	}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		scope, want string
-	}{
-		{"event:read", `{"event":{"members":[{}],"members[]":{"name":"literal key"},"name":"group name"}}`},
-		{"member:read", `{"event":{"members":[{"name":"Alice"}],"members[]":{}}}`},
-	} {
-		payload, _, err := filterEventPayload([]string{tc.scope}, rule, envelope)
-		if err != nil || string(payload) != tc.want {
-			t.Fatalf("filtered event for %s = %s, err = %v", tc.scope, payload, err)
-		}
+	scopes := []string{"helpdesk:all:readonly"}
+	payload, redacted, err := filterEventPayload(scopes, rule, envelope)
+	if err != nil || string(payload) != `{"event":{"sender_id":{"open_id":"ou_sender"},"sender_id.user_id":"literal key","ticket":{"agent_owner":{"email":"agent@example.test"},"comments":{"user_id":42}}}}` ||
+		!slices.Equal(redacted, []string{"$.event.sender_id.user_id"}) {
+		t.Fatalf("unexpected field projection: %s, %v, %v", payload, redacted, err)
 	}
-	if !allowFields([]string{"event:read", "member:read", "contact:user.email:readonly"}, envelope, rule, "$", 0) {
+	if allowFields(scopes, envelope, rule, "$", 0) || !allowFields(append(scopes, employeeID), envelope, rule, "$", 0) {
 		t.Fatal("audit and delivery should apply the same field rules")
 	}
 }

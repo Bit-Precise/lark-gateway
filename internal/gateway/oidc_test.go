@@ -47,13 +47,17 @@ func TestOIDCAccessTokenAudienceAndProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	token := func(audience, typ string, expires time.Time) string {
+	token := func(audience, typ string, expires time.Time, scopes map[string]any) string {
 		t.Helper()
 		signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.EdDSA, Key: private}, (&jose.SignerOptions{}).WithType(jose.ContentType(typ)).WithHeader("kid", "key"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		signed, err := signer.Sign([]byte(jsonText(map[string]any{"iss": issuer, "sub": "admin", "aud": audience, "exp": expires.Unix(), "iat": time.Now().Unix()})))
+		claims := map[string]any{"iss": issuer, "sub": "admin", "aud": audience, "exp": expires.Unix(), "iat": time.Now().Unix()}
+		for key, value := range scopes {
+			claims[key] = value
+		}
+		signed, err := signer.Sign([]byte(jsonText(claims)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -70,10 +74,23 @@ func TestOIDCAccessTokenAudienceAndProfile(t *testing.T) {
 		s.ServeHTTP(w, r)
 		return w
 	}
-	access := token("gateway", "at+jwt", time.Now().Add(time.Hour))
-	for _, bad := range []string{token("wrong", "at+jwt", time.Now().Add(time.Hour)), token("gateway", "JWT", time.Now().Add(time.Hour)), token("gateway", "at+jwt", time.Now().Add(-time.Hour))} {
+	expires := time.Now().Add(time.Hour)
+	openid := map[string]any{"scope": "openid profile"}
+	access := token("gateway", "at+jwt", expires, openid)
+	for _, bad := range []string{token("wrong", "at+jwt", expires, openid), token("gateway", "JWT", expires, openid), token("gateway", "at+jwt", time.Now().Add(-time.Hour), openid)} {
 		if status := request(bad).Code; status != 401 {
 			t.Fatalf("invalid token status %d", status)
+		}
+	}
+	for _, scopes := range []map[string]any{nil, {"scope": "profile"}, {"scope": "openid_extra"}, {"scp": []string{"email"}}} {
+		got := request(token("gateway", "at+jwt", expires, scopes))
+		if got.Code != 403 || !strings.Contains(got.Header().Get("WWW-Authenticate"), `scope="openid"`) {
+			t.Fatal("token without openid did not receive an insufficient_scope challenge", got.Code)
+		}
+	}
+	for _, scp := range []any{[]string{"openid", "email"}, "email openid"} {
+		if got := request(token("gateway", "at+jwt", expires, map[string]any{"scp": scp})); got.Code != 200 {
+			t.Fatal("an access token with openid in scp was rejected", got.Code)
 		}
 	}
 	first := request(access)
@@ -335,6 +352,9 @@ func signedBrowserToken(t *testing.T, private ed25519.PrivateKey, issuer, audien
 	}
 	claims := map[string]any{"iss": issuer, "sub": "admin", "aud": audience, "client_id": clientID,
 		"exp": time.Now().Add(time.Hour).Unix(), "iat": time.Now().Unix(), "jti": jti, "nonce": nonce}
+	if nonce == "" {
+		claims["scp"] = []string{"openid", "profile", "email"}
+	}
 	signed, err := signer.Sign([]byte(jsonText(claims)))
 	if err != nil {
 		t.Fatal(err)

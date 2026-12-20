@@ -9,58 +9,29 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
-	"strings"
 	"unicode/utf8"
 )
 
 const (
 	messageReceiveEvent = "im.message.receive_v1"
-	cardActionCallback  = "card.action.trigger"
-	urlPreviewCallback  = "url.preview.get"
 	eventJSONMaxDepth   = 48
 )
 
 type eventRule struct {
-	Type         string
-	Label        string
-	Scopes       [][]string
-	Fields       map[string][][]string // Each field may require several groups of alternative scopes.
-	Required     []string              `json:"required_fields"`
-	Callback     bool
-	RequiresChat bool              `json:"-"`
-	FieldPaths   map[string]string `json:"field_paths"`
-	fieldPaths   map[string][][]string
+	Type       string
+	Label      string
+	Scopes     [][]string
+	Excluded   string
+	Callback   bool
+	FieldPaths map[string][][]string `json:"field_paths"`
 }
 
 //go:embed feishu_events.json
 var feishuEventsJSON []byte
 
-//go:embed feishu_event_fields.json
-var feishuEventFieldsJSON []byte
-
-type eventFieldPolicy struct {
-	FallbackFields map[string][][]string `json:"fallback_fields"`
-}
-
 var eventFieldPathPattern = regexp.MustCompile(`^\$(?:\.[a-z_][a-z0-9_]*(?:\[\])?)*\.[a-z_][a-z0-9_]*$`)
 var eventFieldNamePattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
-var eventFields = loadEventFieldPolicy()
-var eventScopeRules = loadEventScopeRules()
-
-func loadEventFieldPolicy() eventFieldPolicy {
-	var policy eventFieldPolicy
-	decoder := json.NewDecoder(bytes.NewReader(feishuEventFieldsJSON))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&policy); err != nil {
-		panic("load Feishu event field policy: " + err.Error())
-	}
-	for name, groups := range policy.FallbackFields {
-		if !eventFieldPathPattern.MatchString("$."+name) || strings.Contains(name, ".") || !validFieldScopes(groups) {
-			panic("invalid Feishu event field fallback: " + name)
-		}
-	}
-	return policy
-}
+var eventScopeRules, supportedEventTypeCount = loadEventScopeRules()
 
 func validFieldScopes(groups [][]string) bool {
 	return len(groups) > 0 && !slices.ContainsFunc(groups, func(group []string) bool {
@@ -68,53 +39,39 @@ func validFieldScopes(groups [][]string) bool {
 	})
 }
 
-func loadEventScopeRules() map[string]eventRule {
+func loadEventScopeRules() (map[string]eventRule, int) {
 	var entries []eventRule
 	if err := json.Unmarshal(feishuEventsJSON, &entries); err != nil {
 		panic("load Feishu event policy: " + err.Error())
 	}
 
 	rules := make(map[string]eventRule, len(entries))
+	supported := 0
 	for _, rule := range entries {
 		if !eventPattern.MatchString(rule.Type) {
 			panic("invalid Feishu event type: " + rule.Type)
 		}
-		if len(rule.Scopes) != 0 {
-			rule.fieldPaths = make(map[string][][]string, len(rule.FieldPaths))
-			for path, field := range rule.FieldPaths {
-				groups := rule.Fields[field]
-				if !eventFieldPathPattern.MatchString(path) || !validFieldScopes(groups) {
-					panic("invalid Feishu event field path or scope reference: " + rule.Type + " " + path)
-				}
-				rule.fieldPaths[path] = groups
+		for path, groups := range rule.FieldPaths {
+			if !eventFieldPathPattern.MatchString(path) || !validFieldScopes(groups) {
+				panic("invalid Feishu event field path or scopes: " + rule.Type + " " + path)
 			}
-			rules[rule.Type] = rule
+		}
+		rules[rule.Type] = rule
+		if rule.Excluded == "" {
+			supported++
 		}
 	}
-	// The message rules also enforce the consumer's access to the conversation
-	// instead of borrowing a broader scope from the real application.
-	for _, kind := range []string{"im.message.updated_v1", "im.message.recalled_v1"} {
-		rule := rules[kind]
-		rule.Type = kind
-		rule.Scopes = [][]string{{"im:message", "im:message.group_msg"}, {"im:message:readonly", "im:message.group_msg"}}
-		rule.RequiresChat = true
-		rules[kind] = rule
-	}
-	return rules
+	return rules, supported
 }
 
 func eventAllowed(c consumerView, rule eventRule, event map[string]any, botID string) bool {
-	chat := eventChatID(event)
-	if (c.ChatIDs != nil && (chat == "" || !slices.Contains(*c.ChatIDs, chat))) || (rule.RequiresChat && chat == "") {
-		return false
-	}
-	if !hasFieldScopes(rule.Required, c.Scopes) {
+	if rule.Excluded != "" {
 		return false
 	}
 	if rule.Type == messageReceiveEvent {
 		return messageAllowed(c.Scopes, event, botID)
 	}
-	return hasScopes(c.Scopes, rule.Scopes)
+	return len(rule.Scopes) == 0 || hasScopes(c.Scopes, rule.Scopes)
 }
 
 // Decode policy inputs without discarding duplicate keys or rounding numbers.
@@ -185,6 +142,9 @@ func readEventValue(decoder *json.Decoder, depth int) (any, error) {
 
 // A nil replacement means the original wire frames can be forwarded.
 func filterEventPayload(scopes []string, rule eventRule, envelope map[string]any) ([]byte, []string, error) {
+	if len(rule.FieldPaths) == 0 {
+		return nil, nil, nil
+	}
 	redactedFields := make(map[string]struct{})
 	filtered, changed := omitEventFields(scopes, rule, envelope, "$", redactedFields)
 	if !changed {
@@ -206,9 +166,8 @@ func omitEventFields(scopes []string, rule eventRule, value any, path string, re
 	case map[string]any:
 		var filtered map[string]any
 		for key, child := range node {
-			name := strings.ToLower(key)
 			childPath := eventFieldPath(path, key)
-			if !rule.fieldAllowed(scopes, name, childPath) {
+			if !rule.fieldAllowed(scopes, childPath) {
 				if filtered == nil {
 					filtered = maps.Clone(node)
 				}
@@ -246,20 +205,9 @@ func omitEventFields(scopes []string, rule eventRule, value any, path string, re
 	return value, false
 }
 
-func eventChatID(event map[string]any) string {
-	for _, chat := range []string{
-		stringField(objectField(event, "message"), "chat_id"),
-		stringField(objectField(event, "context"), "open_chat_id"),
-		stringField(event, "chat_id"),
-		stringField(event, "open_chat_id"),
-	} {
-		if chat != "" {
-			return chat
-		}
-	}
-	return ""
-}
-
+// The receive-event document distinguishes direct messages, group messages,
+// and @ mentions, and gives the applicable scopes for each sender type.
+// https://open.feishu.cn/document/server-docs/im-v1/message/events/receive
 func messageAllowed(scopes []string, event map[string]any, botID string) bool {
 	has := func(scope string) bool { return slices.Contains(scopes, scope) }
 	sender := stringField(objectField(event, "sender"), "sender_type")
@@ -300,14 +248,6 @@ func stringField(object map[string]any, key string) string {
 	return value
 }
 
-func fieldsAllowed(scopes []string, raw []byte) bool {
-	var data any
-	if decodeJSON(raw, &data) != nil {
-		return false
-	}
-	return allowFields(scopes, data, eventRule{}, "", 0)
-}
-
 func allowFields(scopes []string, value any, rule eventRule, path string, depth int) bool {
 	if depth > eventJSONMaxDepth {
 		return false
@@ -318,9 +258,8 @@ func allowFields(scopes []string, value any, rule eventRule, path string, depth 
 			if field == nil || field == "" {
 				continue
 			}
-			name := strings.ToLower(key)
 			childPath := eventFieldPath(path, key)
-			if !rule.fieldAllowed(scopes, name, childPath) || !allowFields(scopes, field, rule, childPath, depth+1) {
+			if !rule.fieldAllowed(scopes, childPath) || !allowFields(scopes, field, rule, childPath, depth+1) {
 				return false
 			}
 		}
@@ -338,9 +277,6 @@ func allowFields(scopes []string, value any, rule eventRule, path string, depth 
 }
 
 func eventFieldPath(parent, key string) string {
-	if parent == "" {
-		return ""
-	}
 	if eventFieldNamePattern.MatchString(key) {
 		return parent + "." + key
 	}
@@ -348,19 +284,8 @@ func eventFieldPath(parent, key string) string {
 	return parent + "[" + strconv.Quote(key) + "]"
 }
 
-func (r eventRule) fieldAllowed(scopes []string, name, path string) bool {
-	var requirements [][]string
-	var exists bool
-	if len(r.fieldPaths) != 0 {
-		requirements, exists = r.fieldPaths[strings.ToLower(path)]
-	}
-	if !exists {
-		requirements, exists = r.Fields[name]
-		if !exists {
-			requirements = eventFields.FallbackFields[name]
-		}
-	}
-	return !slices.ContainsFunc(requirements, func(alternatives []string) bool {
+func (r eventRule) fieldAllowed(scopes []string, path string) bool {
+	return !slices.ContainsFunc(r.FieldPaths[path], func(alternatives []string) bool {
 		return !slices.ContainsFunc(alternatives, func(scope string) bool { return slices.Contains(scopes, scope) })
 	})
 }

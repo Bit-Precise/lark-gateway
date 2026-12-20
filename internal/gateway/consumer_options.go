@@ -185,13 +185,13 @@ func typeOptions(types []string) []consumerOption {
 func supportedEventOptions(events, callbacks []consumerOption) []consumerOption {
 	out := make([]consumerOption, 0, len(eventScopeRules))
 	for _, rule := range eventScopeRules {
-		if (rule.Callback && callbacks == nil) || (!rule.Callback && events == nil) {
+		if rule.Excluded == "" && ((rule.Callback && callbacks == nil) || (!rule.Callback && events == nil)) {
 			out = append(out, consumerOption{Value: rule.Type, Label: rule.Label})
 		}
 	}
 	for _, options := range [][]consumerOption{events, callbacks} {
 		for _, option := range options {
-			if rule, ok := eventScopeRules[option.Value]; ok {
+			if rule := eventScopeRules[option.Value]; rule.Excluded == "" && eventPattern.MatchString(option.Value) {
 				if option.Label == "" {
 					option.Label = rule.Label
 				}

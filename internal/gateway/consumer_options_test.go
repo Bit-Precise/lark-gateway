@@ -46,6 +46,7 @@ func TestGetConsumerOptions(t *testing.T) {
 			map[string]any{"value": "card.action.trigger", "label": "卡片回传交互回调"},
 			map[string]any{"value": "drive.file.edit_v1", "label": "文档编辑"},
 			map[string]any{"value": "im.message.receive_v1", "label": "接收消息"},
+			map[string]any{"value": "unrelated.callback"},
 		},
 	}
 	for path, token := range map[string]string{userPath: "maintainer", adminPath: "admin"} {

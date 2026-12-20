@@ -29,7 +29,6 @@ import {
   Sun,
   UserRound,
   Users,
-  Workflow,
 } from "lucide-react"
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom"
 import { DateTimeFilter } from "@/components/date-time-filter"
@@ -105,7 +104,6 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { Textarea } from "@/components/ui/textarea"
 import {
   Trace,
   TraceCollapsible,
@@ -123,7 +121,6 @@ import {
   type ConsoleRoute,
 } from "@/lib/console-routes"
 import {
-  list,
   type API,
   type App,
   type Consumer,
@@ -899,30 +896,24 @@ function TextField({
   value,
   required,
   type = "text",
-  multiline,
 }: {
   name: string
   label: string
   value?: string
   required?: boolean
   type?: string
-  multiline?: boolean
 }) {
   const id = "field-" + name
   return (
     <Field>
       <FieldLabel htmlFor={id}>{label}</FieldLabel>
-      {multiline ? (
-        <Textarea id={id} name={name} defaultValue={value} rows={3} />
-      ) : (
-        <Input
-          id={id}
-          name={name}
-          defaultValue={value}
-          required={required}
-          type={type}
-        />
-      )}
+      <Input
+        id={id}
+        name={name}
+        defaultValue={value}
+        required={required}
+        type={type}
+      />
     </Field>
   )
 }
@@ -1002,44 +993,30 @@ function ConsumerBasics({ consumer }: { consumer?: Consumer }) {
   )
 }
 
-function ConsumerDeliveryFields({ consumer }: { consumer?: Consumer }) {
+function ConsumerResponseField({ consumer }: { consumer?: Consumer }) {
   return (
-    <>
-      <TextField
-        name="chats"
-        label="限定会话 ID（每行一项）"
-        value={consumer?.chat_ids?.join("\n")}
-        multiline
+    <Field orientation="horizontal">
+      <Switch
+        name="respond"
+        defaultChecked={consumer?.allow_websocket_response}
+        id="respond"
       />
-      <Field orientation="horizontal">
-        <Switch
-          name="restrictChats"
-          defaultChecked={consumer?.chat_ids !== undefined}
-          id="restrictChats"
-        />
-        <FieldLabel htmlFor="restrictChats">启用会话限制</FieldLabel>
-      </Field>
-      <Field orientation="horizontal">
-        <Switch
-          name="respond"
-          defaultChecked={consumer?.allow_websocket_response}
-          id="respond"
-        />
-        <FieldLabel htmlFor="respond">允许 WebSocket 回包</FieldLabel>
-      </Field>
-    </>
+      <FieldLabel htmlFor="respond">允许 WebSocket 回包</FieldLabel>
+    </Field>
   )
 }
 
 function consumerPolicy(data: FormData) {
+  const name = String(data.get("name") ?? "")
+  if (!name.trim() || Array.from(name).length > 128) {
+    throw new Error("消费者名称须包含非空白字符，且最多 128 个字符。")
+  }
   return {
-    consumer_name: String(data.get("name")),
+    consumer_name: name,
     status: selectedStatus(data),
     scopes: data.getAll("scopes").map(String),
     event_types: data.getAll("events").map(String),
     allow_websocket_response: data.get("respond") === "on",
-    chat_ids:
-      data.get("restrictChats") === "on" ? list(data.get("chats")) : undefined,
   }
 }
 
@@ -1155,7 +1132,7 @@ function CreateConsumerPage({
               </CardHeader>
               <CardContent>
                 <FieldGroup className="gap-4">
-                  <ConsumerDeliveryFields />
+                  <ConsumerResponseField />
                 </FieldGroup>
               </CardContent>
             </Card>
@@ -1332,13 +1309,11 @@ function EventAudits({
         {
           title: "飞书事件 ID",
           render: (row) => {
-            const query = new URLSearchParams(
-              row.event_id ? { event_id: row.event_id } : { id: row.id }
-            )
-            if (route.admin) query.set("app_id", row.app_id)
+            if (!row.event_id) return "未返回"
+            const query = new URLSearchParams({ event_id: row.event_id })
             return (
               <AuditLink route={route} query={query}>
-                {row.event_id ?? "未返回"}
+                {row.event_id}
               </AuditLink>
             )
           },
@@ -1369,7 +1344,6 @@ function RequestAudits({
         ["request_id", "飞书请求 ID"],
         ["method", "HTTP 方法"],
         ["path_template", "路径模板"],
-        ["authorization", "鉴权结果"],
       ]}
       dateRange
       rowKey={(row) => row.id}
@@ -1378,9 +1352,6 @@ function RequestAudits({
           title: "飞书请求 ID",
           render: (row) => {
             const query = new URLSearchParams({ id: row.id })
-            if (!route.admin && row.request_id) {
-              query.set("request_id", row.request_id)
-            }
             return (
               <AuditLink route={route} query={query}>
                 {row.request_id ?? "未返回"}
@@ -1431,11 +1402,10 @@ const auditFieldLabels: Record<string, string> = {
   user_agent: "User-Agent",
   method: "HTTP 方法",
   path_template: "路径模板",
-  authorization: "鉴权结果",
   status: "状态",
   http_status: "HTTP 状态码",
   upstream_http_status: "上游 HTTP 状态码",
-  duration_ms: "耗时（毫秒）",
+  duration: "耗时（毫秒）",
   reason_code: "原因码",
 }
 
@@ -1452,9 +1422,7 @@ function AuditDetails({
   const events = tab === "events"
   const { state, search } = useLocation()
   const params = new URLSearchParams(search)
-  const id = params.get("id") || undefined
-  const feishuId = params.get(events ? "event_id" : "request_id") || undefined
-  const eventApp = events ? params.get("app_id") || undefined : undefined
+  const id = params.get(events ? "event_id" : "id")
   const previous =
     typeof state?.auditList === "string"
       ? matchConsoleRoute(state.auditList)
@@ -1465,34 +1433,26 @@ function AuditDetails({
       : consolePath({ ...route, auditDetail: false })
   const load = useCallback(
     (signal: AbortSignal): Promise<EventAuditDetails | RequestAudit> => {
-      if (admin) {
-        const auditId = events ? feishuId ?? id : id
-        if (!auditId) return Promise.reject(new Error("缺少审计记录 ID"))
-        return events
-          ? api("adminGetEventAudit", {
-              path: { eventId: auditId },
-              query: { id, app_id: eventApp },
-              signal,
-            })
-          : api("adminGetOpenApiAudit", {
-              path: { requestId: auditId },
-              signal,
-            })
+      if (!id) {
+        return Promise.reject(new Error(events ? "缺少飞书事件 ID" : "缺少审计记录 ID"))
       }
       const path = { appId: appId!, consumerId: consumerId! }
+      if (admin) {
+        return events
+          ? api("adminGetEventAudit", { path: { eventId: id }, signal })
+          : api("adminGetOpenApiAudit", { path: { requestId: id }, signal })
+      }
       return events
         ? api("getEventAudit", {
-            path,
-            query: { id, event_id: feishuId },
+            path: { ...path, eventId: id },
             signal,
           })
         : api("getOpenApiAudit", {
-            path,
-            query: { id, request_id: feishuId },
+            path: { ...path, requestId: id },
             signal,
           })
     },
-    [api, admin, appId, consumerId, id, feishuId, events, eventApp]
+    [api, admin, appId, consumerId, id, events]
   )
   const result = useData(load, revision)
   return (
@@ -1740,21 +1700,12 @@ function ResourceSection({
     <>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-xl font-semibold">{title}</h1>
-        {admin && !isAudit && (
-          <div className="flex flex-wrap gap-2">
-            <Button variant="outline" asChild>
-              <Link to={consolePath({ admin, tab: "websockets" })}>
-                <Workflow /> WebSocket 连接
-              </Link>
-            </Button>
-            {selectedApp && (
-              <Button asChild>
-                <Link to={consolePath({ ...route, createConsumer: true })}>
-                  <Plus /> 创建消费者
-                </Link>
-              </Button>
-            )}
-          </div>
+        {admin && !isAudit && selectedApp && (
+          <Button asChild>
+            <Link to={consolePath({ ...route, createConsumer: true })}>
+              <Plus /> 创建消费者
+            </Link>
+          </Button>
         )}
       </div>
       <div className="flex flex-wrap gap-4">
@@ -1970,8 +1921,7 @@ function ConsoleSidebar({
               <SidebarMenu>
                 {(admin ? adminSections : userSections).map(
                   ({ id, label, icon: Icon }) => {
-                    const active =
-                      tab === id || (tab === "websockets" && id === "consumers")
+                    const active = tab === id
                     const auditLink =
                       keepAuditFilters && (id === "events" || id === "requests")
                     return (
@@ -2102,19 +2052,11 @@ export default function Console({
     [api, admin, appId, consumerId]
   )
   const loadSocket = useCallback(
-    async (signal: AbortSignal) => {
-      if (!admin) {
-        return api("getConsumerWebSocket", {
-          path: { appId: appId!, consumerId: consumerId! },
-          signal,
-        })
-      }
-      const result = await api("adminListConsumerWebSockets", {
-        query: { app_id: appId, consumer_id: consumerId, page_size: 1 },
+    (signal: AbortSignal) =>
+      api(admin ? "adminGetConsumerWebSocket" : "getConsumerWebSocket", {
+        path: { appId: appId!, consumerId: consumerId! },
         signal,
-      })
-      return result.data[0]
-    },
+      }),
     [api, admin, appId, consumerId]
   )
   const appDetail = useData(createConsumer ? loadApp : undefined, revision)
@@ -2148,26 +2090,6 @@ export default function Console({
         signal,
       }),
     [api, admin, appId, consumerId]
-  )
-  const loadWebSockets = useCallback<SearchPage<Socket>>(
-    (query, filters, signal) => {
-      const { app_id, consumer_id, state } = filters
-      if (
-        state !== undefined &&
-        state !== "connected" &&
-        state !== "disconnected" &&
-        state !== "disabled"
-      ) {
-        return Promise.reject(
-          new Error("连接状态应为 connected、disconnected 或 disabled")
-        )
-      }
-      return api("adminListConsumerWebSockets", {
-        query: { ...query, app_id, consumer_id, state },
-        signal,
-      })
-    },
-    [api]
   )
   const loadUsers = useCallback<SearchPage<User>>(
     (query, filters, signal) =>
@@ -2207,19 +2129,9 @@ export default function Console({
   )
   const loadRequests = useCallback<SearchPage<RequestAudit>>(
     (query, filters, signal) => {
-      const { authorization, request_id, method, path_template, from, to } =
-        filters
-      if (
-        authorization !== undefined &&
-        authorization !== "unauthenticated" &&
-        authorization !== "denied" &&
-        authorization !== "allowed"
-      ) {
-        return Promise.reject(new Error("无效的鉴权结果"))
-      }
+      const { request_id, method, path_template, from, to } = filters
       const params: operations["listOpenApiAudit"]["parameters"]["query"] = {
         ...query,
-        authorization,
         request_id,
         method,
         path_template,
@@ -2337,11 +2249,11 @@ export default function Console({
             appId={consumer.app_id}
             consumer={consumer}
           />
-          <ConsumerDeliveryFields consumer={consumer} />
+          <ConsumerResponseField consumer={consumer} />
         </>
       ),
       run: async (data) => {
-        const { chat_ids, event_types, ...policy } = consumerPolicy(data)
+        const { event_types, ...policy } = consumerPolicy(data)
         await api(admin ? "adminUpdateConsumer" : "updateConsumer", {
           path: { appId: consumer.app_id, consumerId: consumer.consumer_id },
           body: {
@@ -2350,7 +2262,6 @@ export default function Console({
               consumer.event_types.includes("*") && !data.has("events_changed")
                 ? undefined
                 : event_types,
-            chat_ids: chat_ids ?? null,
           },
         })
         return undefined
@@ -2727,38 +2638,6 @@ export default function Console({
             </>
           )}
 
-          {tab === "websockets" && admin && (
-            <SearchTable<Socket>
-              load={loadWebSockets}
-              revision={revision}
-              fields={[
-                ["app_id", "应用 ID"],
-                ["consumer_id", "消费者 ID"],
-                ["state", "状态"],
-              ]}
-              rowKey={(row) => row.consumer_id}
-              columns={[
-                { title: "App ID", render: (row) => row.app_id },
-                { title: "消费者", render: (row) => row.consumer_id },
-                {
-                  title: "状态",
-                  render: (row) => <Status value={row.state} />,
-                },
-                {
-                  title: "客户端 IP",
-                  render: (row) => row.connection?.client_ip ?? "—",
-                },
-                {
-                  title: "User-Agent",
-                  render: (row) => row.connection?.user_agent ?? "—",
-                },
-                {
-                  title: "最近心跳",
-                  render: (row) => date(row.connection?.last_ping_at),
-                },
-              ]}
-            />
-          )}
           {tab === "users" && admin && (
             <SearchTable<User>
               load={loadUsers}

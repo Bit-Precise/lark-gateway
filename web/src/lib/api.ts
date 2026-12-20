@@ -111,13 +111,3 @@ export function createAPI(mode: "user" | "admin" = "user"): API {
     return response.status === 204 ? (undefined as Success<K>) : response.json()
   }
 }
-
-export function list(value: FormDataEntryValue | null) {
-  return [
-    ...new Set(
-      String(value ?? "")
-        .split(/[\s,]+/)
-        .filter(Boolean)
-    ),
-  ]
-}

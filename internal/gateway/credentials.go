@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type credentialBucket struct {
@@ -89,7 +90,7 @@ func (s *Server) tenantToken(w http.ResponseWriter, r *http.Request) {
 		AppID  string `json:"app_id"`
 		Secret string `json:"app_secret"`
 	}
-	if err := decode(w, r, &in); err != nil || !appIDPattern.MatchString(in.AppID) || len(in.Secret) < 32 {
+	if err := decode(w, r, &in); err != nil || !appIDPattern.MatchString(in.AppID) || utf8.RuneCountInString(in.Secret) < 32 {
 		writeJSON(w, 400, map[string]any{"code": 99991663, "msg": "invalid app credentials"})
 		return
 	}
@@ -132,16 +133,12 @@ func (s *Server) sdkEndpoint(w http.ResponseWriter, r *http.Request) {
 		Secret          string `json:"AppSecret"`
 		ClientAssertion string `json:"ClientAssertion"`
 	}
-	if err := decode(w, r, &in); err != nil || !appIDPattern.MatchString(in.AppID) || len(in.Secret) < 32 {
+	if err := decode(w, r, &in); err != nil || !appIDPattern.MatchString(in.AppID) || utf8.RuneCountInString(in.Secret) < 32 || in.ClientAssertion != "" {
 		writeJSON(w, 400, map[string]any{"code": 514, "msg": "invalid app credentials"})
 		return
 	}
 	fail := func(code int, msg string) {
 		writeJSON(w, 200, map[string]any{"code": code, "msg": msg, "data": map[string]any{}})
-	}
-	if in.ClientAssertion != "" {
-		fail(514, "authentication failed")
-		return
 	}
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()

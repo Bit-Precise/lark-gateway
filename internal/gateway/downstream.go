@@ -61,6 +61,10 @@ func (u *upstreams) dropLocked(a *appRuntime, d *downstream) {
 }
 
 func (s *Server) acceptWebSocket(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, r)
+		return
+	}
 	q := r.URL.Query()
 	value, device := q.Get("ticket"), q.Get("device_id")
 	service, err := strconv.ParseInt(q.Get("service_id"), 10, 32)
@@ -119,7 +123,7 @@ func (s *Server) acceptWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Keep the generation stable across the upgrade and replace only on success.
-	socket, err := websocket.Accept(w, r, nil)
+	socket, err := websocket.Accept(&webSocketUpgradeResponse{ResponseWriter: w, request: r}, r, nil)
 	if err != nil {
 		u.mu.Unlock()
 		s.policyMu.Unlock()
@@ -139,6 +143,40 @@ func (s *Server) acceptWebSocket(w http.ResponseWriter, r *http.Request) {
 	s.policyMu.Unlock()
 	defer u.wg.Done()
 	d.run()
+}
+
+// The WebSocket library owns the upgrade and emits plain text on rejection.
+// Use the gateway error format until the connection has been upgraded.
+type webSocketUpgradeResponse struct {
+	http.ResponseWriter
+	request *http.Request
+	status  int
+}
+
+func (w *webSocketUpgradeResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *webSocketUpgradeResponse) WriteHeader(status int) {
+	if w.status != 0 {
+		return
+	}
+	w.status = status
+	switch status {
+	case http.StatusSwitchingProtocols:
+		w.ResponseWriter.WriteHeader(status)
+	case http.StatusBadRequest, http.StatusUpgradeRequired:
+		w.Header().Del("Connection")
+		w.Header().Del("Upgrade")
+		writeError(w.ResponseWriter, w.request, errInvalid)
+	case http.StatusForbidden:
+		writeError(w.ResponseWriter, w.request, errForbidden)
+	default:
+		writeError(w.ResponseWriter, w.request, errUnavailable)
+	}
+}
+
+func (w *webSocketUpgradeResponse) Write(body []byte) (int, error) {
+	// The JSON error was already written by WriteHeader.
+	return len(body), nil
 }
 
 func (d *downstream) queue(msg outbound) bool {
@@ -274,58 +312,5 @@ func (s *Server) getWebSocket(w http.ResponseWriter, r *http.Request, u user) er
 	}
 	noCache(w)
 	writeJSON(w, 200, result)
-	return nil
-}
-
-func (s *Server) listWebSockets(w http.ResponseWriter, r *http.Request, _ user) error {
-	q := r.URL.Query()
-	p, err := pageParams(r)
-	if err != nil {
-		return err
-	}
-	ctx := r.Context()
-	filter := q.Get("state")
-	if filter != "" && !amongst(filter, "connected", "disconnected", "disabled") {
-		return errInvalid
-	}
-	from := consumerJoin + "WHERE c.status<>'deleted' AND a.status<>'deleted'"
-	args := []any{}
-	if app := q.Get("app_id"); app != "" {
-		if !appIDPattern.MatchString(app) {
-			return errInvalid
-		}
-		from += " AND a.app_id=" + bind(len(args)+1)
-		args = append(args, app)
-	}
-	if consumer := q.Get("consumer_id"); consumer != "" {
-		if !validUUID(consumer) {
-			return errInvalid
-		}
-		from += " AND c.id=lower(" + bind(len(args)+1) + ")"
-		args = append(args, consumer)
-	}
-	s.policyMu.Lock()
-	defer s.policyMu.Unlock()
-	consumers, err := records(ctx, s.db, "SELECT "+consumerColumns+from+" ORDER BY a.app_id,c.id", args, scanConsumer)
-	if err != nil {
-		return err
-	}
-	result := make([]socketView, 0, len(consumers))
-	s.upstream.mu.Lock()
-	for _, c := range consumers {
-		entry := s.upstream.socketStatus(c)
-		if filter == "" || entry.State == filter {
-			result = append(result, entry)
-		}
-	}
-	s.upstream.mu.Unlock()
-	out := slicePage(result, p)
-	for i := range out.Data {
-		if err := s.addLastDisconnect(ctx, &out.Data[i]); err != nil {
-			return err
-		}
-	}
-	noCache(w)
-	writeJSON(w, 200, out)
 	return nil
 }

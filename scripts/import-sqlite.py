@@ -16,7 +16,7 @@ import urllib.parse
 TABLES = (
     ("apps", "id app_id encrypted_secret credential_version status app_name avatar_url deleted_at"),
     ("users", "id issuer subject nickname picture email"),
-    ("consumers", "id app_uuid name status secret_hash version allow_response event_types scopes chat_ids deleted_at"),
+    ("consumers", "id app_uuid name status secret_hash version allow_response event_types scopes deleted_at"),
     ("members", "id consumer_id user_id role deleted_at"),
     ("tenant_tokens", "hash consumer_id version expires"),
     ("event_audit", "id ts app_uuid consumer_id data"),

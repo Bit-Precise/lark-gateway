@@ -35,15 +35,14 @@ RESPONSE = re.compile(r"(?m)^## (?:响应|SDK|返回|错误码)")
 AUTH = re.compile(r"(?:tenant|app|user)_access_token")
 METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
 
-# The permission text ties these alternatives to the target in the request body.
-# Requiring both target scopes lets the gateway keep the body opaque.
-SCOPE_OVERRIDES = {
-    ("POST", "/open-apis/message/v4/batch_send"): [
-        [identity, "im:message:send_multi_depts", "im:message:send_multi_users"]
-        for identity in ("im:message", "im:message:send_as_bot")
-    ],
-    ("GET", "/open-apis/helpdesk/v1/categories"): [["helpdesk:all:readonly"]],
-}
+# The batch-send document requires a sending scope and at least one target
+# scope. The target-specific check is performed by Feishu on the original body.
+# https://open.feishu.cn/document/server-docs/im-v1/batch_message/send-messages-in-batches.md
+BATCH_SEND_SCOPES = [
+    [identity, target]
+    for identity in ("im:message", "im:message:send_as_bot")
+    for target in ("im:message:send_multi_depts", "im:message:send_multi_users")
+]
 # These app administration operations can change the identity or permissions
 # of the shared upstream app, or read application credentials.
 CREDENTIAL_PREFIXES = (
@@ -60,6 +59,9 @@ APP_GRANT_ROUTES = {
     ("PATCH", APP_GRANT_PREFIX + "visibility"),
     ("PUT", APP_GRANT_PREFIX + "owner"),
     ("PUT", APP_GRANT_PREFIX + "collaborators"),
+    # These official endpoints change grants or the event delivery destination.
+    ("PATCH", "/open-apis/application/v7/applications/{app_id}/config"),
+    ("POST", "/open-apis/application/v7/applications/{app_id}/publish"),
 }
 # The CLI's alternative scopes can include grants for user identity on
 # methods that also support tenant tokens.
@@ -78,14 +80,36 @@ CLI_FIELD_SCOPES = {
 }
 
 
-# User-only subscriptions outside the CLI catalog.
-USER_EVENT_PREFIXES = (
-    "calendar.calendar.",
-    "mail.user_mailbox.",
-    "auth.user_access_token.",
-    "vc.meeting.participant_meeting_",
-    "vc.recording.recording_",
-)
+# The subscription endpoints for these events explicitly require a user token.
+CALENDAR_SUBSCRIPTIONS = {
+    "calendar.calendar.changed_v4": "calendar/subscription.md",
+    "calendar.calendar.acl.created_v4": "calendar-acl/subscription.md",
+    "calendar.calendar.acl.deleted_v4": "calendar-acl/subscription.md",
+    "calendar.calendar.event.changed_v4": "calendar-event/subscription.md",
+}
+
+# Explicit paths for ambiguous field names or invalid JSON examples. Each path
+# is taken from the event's own field table and payload example.
+EVENT_FIELD_PATHS = {
+    "approval.instance.trip_group_update_v4": {
+        "$.event.object.start_user.id.user_id": "user_id",
+        "$.event.object.trip_peers[].id.user_id": "user_id",
+    },
+    "helpdesk.ticket_message.created_v1": {
+        "$.event.sender_id.user_id": "user_id",
+    },
+}
+
+# https://open.feishu.cn/document/server-docs/contact-v3/scope/events/updated.md
+SCOPE_UPDATE_FIELD_LOCATIONS = {
+    "department_id": ("departments[]",),
+    "department_path": ("users[]",),
+    "i18n_name": ("departments[]",),
+    "leader_user_id": ("departments[]", "users[]"),
+    "name": ("departments[]", "users[]"),
+    "status": ("departments[]", "users[]"),
+    "member_count": ("departments[]",),
+}
 
 # These subscription endpoints are declared in the respective pre-consume
 # hooks, outside both CLI catalogs and the public Markdown index.
@@ -180,7 +204,7 @@ def read_cli_events(read):
         rule = {"type": kind, "label": label, "source": CLI_SOURCE + CLI_EVENT_LIST}
         if kind == "app_ticket":
             rule["excluded"] = "credential_event"
-        elif "bot" not in entry.get("auth_types", ()):
+        elif entry.get("auth_types") and "bot" not in entry["auth_types"]:
             rule["excluded"] = "user_subscription"
         else:
             scopes = sorted(set(entry.get("scopes", ())))
@@ -228,7 +252,42 @@ def event_example_field_paths(kind, content, field_groups):
     return dict(sorted(paths.items()))
 
 
+def documented_event_field_paths(kind, content, rows, field_groups):
+    paths = event_example_field_paths(kind, content, field_groups)
+    paths.update(EVENT_FIELD_PATHS.get(kind, {}))
+    documented = {}
+    for path, name in paths.items():
+        groups = field_groups[name]
+        if kind == "contact.scope.updated_v3" and name in SCOPE_UPDATE_FIELD_LOCATIONS:
+            # This page documents separate department and user fields that
+            # share the same names, as well as unrelated user-group fields.
+            parent = path.split(".")[-2]
+            locations = SCOPE_UPDATE_FIELD_LOCATIONS[name]
+            if parent not in locations:
+                continue
+            if len(locations) == 2:
+                namespace = "contact:department." if parent == "departments[]" else "contact:user."
+                groups = {group for group in groups if any(scope.startswith(namespace) for scope in group)}
+        elif name == "name" and kind in (
+            "contact.user.created_v3", "contact.user.deleted_v3", "contact.user.updated_v3"
+        ):
+            if path not in ("$.event.object.name", "$.event.old_object.name"):
+                continue
+        elif name != "user_id" and any(
+            not FIELD_PERMISSIONS.search(row) for row in rows.get(name, ())
+        ):
+            # A matching name alone cannot determine which documented field
+            # the permission applies to.
+            continue
+        if groups:
+            documented[path] = sorted(groups)
+    return dict(sorted(documented.items()))
+
+
 def event_from_doc(url, content, cli_events):
+    if url.endswith("/application-v6/event/app_ticket-events.md") and content.startswith("# app_ticket 事件"):
+        # This credential event has a V1 example instead of an event metadata table.
+        return {"type": "app_ticket", "label": "app_ticket 事件", "source": url, "excluded": "credential_event"}
     if not re.search(r"(?m)^\s*\|?\s*(?:事件类型|回调类型)\s*\|", content):
         return None
     rows = table_rows(content)
@@ -241,7 +300,8 @@ def event_from_doc(url, content, cli_events):
     cli = cli_events.get(kind)
     if cli:
         rule["cli_source"] = cli["source"]
-    if "Custom App" not in " ".join(rows.get("支持的应用类型", ())):
+    app_types = " ".join(rows.get("支持的应用类型", ()))
+    if "Custom App" not in app_types and "Store App" in app_types:
         rule["excluded"] = "custom_app_unsupported"
         return rule
     if kind == "app_ticket":
@@ -250,16 +310,17 @@ def event_from_doc(url, content, cli_events):
     if cli and "excluded" in cli:
         rule["excluded"] = cli["excluded"]
         return rule
-    if not cli and kind.startswith(USER_EVENT_PREFIXES):
+    if kind in CALENDAR_SUBSCRIPTIONS:
         rule["excluded"] = "user_subscription"
+        rule["identity_source"] = (
+            "https://open.feishu.cn/document/server-docs/calendar-v4/" + CALENDAR_SUBSCRIPTIONS[kind]
+        )
         return rule
     # CLI scopes are preflight checks for `event consume`, which can also
     # make extra API calls. Use the documented scopes for the original frame.
     groups = permissions_from_doc(rows, content)
-    if not groups:
-        rule["excluded"] = "permission_metadata_missing"
-        return rule
-    rule["scopes"] = groups
+    if groups:
+        rule["scopes"] = groups
     callback = "回调类型" in rows
     if cli and callback != cli.get("callback", False):
         raise RuntimeError(f"Conflicting Lark CLI subscription type for {kind}")
@@ -287,13 +348,9 @@ def event_from_doc(url, content, cli_events):
         scope = "contact:user.employee_id:readonly"
         field_groups.setdefault("user_id", set()).add((scope,))
         documented.remove(scope)
-    if field_groups:
-        rule["fields"] = {key: sorted(groups) for key, groups in sorted(field_groups.items())}
-        paths = event_example_field_paths(kind, content, field_groups)
-        if paths:
-            rule["field_paths"] = paths
-    if documented:
-        rule["required_fields"] = sorted(documented)
+    paths = documented_event_field_paths(kind, content, rows, field_groups)
+    if paths:
+        rule["field_paths"] = paths
     return rule
 
 
@@ -313,7 +370,8 @@ def route_from_doc(url, content, cli_routes):
     cli = cli_routes.get(route_key(route))
     if cli:
         route = {**cli, "path": path, "documentation": url}
-    auth = re.sub(r"https?://[^\s)<]+", "", " ".join(rows.get("authorization", ())))
+    auth = re.sub(r"https?://[^\s)<]+", "", " ".join(rows.get("authorization", []) + rows.get("凭证要求", [])))
+    token_types = set(AUTH.findall(auth))
     application_types = " ".join(rows.get("支持的应用类型", ()))
     if is_credential_route(route):
         excluded = "credential_or_grant"
@@ -321,12 +379,12 @@ def route_from_doc(url, content, cli_routes):
         excluded = "store_app_only"
     elif cli and "excluded" in cli:
         excluded = cli["excluded"]
-    elif not cli and "tenant_access_token" not in AUTH.findall(auth):
+    elif not cli and token_types and "tenant_access_token" not in token_types:
         excluded = "tenant_token_unsupported"
     else:
-        groups = SCOPE_OVERRIDES.get((method, path))
-        if not groups:
-            groups = cli["scopes"] if cli else permissions_from_doc(rows, content)
+        groups = cli.get("scopes") if cli else permissions_from_doc(rows, content)
+        if (method, path) == ("POST", "/open-apis/message/v4/batch_send"):
+            groups = BATCH_SEND_SCOPES
         fields_text = " ".join(rows.get("字段权限要求", ()))
         inline_fields = [
             line.split("字段权限要求", 1)[1]
@@ -335,13 +393,11 @@ def route_from_doc(url, content, cli_routes):
         ]
         fields = set(scope_codes("\n".join([fields_text, *inline_fields])))
         fields.update(route.get("fields", ()))
-        if not groups or (fields_text and not scope_codes(fields_text)):
-            excluded = "permission_metadata_missing"
-        else:
-            excluded = None
+        excluded = None
+        if groups:
             route["scopes"] = groups
-            if fields:
-                route["fields"] = sorted(fields)
+        if fields:
+            route["fields"] = sorted(fields)
     if excluded:
         route.pop("scopes", None)
         route.pop("fields", None)
@@ -412,15 +468,14 @@ def read_cli_routes(read, pool):
                 route["trailing_slash"] = True
             if is_credential_route(route):
                 route["excluded"] = "credential_or_grant"
-            elif "tenant" not in method.get("accessTokens", ()):
+            elif method.get("accessTokens") and "tenant" not in method["accessTokens"]:
                 route["excluded"] = "tenant_token_unsupported"
-            elif groups := cli_scope_groups(method):
-                route["scopes"] = groups
+            else:
+                if groups := cli_scope_groups(method):
+                    route["scopes"] = groups
                 fields = sorted(set(cli_field_scopes(method.get("responseBody", {}))))
                 if fields:
                     route["fields"] = fields
-            else:
-                route["excluded"] = "permission_metadata_missing"
             key = route_key(route)
             if key in routes:
                 raise RuntimeError(f"Duplicate Lark CLI route: {key}")
@@ -473,8 +528,8 @@ def main():
     routes = cli_routes | routes
     events = cli_events | events
     add_cli_subscriptions(routes, cli_events)
-    allowed = sum("scopes" in route for route in routes.values())
-    event_count = sum("scopes" in rule for rule in events.values())
+    allowed = sum("excluded" not in route for route in routes.values())
+    event_count = sum("excluded" not in rule for rule in events.values())
     if allowed < 1000 or event_count < 150:
         raise RuntimeError(f"Incomplete Feishu catalog: {allowed} HTTP routes and {event_count} events from {len(documents)} documents")
     write_catalog(OUTPUT, (routes[key] for key in sorted(routes, key=lambda key: (key[1], key[0]))))
