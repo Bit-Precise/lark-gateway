@@ -47,12 +47,14 @@ func (s *Server) management() {
 	}
 	consumer := api + "/apps/{appId}/consumers/{consumerId}"
 	s.route("GET "+consumer+"/websockets", false, s.getWebSocket)
-	for path, source := range map[string]auditSource{"/events": eventAudits, "/requests": requestAudits} {
-		s.route("GET "+admin+path, true, s.audit(true, source, false))
-		s.route("GET "+admin+path+"/detail", true, s.audit(true, source, true))
-		s.route("GET "+consumer+path, false, s.audit(false, source, false))
-		s.route("GET "+consumer+path+"/detail", false, s.audit(false, source, true))
-	}
+	s.route("GET "+admin+"/events", true, s.eventAuditHandler(true, false))
+	s.route("GET "+admin+"/events/detail", true, s.eventAuditHandler(true, true))
+	s.route("GET "+admin+"/requests", true, s.requestAudit(true, false))
+	s.route("GET "+admin+"/requests/detail", true, s.requestAudit(true, true))
+	s.route("GET "+consumer+"/events", false, s.eventAuditHandler(false, false))
+	s.route("GET "+consumer+"/events/detail", false, s.eventAuditHandler(false, true))
+	s.route("GET "+consumer+"/requests", false, s.requestAudit(false, false))
+	s.route("GET "+consumer+"/requests/detail", false, s.requestAudit(false, true))
 }
 
 func (s *Server) route(pattern string, admin bool, handler action) {

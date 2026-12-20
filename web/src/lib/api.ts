@@ -12,7 +12,10 @@ export type App = Schemas["App"]
 export type Consumer = Schemas["Consumer"]
 export type ConsumerOption = Schemas["ConsumerOption"]
 export type Socket = Schemas["ConsumerWebSocketStatus"]
-export type Audit = Schemas["EventAuditRecord"] | Schemas["OpenApiAuditRecord"]
+export type EventAuditSummary = Schemas["EventAuditSummary"]
+export type EventAuditDetails = Schemas["EventAuditDetails"]
+export type EventAuditRecord = Schemas["EventAuditRecord"]
+export type RequestAudit = Schemas["OpenApiAuditRecord"]
 export type ResourceStatus = Schemas["ResourceStatus"]
 export type Page<T> = Omit<Success<"listApps">, "data"> & { data: T[] }
 

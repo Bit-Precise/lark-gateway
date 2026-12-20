@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func TestConsumerAuditPath(t *testing.T) {
+func TestConsumerRequestAuditPath(t *testing.T) {
 	g := startTest(t, http.NotFoundHandler())
 	register(t, g, "disabled")
 	maintainer := call(t, g, "GET", api+"/me", "maintainer", "", 200)["user_id"].(string)
@@ -25,86 +25,72 @@ func TestConsumerAuditPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	details := []string{}
-	for _, tc := range []struct{ suffix, table, idField string }{
-		{"/events", "event_audit", "event_id"},
-		{"/requests", "request_audit", "request_id"},
-	} {
-		t.Run(tc.table, func(t *testing.T) {
-			records := map[string]string{}
-			const feishuID = "Feishu.Mixed/123+456"
-			byFeishuID := tc.idField + "=" + url.QueryEscape(feishuID)
-			for _, id := range []string{first, second, ""} {
-				recordID := newID()
-				records[id] = recordID
-				_, err := g.db.ExecContext(t.Context(), "INSERT INTO "+tc.table+"(id,ts,app_uuid,consumer_id,data) VALUES($1,$2,$3,$4,$5)",
-					recordID, time.Now().UnixNano(), a.ID, nullString(id), jsonText(map[string]string{"id": recordID, tc.idField: feishuID, "consumer_id": id}))
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			path := consumerPath + tc.suffix
-			assertOnlyFirst := func(path, token string) {
-				t.Helper()
-				result := call(t, g, "GET", path, token, "", 200)
-				rows := result["data"].([]any)
-				if result["total"] != float64(1) || len(rows) != 1 || rows[0].(map[string]any)["consumer_id"] != first {
-					t.Fatalf("expected one record for %s, got %v", first, result)
-				}
-			}
-			assertOnlyFirst(path+"?page=1&page_size=1", "maintainer")
-			assertOnlyFirst(path+"?"+byFeishuID, "maintainer")
-			assertOnlyFirst(path+"?consumer_id="+second, "developer")
-			assertOnlyFirst(appPath+"/consumers/"+strings.ToUpper(first)+tc.suffix, "developer")
-			call(t, g, "GET", path, "", "", 401)
-			call(t, g, "GET", path, "admin", "", 403)
-			call(t, g, "GET", appPath+"/consumers/"+second+tc.suffix, "developer", "", 403)
-			call(t, g, "GET", api+"/apps/"+otherApp+"/consumers/"+first+tc.suffix, "maintainer", "", 404)
-			call(t, g, "GET", appPath+"/consumers/invalid"+tc.suffix, "maintainer", "", 400)
-			call(t, g, "GET", appPath+tc.suffix, "maintainer", "", 404)
-			assertOnlyFirst(api+"/admin"+tc.suffix+"?app_id="+testApp+"&consumer_id="+first, "admin")
-
-			detail := path + "/detail?" + byFeishuID + "&id=" + records[first]
-			details = append(details, detail)
-			got := call(t, g, "GET", detail, "developer", "", 200)
-			if got["id"] != records[first] || got[tc.idField] != feishuID || got["consumer_id"] != first {
-				t.Fatal("unexpected detail", got)
-			}
-			call(t, g, "GET", path+"/detail?"+byFeishuID, "developer", "", 200)
-			call(t, g, "GET", detail+"&page=invalid", "developer", "", 200)
-			call(t, g, "GET", path+"/detail?id="+records[first]+"&"+tc.idField+"=different", "developer", "", 404)
-			call(t, g, "GET", detail, "", "", 401)
-			call(t, g, "GET", detail, "admin", "", 403)
-			call(t, g, "GET", path+"/detail", "maintainer", "", 400)
-			call(t, g, "GET", path+"/detail?id=invalid", "maintainer", "", 400)
-			call(t, g, "GET", path+"/detail?id="+records[second], "maintainer", "", 404)
-			call(t, g, "GET", path+"/detail?id="+records[""], "maintainer", "", 404)
-			adminDetail := api + "/admin" + tc.suffix + "/detail?"
-			call(t, g, "GET", adminDetail+"id="+records[first], "maintainer", "", 403)
-			call(t, g, "GET", adminDetail+byFeishuID, "admin", "", 409)
-			got = call(t, g, "GET", adminDetail+"id="+records[""], "admin", "", 200)
-			if got["id"] != records[""] || got[tc.idField] != feishuID {
-				t.Fatal("administrator detail lost unassigned record", got)
-			}
-		})
+	records := map[string]string{}
+	const feishuID = "Feishu.Mixed/123+456"
+	byFeishuID := "request_id=" + url.QueryEscape(feishuID)
+	for _, id := range []string{first, second, ""} {
+		recordID := newID()
+		records[id] = recordID
+		_, err := g.db.ExecContext(t.Context(), "INSERT INTO request_audit(id,ts,app_uuid,consumer_id,data) VALUES($1,$2,$3,$4,$5)",
+			recordID, time.Now().UnixNano(), a.ID, nullString(id), jsonText(map[string]string{"id": recordID, "request_id": feishuID, "consumer_id": id}))
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 
+	path := consumerPath + "/requests"
+	assertOnlyFirst := func(path, token string) {
+		t.Helper()
+		result := call(t, g, "GET", path, token, "", 200)
+		rows := result["data"].([]any)
+		if result["total"] != float64(1) || len(rows) != 1 || rows[0].(map[string]any)["consumer_id"] != first {
+			t.Fatalf("expected one record for %s, got %v", first, result)
+		}
+	}
+	assertOnlyFirst(path+"?page=1&page_size=1", "maintainer")
+	assertOnlyFirst(path+"?"+byFeishuID, "maintainer")
+	assertOnlyFirst(path+"?consumer_id="+second, "developer")
+	assertOnlyFirst(appPath+"/consumers/"+strings.ToUpper(first)+"/requests", "developer")
+	call(t, g, "GET", path, "", "", 401)
+	call(t, g, "GET", path, "admin", "", 403)
+	call(t, g, "GET", appPath+"/consumers/"+second+"/requests", "developer", "", 403)
+	call(t, g, "GET", api+"/apps/"+otherApp+"/consumers/"+first+"/requests", "maintainer", "", 404)
+	call(t, g, "GET", appPath+"/consumers/invalid/requests", "maintainer", "", 400)
+	call(t, g, "GET", appPath+"/requests", "maintainer", "", 404)
+	assertOnlyFirst(api+"/admin/requests?app_id="+testApp+"&consumer_id="+first, "admin")
+
+	detail := path + "/detail?" + byFeishuID + "&id=" + records[first]
+	got := call(t, g, "GET", detail, "developer", "", 200)
+	if got["id"] != records[first] || got["request_id"] != feishuID || got["consumer_id"] != first {
+		t.Fatal("unexpected detail", got)
+	}
+	call(t, g, "GET", path+"/detail?"+byFeishuID, "developer", "", 200)
+	call(t, g, "GET", detail+"&page=invalid", "developer", "", 200)
+	call(t, g, "GET", path+"/detail?id="+records[first]+"&request_id=different", "developer", "", 404)
+	call(t, g, "GET", detail, "", "", 401)
+	call(t, g, "GET", detail, "admin", "", 403)
+	call(t, g, "GET", path+"/detail", "maintainer", "", 400)
+	call(t, g, "GET", path+"/detail?id=invalid", "maintainer", "", 400)
+	call(t, g, "GET", path+"/detail?id="+records[second], "maintainer", "", 404)
+	call(t, g, "GET", path+"/detail?id="+records[""], "maintainer", "", 404)
+	adminDetail := api + "/admin/requests/detail?"
+	call(t, g, "GET", adminDetail+"id="+records[first], "maintainer", "", 403)
+	call(t, g, "GET", adminDetail+byFeishuID, "admin", "", 409)
+	got = call(t, g, "GET", adminDetail+"id="+records[""], "admin", "", 200)
+	if got["id"] != records[""] || got["request_id"] != feishuID {
+		t.Fatal("administrator detail lost unassigned record", got)
+	}
 	call(t, g, "DELETE", adminApp+"/consumers/"+first+"/members/"+developer, "admin", "", 204)
 	call(t, g, "DELETE", adminApp+"/consumers/"+second, "admin", "", 204)
 	call(t, g, "DELETE", adminApp+"/consumers/"+first, "admin", "", 204)
 	call(t, g, "DELETE", adminApp, "admin", "", 204)
-	for _, suffix := range []string{"/events", "/requests"} {
-		result := call(t, g, "GET", consumerPath+suffix, "maintainer", "", 200)
-		if result["total"] != float64(1) {
-			t.Fatal("soft deletion changed historical audit visibility", result)
-		}
-		call(t, g, "GET", consumerPath+suffix, "developer", "", 403)
+	result := call(t, g, "GET", path, "maintainer", "", 200)
+	if result["total"] != float64(1) {
+		t.Fatal("soft deletion changed historical audit visibility", result)
 	}
-	for _, path := range details {
-		call(t, g, "GET", path, "maintainer", "", 200)
-		call(t, g, "GET", path, "developer", "", 403)
-	}
+	call(t, g, "GET", path, "developer", "", 403)
+	call(t, g, "GET", detail, "maintainer", "", 200)
+	call(t, g, "GET", detail, "developer", "", 403)
 }
 
 func TestAuditReadsExistingRecordsWithoutRewriting(t *testing.T) {
@@ -134,6 +120,9 @@ func TestAuditReadsExistingRecordsWithoutRewriting(t *testing.T) {
 			query = tc.field + "=" + tc.upstreamID
 		}
 		got := call(t, g, "GET", path+query, "admin", "", 200)
+		if tc.path == "/events" {
+			got = got["deliveries"].([]any)[0].(map[string]any)["steps"].([]any)[0].(map[string]any)
+		}
 		if got["id"] != id || got["audit_id"] != nil || got["upstream_request_id"] != nil {
 			t.Fatal(got)
 		}

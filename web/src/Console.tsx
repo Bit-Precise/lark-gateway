@@ -13,6 +13,8 @@ import {
   ChevronLeft,
   ChevronRight,
   CircleAlert,
+  CircleCheck,
+  CircleMinus,
   ClipboardList,
   Layers,
   LogOut,
@@ -102,6 +104,16 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
+import {
+  Trace,
+  TraceCollapsible,
+  TraceCollapsibleContent,
+  TraceCollapsibleTrigger,
+  TraceDescription,
+  TraceIcon,
+  TraceLine,
+  TraceTitle,
+} from "@/components/ui/trace"
 import type { operations } from "@/lib/openapi.generated"
 import {
   consolePath,
@@ -112,12 +124,15 @@ import {
   list,
   type API,
   type App,
-  type Audit,
   type Consumer,
   type ConsumerOption,
+  type EventAuditDetails,
+  type EventAuditRecord,
+  type EventAuditSummary,
   type Member,
   type Page,
   type Profile,
+  type RequestAudit,
   type ResourceStatus,
   type Socket,
   type User,
@@ -1269,85 +1284,112 @@ function SearchTable<T>({
   )
 }
 
-function Audits({
+function AuditLink({
+  route,
+  query,
+  children,
+}: {
+  route: ConsoleRoute
+  query: URLSearchParams
+  children: ReactNode
+}) {
+  return (
+    <Button size="sm" variant="link" className="px-0 font-mono text-xs" asChild>
+      <Link
+        to={consolePath({ ...route, auditDetail: true }) + "?" + query}
+        state={{ auditList: consolePath(route) }}
+      >
+        {children}
+      </Link>
+    </Button>
+  )
+}
+
+function EventAudits({
   load,
   route,
   revision,
 }: {
-  load: SearchPage<Audit>
+  load: SearchPage<EventAuditSummary>
   route: ConsoleRoute
   revision: number
 }) {
-  const events = route.tab === "events"
-  const fields: [string, string][] = []
-  if (events)
-    fields.push(
-      ["event_id", "飞书事件 ID"],
-      ["event_type", "事件类型"],
-      ["delivery_id", "投递 ID"],
-      ["stage", "处理环节"]
-    )
-  else
-    fields.push(
-      ["request_id", "飞书请求 ID"],
-      ["method", "HTTP 方法"],
-      ["path_template", "路径模板"],
-      ["authorization", "鉴权结果"]
-    )
   return (
-    <SearchTable<Audit>
+    <SearchTable<EventAuditSummary>
       load={load}
       revision={revision}
-      fields={fields}
+      fields={[
+        ["event_id", "飞书事件 ID"],
+        ["event_type", "事件类型"],
+        ["delivery_id", "投递 ID"],
+        ["stage", "处理环节"],
+      ]}
       dateRange
       rowKey={(row) => row.id}
       columns={[
         {
-          title: events ? "飞书事件 ID" : "飞书请求 ID",
+          title: "飞书事件 ID",
           render: (row) => {
-            const feishuId =
-              "occurred_at" in row ? row.event_id : row.request_id
-            const query = new URLSearchParams()
-            if (feishuId)
-              query.set(events ? "event_id" : "request_id", feishuId)
-            query.set("id", row.id)
+            const query = new URLSearchParams(
+              row.event_id ? { event_id: row.event_id } : { id: row.id }
+            )
+            if (route.admin) query.set("app_id", row.app_id)
             return (
-              <Button
-                size="sm"
-                variant="link"
-                className="px-0 font-mono text-xs"
-                asChild
-              >
-                <Link
-                  to={
-                    consolePath({ ...route, auditDetail: true }) + "?" + query
-                  }
-                  state={{ auditList: consolePath(route) }}
-                >
-                  {feishuId ?? "未返回"}
-                </Link>
-              </Button>
+              <AuditLink route={route} query={query}>
+                {row.event_id ?? "未返回"}
+              </AuditLink>
             )
           },
         },
+        { title: "事件类型", render: (row) => row.event_type ?? "—" },
+        { title: "最近处理时间", render: (row) => date(row.last_seen_at) },
+        { title: "投递次数", render: (row) => row.delivery_count },
+        { title: "飞书 App ID", render: (row) => <code>{row.app_id}</code> },
+      ]}
+    />
+  )
+}
+
+function RequestAudits({
+  load,
+  route,
+  revision,
+}: {
+  load: SearchPage<RequestAudit>
+  route: ConsoleRoute
+  revision: number
+}) {
+  return (
+    <SearchTable<RequestAudit>
+      load={load}
+      revision={revision}
+      fields={[
+        ["request_id", "飞书请求 ID"],
+        ["method", "HTTP 方法"],
+        ["path_template", "路径模板"],
+        ["authorization", "鉴权结果"],
+      ]}
+      dateRange
+      rowKey={(row) => row.id}
+      columns={[
         {
-          title: "时间",
-          render: (row) =>
-            date("occurred_at" in row ? row.occurred_at : row.started_at),
+          title: "飞书请求 ID",
+          render: (row) => {
+            const query = new URLSearchParams({ id: row.id })
+            if (row.request_id) query.set("request_id", row.request_id)
+            return (
+              <AuditLink route={route} query={query}>
+                {row.request_id ?? "未返回"}
+              </AuditLink>
+            )
+          },
         },
+        { title: "时间", render: (row) => date(row.started_at) },
         {
-          title: events ? "事件" : "请求",
-          render: (row) =>
-            "method" in row
-              ? `${row.method} ${row.path_template ?? ""}`
-              : row.event_type,
+          title: "请求",
+          render: (row) => `${row.method} ${row.path_template ?? ""}`,
         },
-        {
-          title: "结果",
-          render: (row) => (
-            <Status value={"result" in row ? row.result : row.status} />
-          ),
-        },
+        { title: "结果", render: (row) => <Status value={row.status} /> },
         {
           title: "应用 / 消费者",
           render: (row) => (
@@ -1369,6 +1411,7 @@ const auditFieldLabels: Record<string, string> = {
   request_id: "飞书请求 ID",
   app_id: "飞书 App ID",
   consumer_id: "消费者 ID",
+  consumer_name: "消费者",
   occurred_at: "事件时间",
   started_at: "请求时间",
   event_type: "事件类型",
@@ -1407,6 +1450,7 @@ function AuditDetails({
   const params = new URLSearchParams(search)
   const id = params.get("id") || undefined
   const feishuId = params.get(events ? "event_id" : "request_id") || undefined
+  const eventApp = events ? params.get("app_id") || undefined : undefined
   const previous =
     typeof state?.auditList === "string"
       ? matchConsoleRoute(state.auditList)
@@ -1416,11 +1460,11 @@ function AuditDetails({
       ? consolePath(previous)
       : consolePath({ ...route, auditDetail: false })
   const load = useCallback(
-    (signal: AbortSignal): Promise<Audit> => {
+    (signal: AbortSignal): Promise<EventAuditDetails | RequestAudit> => {
       if (admin) {
         return events
           ? api("adminGetEventAudit", {
-              query: { id, event_id: feishuId },
+              query: { id, event_id: feishuId, app_id: eventApp },
               signal,
             })
           : api("adminGetOpenApiAudit", {
@@ -1441,7 +1485,7 @@ function AuditDetails({
             signal,
           })
     },
-    [api, admin, appId, consumerId, id, feishuId, events]
+    [api, admin, appId, consumerId, id, feishuId, events, eventApp]
   )
   const result = useData(load, revision)
   return (
@@ -1456,26 +1500,147 @@ function AuditDetails({
       </h1>
       {!result && <Skeleton className="h-24 w-full" />}
       {result?.error && <ErrorAlert message={result.error} />}
-      {result?.value && (
-        <Card>
+      {result?.value &&
+        ("deliveries" in result.value ? (
+          <EventTimeline event={result.value} />
+        ) : (
+          <Card>
+            <CardContent>
+              <AuditFields record={result.value} />
+            </CardContent>
+          </Card>
+        ))}
+    </>
+  )
+}
+
+function AuditFields({ record }: { record: object }) {
+  return (
+    <dl className="grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-3">
+      {Object.entries(record).map(([field, value]) => (
+        <div key={field}>
+          <dt className="text-muted-foreground">
+            {auditFieldLabels[field] ?? field}
+          </dt>
+          <dd className="wrap-anywhere">
+            {field === "occurred_at" || field === "started_at"
+              ? date(value)
+              : String(value ?? "—")}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
+const eventStageLabels: Record<EventAuditRecord["stage"], string> = {
+  received: "网关收到飞书事件",
+  delivery: "网关分发给消费者",
+  consumer_reply: "网关收到消费者的回复",
+  upstream_ack: "网关向飞书回复",
+  reply_copy: "网关转发回包副本",
+}
+
+const eventResultLabels: Record<EventAuditRecord["result"], string> = {
+  received: "已接收",
+  written: "已写出",
+  accepted: "回包已接受",
+  skipped: "已跳过",
+  rejected: "已拒绝",
+  timeout: "超时",
+  failed: "失败",
+}
+
+function EventTimeline({ event }: { event: EventAuditDetails }) {
+  const formatTime = new Intl.DateTimeFormat(undefined, {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    fractionalSecondDigits: 3,
+  })
+  return (
+    <>
+      <Card>
+        <CardContent>
+          <AuditFields
+            record={{
+              event_id: event.event_id,
+              event_type: event.event_type,
+              app_id: event.app_id,
+            }}
+          />
+        </CardContent>
+      </Card>
+      {event.deliveries.map(({ delivery_id, steps }, index) => (
+        <Card key={delivery_id ?? steps[0]?.id}>
+          <CardHeader>
+            <CardTitle>投递 {index + 1}</CardTitle>
+            {delivery_id && (
+              <CardDescription className="break-all">
+                <code>{delivery_id}</code>
+              </CardDescription>
+            )}
+          </CardHeader>
           <CardContent>
-            <dl className="grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-3">
-              {Object.entries(result.value).map(([field, value]) => (
-                <div key={field}>
-                  <dt className="text-muted-foreground">
-                    {auditFieldLabels[field] ?? field}
-                  </dt>
-                  <dd className="wrap-anywhere">
-                    {field === "occurred_at" || field === "started_at"
-                      ? date(value)
-                      : String(value ?? "—")}
-                  </dd>
-                </div>
-              ))}
-            </dl>
+            <Trace role="list">
+              {steps.map((step) => {
+                const error =
+                  step.result === "failed" ||
+                  step.result === "rejected" ||
+                  step.result === "timeout"
+                const ResultIcon = error
+                  ? CircleAlert
+                  : step.result === "skipped"
+                    ? CircleMinus
+                    : CircleCheck
+
+                return (
+                  <TraceCollapsible key={step.id} role="listitem">
+                    <TraceCollapsibleTrigger>
+                      <TraceLine status={error ? "error" : undefined}>
+                        <TraceIcon>
+                          <ResultIcon />
+                        </TraceIcon>
+                        <span className="min-w-0">
+                          <TraceTitle>
+                            {eventStageLabels[step.stage]}
+                          </TraceTitle>
+                          <TraceDescription className="flex flex-wrap gap-x-2 wrap-anywhere">
+                            {step.consumer_id && (
+                              <span title={step.consumer_id}>
+                                {step.consumer_name || step.consumer_id}
+                              </span>
+                            )}
+                            <span>{eventResultLabels[step.result]}</span>
+                            <time dateTime={step.occurred_at}>
+                              {formatTime.format(new Date(step.occurred_at))}
+                            </time>
+                            {step.ack_code !== undefined && (
+                              <span>ACK {step.ack_code}</span>
+                            )}
+                            {step.reason_code && (
+                              <code>{step.reason_code}</code>
+                            )}
+                            {step.ack_source === "gateway" && (
+                              <span>网关自行回复</span>
+                            )}
+                          </TraceDescription>
+                        </span>
+                      </TraceLine>
+                    </TraceCollapsibleTrigger>
+                    <TraceCollapsibleContent>
+                      <AuditFields record={step} />
+                    </TraceCollapsibleContent>
+                  </TraceCollapsible>
+                )
+              })}
+            </Trace>
           </CardContent>
         </Card>
-      )}
+      ))}
     </>
   )
 }
@@ -1485,13 +1650,15 @@ function ResourceSection({
   revision,
   loadApps,
   loadConsumers,
-  loadAudit,
+  loadEvents,
+  loadRequests,
 }: {
   route: ConsoleRoute
   revision: number
   loadApps: LoadPage<App>
   loadConsumers: LoadPage<Consumer>
-  loadAudit: SearchPage<Audit>
+  loadEvents: SearchPage<EventAuditSummary>
+  loadRequests: SearchPage<RequestAudit>
 }) {
   const { admin, tab, appId, consumerId } = route
   const navigate = useNavigate()
@@ -1668,9 +1835,17 @@ function ResourceSection({
         !selectedConsumer && (
           <ErrorAlert message="无法访问此消费者，请选择其他消费者。" />
         )}
-      {isAudit && (globalAudit || (selectedApp && selectedConsumer)) && (
-        <Audits load={loadAudit} route={route} revision={revision} />
-      )}
+      {isAudit &&
+        (globalAudit || (selectedApp && selectedConsumer)) &&
+        (tab === "events" ? (
+          <EventAudits load={loadEvents} route={route} revision={revision} />
+        ) : (
+          <RequestAudits
+            load={loadRequests}
+            route={route}
+            revision={revision}
+          />
+        ))}
     </>
   )
 }
@@ -1969,7 +2144,7 @@ export default function Console({
       }),
     [api]
   )
-  const loadEvents = useCallback<SearchPage<Audit>>(
+  const loadEvents = useCallback<SearchPage<EventAuditSummary>>(
     (query, filters, signal) => {
       const { stage, event_type, event_id, delivery_id, from, to } = filters
       if (
@@ -2004,7 +2179,7 @@ export default function Console({
     },
     [api, admin, appId, consumerId]
   )
-  const loadRequests = useCallback<SearchPage<Audit>>(
+  const loadRequests = useCallback<SearchPage<RequestAudit>>(
     (query, filters, signal) => {
       const { authorization, request_id, method, path_template, from, to } =
         filters
@@ -2233,7 +2408,8 @@ export default function Console({
               revision={revision}
               loadApps={loadApps}
               loadConsumers={loadConsumers}
-              loadAudit={tab === "events" ? loadEvents : loadRequests}
+              loadEvents={loadEvents}
+              loadRequests={loadRequests}
             />
           )}
           {auditDetail && (

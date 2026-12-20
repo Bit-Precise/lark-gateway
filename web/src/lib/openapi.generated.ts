@@ -278,10 +278,8 @@ export interface paths {
         };
         /**
          * 查询消费者的 WebSocket 事件审计
-         * @description 返回归属该消费者的记录，按记录时间和记录 ID 倒序排列。一条记录对应一个处理环节。
-         *     用 delivery_id 关联该消费者在同一次飞书投递中的分发、回包及回包副本记录。
-         *     分发成功表示网关已向下游连接写出消息。上行回包有独立记录。
-         *     审计范围为业务帧。
+         * @description 按飞书 event_id 聚合该消费者的审计。飞书未返回 event_id 时按 delivery_id 聚合。
+         *     先筛选审计记录，再按聚合后的事件分页。每行按最近匹配的处理时间排序，total 为事件数。
          */
         get: operations["listEventAudit"];
         put?: never;
@@ -329,8 +327,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * 获取消费者的事件审计详情
-         * @description 查询至少包含飞书 ID 或网关 id。记录不存在或归属其他消费者时返回 404。
+         * 获取消费者的事件处理时间线
+         * @description 查询至少包含飞书 event_id 或该消费者可见的审计记录 id。
+         *     返回该消费者的处理环节，以及它可见的投递对应的网关接收和网关自行回包记录。
+         *     每次投递按时间升序展示，其他消费者的记录由管理员查询。
          */
         get: operations["getEventAudit"];
         put?: never;
@@ -668,12 +668,8 @@ export interface paths {
         };
         /**
          * 全局管理员查询 WebSocket 事件审计
-         * @description 跨应用查询，包括未归属消费者的记录。可按 app_id 限定应用，多个筛选条件须同时满足。
-         *     按记录时间和记录 ID 倒序排列。一条记录对应一个处理环节。
-         *     无匹配记录时返回 HTTP 200、空 data 和 total=0。
-         *     用 delivery_id 查看同一次飞书投递的接收、分发和回包。
-         *     分发成功表示网关已向下游连接写出消息。上行回包有独立记录。
-         *     审计范围为业务帧。
+         * @description 按应用和飞书 event_id 聚合，包括未归属消费者的记录。飞书未返回 event_id 时按 delivery_id 聚合。
+         *     先筛选审计记录，再按聚合后的事件分页。每行按最近匹配的处理时间排序，total 为事件数。
          */
         get: operations["adminListEventAudit"];
         put?: never;
@@ -716,7 +712,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 全局管理员获取事件审计详情 */
+        /**
+         * 全局管理员获取事件处理时间线
+         * @description 查询至少包含飞书 event_id 或网关记录 id。可用 app_id 确定应用。
+         *     consumer_id 用于筛选可定位的事件。找到事件后返回该应用内每次投递的完整时间线。
+         */
         get: operations["adminGetEventAudit"];
         put?: never;
         post?: never;
@@ -836,12 +836,37 @@ export interface components {
          * @description 网关生成的审计记录主键。
          */
         AuditId: string;
+        EventAuditSummary: {
+            /** @description 该事件的一条匹配记录的 ID。event_id 缺失时可用于打开详情。 */
+            id: components["schemas"]["AuditId"];
+            app_id: components["schemas"]["AppId"];
+            event_id?: string;
+            event_type?: components["schemas"]["EventType"];
+            /**
+             * Format: date-time
+             * @description 最近一条匹配筛选条件的审计记录时间。
+             */
+            last_seen_at: string;
+            /** @description 筛选条件内的投递次数。 */
+            delivery_count: number;
+        };
+        EventAuditDetails: {
+            app_id: components["schemas"]["AppId"];
+            event_id?: string;
+            event_type?: components["schemas"]["EventType"];
+            deliveries: {
+                delivery_id?: string;
+                steps: components["schemas"]["EventAuditRecord"][];
+            }[];
+        };
         EventAuditRecord: {
             id: components["schemas"]["AuditId"];
             /** Format: date-time */
             occurred_at: string;
             app_id: components["schemas"]["AppId"];
             consumer_id?: components["schemas"]["ConsumerId"];
+            /** @description 消费者当前的显示名称。 */
+            consumer_name?: string;
             /** @description 一次上游投递的网关标识。可关联到原事件时返回。 */
             delivery_id?: string;
             event_type?: components["schemas"]["EventType"];
@@ -1245,13 +1270,13 @@ export interface components {
                 "application/json": components["schemas"]["Consumer"];
             };
         };
-        /** @description 事件审计记录 */
+        /** @description 聚合事件的各次投递时间线 */
         EventAuditDetails: {
             headers: {
                 [name: string]: unknown;
             };
             content: {
-                "application/json": components["schemas"]["EventAuditRecord"];
+                "application/json": components["schemas"]["EventAuditDetails"];
             };
         };
         /** @description OpenAPI 请求审计记录 */
@@ -1263,7 +1288,7 @@ export interface components {
                 "application/json": components["schemas"]["OpenApiAuditRecord"];
             };
         };
-        /** @description 事件审计记录 */
+        /** @description 聚合后的事件记录 */
         EventAuditList: {
             headers: {
                 [name: string]: unknown;
@@ -1277,23 +1302,17 @@ export interface components {
                  *       "data": [
                  *         {
                  *           "id": "b6ca6c27-bc6b-4ae9-92fa-aab7844111b3",
-                 *           "occurred_at": "2026-12-19T08:05:00.020Z",
                  *           "app_id": "cli_0123456789abcdef",
-                 *           "consumer_id": "63f7a076-c720-4735-a824-07dedc3b7c8f",
-                 *           "delivery_id": "delivery_002",
-                 *           "event_type": "card.action.trigger",
                  *           "event_id": "evt_002",
-                 *           "transport_message_id": "wire_002",
-                 *           "stage": "upstream_ack",
-                 *           "result": "written",
-                 *           "ack_source": "consumer",
-                 *           "ack_code": 200
+                 *           "event_type": "card.action.trigger",
+                 *           "last_seen_at": "2026-12-19T08:05:00.020Z",
+                 *           "delivery_count": 1
                  *         }
                  *       ]
                  *     }
                  */
                 "application/json": {
-                    data: components["schemas"]["EventAuditRecord"][];
+                    data: components["schemas"]["EventAuditSummary"][];
                     total: components["schemas"]["TotalCount"];
                     page: components["schemas"]["Page"];
                     page_size: components["schemas"]["PageSize"];
@@ -1439,7 +1458,7 @@ export interface components {
                 "application/json": components["schemas"]["GatewayError"];
             };
         };
-        /** @description 飞书 ID 匹配到多条记录，需附带内部 id */
+        /** @description 飞书事件 ID 跨应用重复时可指定 app_id，飞书请求 ID 重复时可指定 id */
         AmbiguousAuditId: {
             headers: {
                 [name: string]: unknown;
@@ -2047,7 +2066,6 @@ export interface operations {
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
-            409: components["responses"]["AmbiguousAuditId"];
             503: components["responses"]["GatewayUnavailable"];
         };
     };
@@ -2779,6 +2797,10 @@ export interface operations {
             query?: {
                 /** @description 精确匹配飞书事件 ID。 */
                 event_id?: components["parameters"]["FeishuEventId"];
+                /** @description 精确匹配飞书 App ID。省略时查询所有应用。 */
+                app_id?: components["parameters"]["AuditAppId"];
+                /** @description 精确匹配消费者 UUID。 */
+                consumer_id?: components["parameters"]["AuditConsumerId"];
                 id?: components["parameters"]["AuditRecordId"];
             };
             header?: never;

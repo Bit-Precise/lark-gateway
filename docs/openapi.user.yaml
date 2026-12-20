@@ -93,12 +93,13 @@ x-audit:
     request_id 来自飞书响应的 X-Tt-Logid，缺失时读取飞书的 X-Request-Id。
     飞书未提供标识时省略相应字段，例如网关在转发前拒绝的请求。
     详情查询至少提供一个标识。同时提供两个标识时须匹配同一记录。
-    同一个飞书 ID 匹配到多条审计记录时，须附带网关 id 以定位其中一条。
+    事件审计按应用和飞书 event_id 聚合。详情按 delivery_id 展示每次投递的时间线。
+    管理端遇到跨应用的同名 event_id 时，可用 app_id 消除歧义。请求审计遇到重复的飞书 request_id 时可用 id 定位记录。
     记录客户端 IP、User-Agent、鉴权结论、匹配的路由、上下游 HTTP 状态及耗时。
     默认使用请求的直接对端 IP。仅当直接对端是部署侧配置的受信代理时，才使用转发头，
     从右向左跳过受信代理以确定客户端 IP。转发头缺失或无效时使用直接对端 IP。
     请求未提供 User-Agent 时记录 null。鉴权失败时，能确认消费者归属的记录可由其成员查询。
-    仅确认应用归属的记录可由全局 admin 查询。无法确认应用归属的请求仅保留在网关内部审计中。
+    未归属消费者的请求记录可由全局 admin 查询。无法确认应用归属的请求仅保留在网关内部审计中。
     HTTP 200 表示收到上游 HTTP 响应，飞书业务码仍在原样透传的响应正文中。
     审计只保存技术元数据。凭据、查询字符串、业务正文、附件及 WebSocket 原始帧均不入库。
 paths:
@@ -541,10 +542,8 @@ paths:
       operationId: listEventAudit
       summary: 查询消费者的 WebSocket 事件审计
       description: |
-        返回归属该消费者的记录，按记录时间和记录 ID 倒序排列。一条记录对应一个处理环节。
-        用 delivery_id 关联该消费者在同一次飞书投递中的分发、回包及回包副本记录。
-        分发成功表示网关已向下游连接写出消息。上行回包有独立记录。
-        审计范围为业务帧。
+        按飞书 event_id 聚合该消费者的审计。飞书未返回 event_id 时按 delivery_id 聚合。
+        先筛选审计记录，再按聚合后的事件分页。每行按最近匹配的处理时间排序，total 为事件数。
       security:
       - userOidc:
         - openid
@@ -645,8 +644,11 @@ paths:
       tags:
       - Apps
       operationId: getEventAudit
-      summary: 获取消费者的事件审计详情
-      description: 查询至少包含飞书 ID 或网关 id。记录不存在或归属其他消费者时返回 404。
+      summary: 获取消费者的事件处理时间线
+      description: |
+        查询至少包含飞书 event_id 或该消费者可见的审计记录 id。
+        返回该消费者的处理环节，以及它可见的投递对应的网关接收和网关自行回包记录。
+        每次投递按时间升序展示，其他消费者的记录由管理员查询。
       security:
       - userOidc:
         - openid
@@ -665,8 +667,6 @@ paths:
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
-        '409':
-          $ref: '#/components/responses/AmbiguousAuditId'
         '503':
           $ref: '#/components/responses/GatewayUnavailable'
   /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/requests/detail:
@@ -718,7 +718,7 @@ components:
           schema:
             $ref: '#/components/schemas/GatewayError'
     AmbiguousAuditId:
-      description: 飞书 ID 匹配到多条记录，需附带内部 id
+      description: 飞书事件 ID 跨应用重复时可指定 app_id，飞书请求 ID 重复时可指定 id
       content:
         application/json:
           schema:
@@ -754,11 +754,11 @@ components:
           schema:
             $ref: '#/components/schemas/OpenApiAuditRecord'
     EventAuditDetails:
-      description: 事件审计记录
+      description: 聚合事件的各次投递时间线
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/EventAuditRecord'
+            $ref: '#/components/schemas/EventAuditDetails'
     OpenApiAuditList:
       description: OpenAPI 代理请求审计记录
       content:
@@ -801,7 +801,7 @@ components:
               upstream_http_status: 200
               duration_ms: 46
     EventAuditList:
-      description: 事件审计记录
+      description: 聚合后的事件记录
       content:
         application/json:
           schema:
@@ -815,7 +815,7 @@ components:
               data:
                 type: array
                 items:
-                  $ref: '#/components/schemas/EventAuditRecord'
+                  $ref: '#/components/schemas/EventAuditSummary'
               total:
                 $ref: '#/components/schemas/TotalCount'
               page:
@@ -828,17 +828,11 @@ components:
             total: 1
             data:
             - id: b6ca6c27-bc6b-4ae9-92fa-aab7844111b3
-              occurred_at: '2026-12-19T08:05:00.020Z'
               app_id: cli_0123456789abcdef
-              consumer_id: 63f7a076-c720-4735-a824-07dedc3b7c8f
-              delivery_id: delivery_002
-              event_type: card.action.trigger
               event_id: evt_002
-              transport_message_id: wire_002
-              stage: upstream_ack
-              result: written
-              ack_source: consumer
-              ack_code: 200
+              event_type: card.action.trigger
+              last_seen_at: '2026-12-19T08:05:00.020Z'
+              delivery_count: 1
     MemberAlreadyExists:
       description: 用户已是该消费者的成员
       content:
@@ -1189,6 +1183,33 @@ components:
       type: string
       format: uuid
       description: 网关生成的审计记录主键。
+    EventAuditDetails:
+      type: object
+      additionalProperties: false
+      required:
+      - app_id
+      - deliveries
+      properties:
+        app_id:
+          $ref: '#/components/schemas/AppId'
+        event_id:
+          type: string
+        event_type:
+          $ref: '#/components/schemas/EventType'
+        deliveries:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required:
+            - steps
+            properties:
+              delivery_id:
+                type: string
+              steps:
+                type: array
+                items:
+                  $ref: '#/components/schemas/EventAuditRecord'
     EventAuditRecord:
       type: object
       additionalProperties: false
@@ -1208,6 +1229,9 @@ components:
           $ref: '#/components/schemas/AppId'
         consumer_id:
           $ref: '#/components/schemas/ConsumerId'
+        consumer_name:
+          type: string
+          description: 消费者当前的显示名称。
         delivery_id:
           type: string
           description: 一次上游投递的网关标识。可关联到原事件时返回。
@@ -1283,6 +1307,32 @@ components:
       format: int64
       minimum: 0
       description: 当前调用方有权查看且符合筛选条件的总记录数，在分页前计算。
+    EventAuditSummary:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - app_id
+      - last_seen_at
+      - delivery_count
+      properties:
+        id:
+          $ref: '#/components/schemas/AuditId'
+          description: 该事件的一条匹配记录的 ID。event_id 缺失时可用于打开详情。
+        app_id:
+          $ref: '#/components/schemas/AppId'
+        event_id:
+          type: string
+        event_type:
+          $ref: '#/components/schemas/EventType'
+        last_seen_at:
+          type: string
+          format: date-time
+          description: 最近一条匹配筛选条件的审计记录时间。
+        delivery_count:
+          type: integer
+          minimum: 1
+          description: 筛选条件内的投递次数。
     ConsumerMember:
       type: object
       additionalProperties: false

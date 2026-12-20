@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -26,24 +27,65 @@ const requestAuditData = `CASE WHEN t.data->>'id' IS NULL
 	THEN (t.data - 'upstream_request_id' - 'request_id') || jsonb_strip_nulls(jsonb_build_object('id',t.id,'request_id',` + feishuRequestID + `))
 	ELSE t.data END`
 
-type auditSource struct {
-	data, from, feishuField, feishuID string
+type auditQuery struct {
+	filters []string
+	args    []any
 }
 
-var eventAudits = auditSource{
-	data: eventAuditData, from: "FROM event_audit t JOIN apps a ON a.id=t.app_uuid",
-	feishuField: "event_id", feishuID: "t.data->>'event_id'",
-}
-var requestAudits = auditSource{
-	data: requestAuditData, from: "FROM request_audit t JOIN apps a ON a.id=t.app_uuid",
-	feishuField: "request_id", feishuID: "(" + feishuRequestID + ")",
+func (q *auditQuery) match(condition string, value any) {
+	q.args = append(q.args, value)
+	q.filters = append(q.filters, condition+bind(len(q.args)))
 }
 
-func (s *Server) audit(admin bool, audit auditSource, detail bool) action {
+func (q auditQuery) where() string {
+	if len(q.filters) == 0 {
+		return ""
+	}
+	return " WHERE " + strings.Join(q.filters, " AND ")
+}
+
+func (q *auditQuery) filterTime(query url.Values) error {
+	var from, to time.Time
+	for _, bound := range []struct {
+		key, condition string
+		value          *time.Time
+	}{{"from", "t.ts>=", &from}, {"to", "t.ts<", &to}} {
+		if value := query.Get(bound.key); value != "" {
+			when, err := time.Parse(time.RFC3339Nano, value)
+			if err != nil || when.Year() < 1700 || when.Year() > 2250 {
+				return errInvalid
+			}
+			*bound.value = when
+			q.match(bound.condition, when.UnixNano())
+		}
+	}
+	if !from.IsZero() && !to.IsZero() && !from.Before(to) {
+		return errInvalid
+	}
+	return nil
+}
+
+func (q *auditQuery) filterAdmin(query url.Values) error {
+	if appID := query.Get("app_id"); appID != "" {
+		if !appIDPattern.MatchString(appID) {
+			return errInvalid
+		}
+		q.match("a.app_id=", appID)
+	}
+	if id := query.Get("consumer_id"); id != "" {
+		if !validUUID(id) {
+			return errInvalid
+		}
+		q.match("t.consumer_id=", strings.ToLower(id))
+	}
+	return nil
+}
+
+func (s *Server) requestAudit(admin, detail bool) action {
 	return func(w http.ResponseWriter, r *http.Request, u user) error {
 		ctx := r.Context()
 		query := r.URL.Query()
-		filter := []string{}
+		var q auditQuery
 		var p pagination
 		if !detail {
 			var err error
@@ -52,12 +94,11 @@ func (s *Server) audit(admin bool, audit auditSource, detail bool) action {
 				return err
 			}
 		}
-		feishuID := query.Get(audit.feishuField)
+		requestID := query.Get("request_id")
 		recordID := query.Get("id")
-		if detail && ((recordID == "" && feishuID == "") || (recordID != "" && !validUUID(recordID))) {
+		if detail && ((recordID == "" && requestID == "") || (recordID != "" && !validUUID(recordID))) {
 			return errInvalid
 		}
-		args := []any{}
 		if !admin {
 			s.policyMu.Lock()
 			defer s.policyMu.Unlock()
@@ -66,35 +107,22 @@ func (s *Server) audit(admin bool, audit auditSource, detail bool) action {
 			if err != nil {
 				return err
 			}
-			filter = append(filter, "t.app_uuid=$1", "t.consumer_id=$2")
-			args = append(args, consumer.AppUUID, consumer.ID)
+			q.match("t.app_uuid=", consumer.AppUUID)
+			q.match("t.consumer_id=", consumer.ID)
 		} else if !detail {
-			appID := query.Get("app_id")
-			if appID != "" && !appIDPattern.MatchString(appID) {
-				return errInvalid
-			}
-			if appID != "" {
-				filter = append(filter, "a.app_id="+bind(len(args)+1))
-				args = append(args, appID)
-			}
-			if id := query.Get("consumer_id"); id != "" {
-				if !validUUID(id) {
-					return errInvalid
-				}
-				filter = append(filter, "t.consumer_id="+bind(len(args)+1))
-				args = append(args, strings.ToLower(id))
+			if err := q.filterAdmin(query); err != nil {
+				return err
 			}
 		}
-		if feishuID != "" {
-			filter = append(filter, audit.feishuID+"="+bind(len(args)+1))
-			args = append(args, feishuID)
+		if requestID != "" {
+			q.match("("+feishuRequestID+")=", requestID)
 		}
+		const source = " FROM request_audit t JOIN apps a ON a.id=t.app_uuid"
 		if detail {
 			if recordID != "" {
-				filter = append(filter, "t.id="+bind(len(args)+1))
-				args = append(args, strings.ToLower(recordID))
+				q.match("t.id=", strings.ToLower(recordID))
 			}
-			rows, err := records(ctx, s.db, "SELECT "+audit.data+" "+audit.from+" WHERE "+strings.Join(filter, " AND ")+" LIMIT 2", args, scanAudit)
+			rows, err := records(ctx, s.db, "SELECT "+requestAuditData+source+q.where()+" LIMIT 2", q.args, scanAudit)
 			if err != nil {
 				return err
 			}
@@ -108,50 +136,22 @@ func (s *Server) audit(admin bool, audit auditSource, detail bool) action {
 			writeJSON(w, 200, rows[0])
 			return nil
 		}
-		var from, to time.Time
-		for _, bound := range []struct {
-			key, op string
-			value   *time.Time
-		}{{"from", ">=", &from}, {"to", "<", &to}} {
-			if value := query.Get(bound.key); value != "" {
-				when, err := time.Parse(time.RFC3339Nano, value)
-				if err != nil || when.Year() < 1700 || when.Year() > 2250 {
-					return errInvalid
-				}
-				*bound.value = when
-				filter = append(filter, "t.ts "+bound.op+" "+bind(len(args)+1))
-				args = append(args, when.UnixNano())
-			}
-		}
-		if !from.IsZero() && !to.IsZero() && !from.Before(to) {
-			return errInvalid
+		if err := q.filterTime(query); err != nil {
+			return err
 		}
 		fields := map[string]func(string) bool{
 			"method": methodPattern.MatchString, "path_template": nil,
 			"authorization": func(x string) bool { return amongst(x, "unauthenticated", "denied", "allowed") },
 		}
-		if audit.feishuField == "event_id" {
-			fields = map[string]func(string) bool{
-				"event_type": eventPattern.MatchString, "delivery_id": nil,
-				"stage": func(x string) bool {
-					return amongst(x, "received", "delivery", "consumer_reply", "upstream_ack", "reply_copy")
-				},
-			}
-		}
 		for field, validate := range fields {
-			if v := query.Get(field); v != "" {
-				if validate != nil && !validate(v) {
+			if value := query.Get(field); value != "" {
+				if validate != nil && !validate(value) {
 					return errInvalid
 				}
-				filter = append(filter, "t.data->>'"+field+"'="+bind(len(args)+1))
-				args = append(args, v)
+				q.match("t.data->>'"+field+"'=", value)
 			}
 		}
-		source := audit.from
-		if len(filter) > 0 {
-			source += " WHERE " + strings.Join(filter, " AND ")
-		}
-		out, err := queryPage(ctx, s.db, audit.data, source, "t.ts DESC,t.id DESC", args, p, scanAudit)
+		out, err := queryPage(ctx, s.db, requestAuditData, source+q.where(), "t.ts DESC,t.id DESC", q.args, p, scanAudit)
 		if err != nil {
 			return err
 		}
