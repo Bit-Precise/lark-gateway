@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the gateway's tenant OpenAPI and event policies from public Feishu docs."""
+"""Build the gateway's Feishu policies from the official CLI catalog and public docs."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +13,12 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from urllib.request import urlopen
 
 INDEX = "https://open.feishu.cn/llms.txt"
+CLI_REVISION = "ed1250820a5838b150a94488a8ecde50a0bdf009"
+CLI_RAW = f"https://raw.githubusercontent.com/larksuite/cli/{CLI_REVISION}/"
+CLI_SOURCE = f"https://github.com/larksuite/cli/blob/{CLI_REVISION}/"
+CLI_CATALOG = "internal/registry/catalog/"
+# The CLI checks this machine-readable export against `event list --json`.
+CLI_EVENT_LIST = "cmd/event/testdata/golden/list_json.golden"
 OUTPUT = Path(__file__).resolve().parents[1] / "internal/gateway/feishu_permissions.json"
 EVENT_OUTPUT = OUTPUT.with_name("feishu_events.json")
 EVENT_ID = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
@@ -53,10 +59,24 @@ APP_GRANT_ROUTES = {
     ("PUT", APP_GRANT_PREFIX + "owner"),
     ("PUT", APP_GRANT_PREFIX + "collaborators"),
 }
+# The CLI's alternative scopes can include grants for user identity on
+# methods that also support tenant tokens.
+USER_SCOPES = {"im:chat:create_by_user", "im:message:get_as_user"}
+# The catalog annotates response fields with data permission IDs, while the
+# proxy checks the corresponding scope codes on the real app and consumer.
+CLI_FIELD_SCOPES = {
+    "file.meta.sec_label": "drive:file.meta.sec_label.read_only",
+    "mail_contact.mail_address": "mail:user_mailbox.mail_contact.mail_address:read",
+    "mail_contact.phone": "mail:user_mailbox.mail_contact.phone:read",
+    "message.address": "mail:user_mailbox.message.address:read",
+    "message.body": "mail:user_mailbox.message.body:read",
+    "message.subject": "mail:user_mailbox.message.subject:read",
+    "vc:meeting.artifact.note": "vc:meeting.artifact.note:read",
+    "vc:meeting.artifact.verbatim": "vc:meeting.artifact.verbatim:read",
+}
 
 
-# These events require an identity-specific subscription API (in particular,
-# approval/v4 instances and tasks, and vc/v1 meetings take user_access_token).
+# User-only subscriptions outside the CLI catalog.
 USER_EVENT_PREFIXES = (
     "calendar.calendar.",
     "mail.user_mailbox.",
@@ -64,38 +84,28 @@ USER_EVENT_PREFIXES = (
     "vc.meeting.participant_meeting_",
     "vc.recording.recording_",
 )
-USER_EVENTS = {
-    "approval.instance.status_changed_v4",
-    "approval.task.status_changed_v4",
-    "minutes.minute.generated_v1",
-    "vc.note.generated_v1",
-}
 
-
-# First-party CLI definitions cover these application-capable subscriptions
-# whose API and event pages are absent from the public Markdown index.
-CLI_EVENT_SOURCE = "https://github.com/larksuite/cli/blob/ed1250820a5838b150a94488a8ecde50a0bdf009/events/"
-CLI_SUBSCRIPTIONS = (
-    ("board.whiteboard.updated_v1", "画板内容变更", "board:whiteboard:node:read", "whiteboard", (
+# These subscription endpoints are declared in the respective pre-consume
+# hooks, outside both CLI catalogs and the public Markdown index.
+CLI_SUBSCRIPTIONS = {
+    "board.whiteboard.updated_v1": ("画板内容变更", "whiteboard", (
         "/open-apis/board/v1/whiteboards/{whiteboard_id}/subscribe",
         "/open-apis/board/v1/whiteboards/{whiteboard_id}/unsubscribe",
     )),
-    ("task.task.update_user_access_v2", "任务变更", "task:task:read", "task", (
+    "task.task.update_user_access_v2": ("任务变更", "task", (
         "/open-apis/task/v2/task_v2/task_subscription",
     )),
-)
+}
 
 
-def add_cli_subscriptions(routes, events):
-    for kind, label, scope, module, paths in CLI_SUBSCRIPTIONS:
-        groups = [[scope]]
-        events.setdefault(kind, {
-            "type": kind, "label": label, "scopes": groups,
-            "source": f"{CLI_EVENT_SOURCE}{module}/register.go",
-        })
+def add_cli_subscriptions(routes, cli_events):
+    for kind, (_, module, paths) in CLI_SUBSCRIPTIONS.items():
+        groups = cli_events[kind].get("scopes")
+        if not groups or not groups[0]:
+            raise RuntimeError(f"Missing bot subscription scopes for {kind}")
         for path in paths:
             route = {"method": "POST", "path": path, "scopes": groups,
-                     "source": f"{CLI_EVENT_SOURCE}{module}/preconsume.go"}
+                     "source": f"{CLI_SOURCE}events/{module}/preconsume.go"}
             routes.setdefault(route_key(route), route)
 
 
@@ -103,16 +113,16 @@ def make_reader(cache):
     def read(url):
         file = cache / hashlib.sha256(url.encode()).hexdigest() if cache else None
         if file and file.exists():
-            return file.read_text()
+            return file.read_bytes().decode("utf-8")
         parts = urlsplit(url)
         target = urlunsplit(parts._replace(path=quote(parts.path, safe="/:%()+")))
         for attempt in range(3):
             try:
                 with urlopen(target, timeout=15) as response:
-                    content = response.read().decode("utf-8")
+                    content = response.read()
                 if file:
-                    file.write_text(content)
-                return content
+                    file.write_bytes(content)
+                return content.decode("utf-8")
             except HTTPError as err:
                 if err.code in (403, 404):
                     return ""
@@ -154,7 +164,34 @@ def permissions_from_doc(rows, content):
     return [[code] for code in codes] if alternatives or len(codes) == 1 else []
 
 
-def event_from_doc(url, content):
+def read_cli_events(read):
+    entries = json.loads(read(CLI_RAW + CLI_EVENT_LIST))
+    if not isinstance(entries, list) or not entries:
+        raise RuntimeError("Empty or invalid Lark CLI event catalog")
+    events = {}
+    for entry in entries:
+        kind = entry["event_type"]
+        subscription_type = entry["subscription_type"]
+        if not EVENT_ID.fullmatch(kind) or subscription_type not in ("event", "callback") or kind in events:
+            raise RuntimeError(f"Invalid or duplicate Lark CLI event: {kind}")
+        label = CLI_SUBSCRIPTIONS[kind][0] if kind in CLI_SUBSCRIPTIONS else entry["display_name"]
+        rule = {"type": kind, "label": label, "source": CLI_SOURCE + CLI_EVENT_LIST}
+        if kind == "app_ticket":
+            rule["excluded"] = "credential_event"
+        elif "bot" not in entry.get("auth_types", ()):
+            rule["excluded"] = "user_subscription"
+        else:
+            scopes = sorted(set(entry.get("scopes", ())))
+            if any(not re.fullmatch(SCOPE_CODE, scope) for scope in scopes):
+                raise RuntimeError(f"Invalid Lark CLI scope for {kind}")
+            rule["scopes"] = [scopes]
+            if subscription_type == "callback":
+                rule["callback"] = True
+        events[kind] = rule
+    return events
+
+
+def event_from_doc(url, content, cli_events):
     if not re.search(r"(?m)^\s*\|?\s*(?:事件类型|回调类型)\s*\|", content):
         return None
     rows = table_rows(content)
@@ -164,21 +201,32 @@ def event_from_doc(url, content):
         return None
     title = next((line[2:].strip() for line in content.splitlines() if line.startswith("# ")), kind)
     rule = {"type": kind, "label": title, "source": url}
+    cli = cli_events.get(kind)
+    if cli:
+        rule["cli_source"] = cli["source"]
     if "Custom App" not in " ".join(rows.get("支持的应用类型", ())):
         rule["excluded"] = "custom_app_unsupported"
-        return rule
-    if kind.startswith(USER_EVENT_PREFIXES) or kind in USER_EVENTS:
-        rule["excluded"] = "user_subscription"
         return rule
     if kind == "app_ticket":
         rule["excluded"] = "credential_event"
         return rule
+    if cli and "excluded" in cli:
+        rule["excluded"] = cli["excluded"]
+        return rule
+    if not cli and kind.startswith(USER_EVENT_PREFIXES):
+        rule["excluded"] = "user_subscription"
+        return rule
+    # CLI scopes are preflight checks for `event consume`, which can also
+    # make extra API calls. Use the documented scopes for the original frame.
     groups = permissions_from_doc(rows, content)
     if not groups:
         rule["excluded"] = "permission_metadata_missing"
         return rule
     rule["scopes"] = groups
-    if "回调类型" in rows:
+    callback = "回调类型" in rows
+    if cli and callback != cli.get("callback", False):
+        raise RuntimeError(f"Conflicting Lark CLI subscription type for {kind}")
+    if callback:
         rule["callback"] = True
 
     documented = set(scope_codes(" ".join(rows.get("字段权限要求", ()))))
@@ -209,7 +257,7 @@ def event_from_doc(url, content):
     return rule
 
 
-def route_from_doc(url, content):
+def route_from_doc(url, content, cli_routes):
     rows = table_rows(RESPONSE.split(content, maxsplit=1)[0])
     if "http url" not in rows or "http method" not in rows:
         return None
@@ -222,29 +270,42 @@ def route_from_doc(url, content):
     path = target.path.rstrip("/")
     path = re.sub(r"/:(\w+)", r"/{\1}", path)
     route = {"method": method, "path": path, "source": url}
+    cli = cli_routes.get(route_key(route))
+    if cli:
+        route = {**cli, "path": path, "documentation": url}
     auth = re.sub(r"https?://[^\s)<]+", "", " ".join(rows.get("authorization", ())))
     application_types = " ".join(rows.get("支持的应用类型", ()))
-    if path.startswith(CREDENTIAL_PREFIXES) or (method, path) in APP_GRANT_ROUTES:
-        route["excluded"] = "credential_or_grant"
-    elif "tenant_access_token" not in AUTH.findall(auth):
-        route["excluded"] = "tenant_token_unsupported"
+    if is_credential_route(route):
+        excluded = "credential_or_grant"
     elif "Store App" in application_types and "Custom App" not in application_types:
-        route["excluded"] = "store_app_only"
+        excluded = "store_app_only"
+    elif cli and "excluded" in cli:
+        excluded = cli["excluded"]
+    elif not cli and "tenant_access_token" not in AUTH.findall(auth):
+        excluded = "tenant_token_unsupported"
     else:
-        groups = SCOPE_OVERRIDES.get((method, path)) or permissions_from_doc(rows, content)
+        groups = SCOPE_OVERRIDES.get((method, path))
+        if not groups:
+            groups = cli["scopes"] if cli else permissions_from_doc(rows, content)
         fields_text = " ".join(rows.get("字段权限要求", ()))
         inline_fields = [
             line.split("字段权限要求", 1)[1]
             for line in content.splitlines()
             if "字段权限要求" in line and not line.lstrip("| ").startswith("字段权限要求")
         ]
-        fields = scope_codes("\n".join([fields_text, *inline_fields]))
-        if not groups or fields_text and not scope_codes(fields_text):
-            route["excluded"] = "permission_metadata_missing"
+        fields = set(scope_codes("\n".join([fields_text, *inline_fields])))
+        fields.update(route.get("fields", ()))
+        if not groups or (fields_text and not scope_codes(fields_text)):
+            excluded = "permission_metadata_missing"
         else:
+            excluded = None
             route["scopes"] = groups
             if fields:
-                route["fields"] = fields
+                route["fields"] = sorted(fields)
+    if excluded:
+        route.pop("scopes", None)
+        route.pop("fields", None)
+        route["excluded"] = excluded
     if target.path.endswith("/"):
         route["trailing_slash"] = True
     return route
@@ -252,6 +313,79 @@ def route_from_doc(url, content):
 
 def route_key(route):
     return route["method"], re.sub(r"{\w+}", "{}", route["path"])
+
+
+APP_GRANT_KEYS = {route_key({"method": method, "path": path}) for method, path in APP_GRANT_ROUTES}
+
+
+def is_credential_route(route):
+    return route["path"].startswith(CREDENTIAL_PREFIXES) or route_key(route) in APP_GRANT_KEYS
+
+
+def cli_scope_groups(method):
+    # requiredScopes is a conjunction. For other methods scopes are alternatives.
+    required = set(method.get("requiredScopes", ()))
+    alternatives = set(method.get("scopes", ()))
+    if any(not re.fullmatch(SCOPE_CODE, scope) for scope in required | alternatives):
+        raise RuntimeError(f"Invalid Lark CLI scope for {method['id']}")
+    if required:
+        return [] if required & USER_SCOPES else [sorted(required)]
+    return [[scope] for scope in sorted(alternatives - USER_SCOPES)]
+
+
+def cli_field_scopes(fields):
+    for field in fields.values():
+        for annotation in field.get("annotations", ()):
+            if annotation.startswith("lark:data:"):
+                yield CLI_FIELD_SCOPES[annotation.removeprefix("lark:data:")]
+        yield from cli_field_scopes(field.get("properties", {}))
+
+
+def cli_methods(resources, prefix):
+    for name, resource in resources.items():
+        resource_path = f"{prefix}.{name}"
+        for method_name, method in resource.get("methods", {}).items():
+            yield f"{resource_path}.{method_name}", method
+        yield from cli_methods(resource.get("resources", {}), resource_path)
+
+
+def read_cli_routes(read, pool):
+    root = CLI_RAW + CLI_CATALOG
+    manifest = json.loads(read(root + "manifest.json"))
+    services = manifest["services"]
+    if manifest["schema_version"] != 1 or not services:
+        raise RuntimeError("Unsupported Lark CLI catalog manifest")
+    routes = {}
+    for entry, content in zip(services, pool.map(read, (root + entry["file"] for entry in services))):
+        data = content.encode("utf-8")
+        if len(data) != entry["size"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
+            raise RuntimeError(f"Lark CLI catalog checksum mismatch: {entry['file']}")
+        service = json.loads(content)
+        for command, method in cli_methods(service["resources"], service["name"]):
+            path = service["servicePath"].rstrip("/") + "/" + method["path"].lstrip("/")
+            if method["httpMethod"] not in METHODS or not PATH.fullmatch(path):
+                raise RuntimeError(f"Invalid Lark CLI method or path: {method['httpMethod']} {path}")
+            path = re.sub(r"/:(\w+)", r"/{\1}", path)
+            route = {"method": method["httpMethod"], "path": path.rstrip("/"),
+                     "source": CLI_SOURCE + CLI_CATALOG + entry["file"], "cli_method": command}
+            if path.endswith("/"):
+                route["trailing_slash"] = True
+            if is_credential_route(route):
+                route["excluded"] = "credential_or_grant"
+            elif "tenant" not in method.get("accessTokens", ()):
+                route["excluded"] = "tenant_token_unsupported"
+            elif groups := cli_scope_groups(method):
+                route["scopes"] = groups
+                fields = sorted(set(cli_field_scopes(method.get("responseBody", {}))))
+                if fields:
+                    route["fields"] = fields
+            else:
+                route["excluded"] = "permission_metadata_missing"
+            key = route_key(route)
+            if key in routes:
+                raise RuntimeError(f"Duplicate Lark CLI route: {key}")
+            routes[key] = route
+    return routes
 
 
 def main():
@@ -264,7 +398,9 @@ def main():
     routes = {}
     events = {}
     extra_docs = Path(__file__).with_name("feishu-permission-docs.txt")
+    cli_events = read_cli_events(read)
     with ThreadPoolExecutor(16) as pool:
+        cli_routes = read_cli_routes(read, pool)
         modules = sorted(links(read(INDEX), "txt"))
         documents = {url for module in pool.map(read, modules) for url in links(module, "md")}
         documents.update(line for line in extra_docs.read_text().splitlines() if line.startswith("https://open.feishu.cn/"))
@@ -273,7 +409,7 @@ def main():
         for doc, content in zip(documents, pool.map(read, documents)):
             if not content:
                 missing += 1
-            event = event_from_doc(doc, content)
+            event = event_from_doc(doc, content, cli_events)
             if event:
                 key = event["type"]
                 existing = events.setdefault(key, event)
@@ -281,18 +417,20 @@ def main():
                     k: v for k, v in event.items() if k not in ("label", "source")
                 }:
                     raise RuntimeError(f"Conflicting event policy: {existing} / {event}")
-            route = route_from_doc(doc, content)
+            route = route_from_doc(doc, content, cli_routes)
             if route is None:
                 continue
             key = route_key(route)
             existing = routes.get(key)
             if existing is None:
                 routes[key] = route
-            elif {k: v for k, v in existing.items() if k not in ("path", "source")} != {
-                k: v for k, v in route.items() if k not in ("path", "source")
+            elif {k: v for k, v in existing.items() if k not in ("path", "source", "documentation")} != {
+                k: v for k, v in route.items() if k not in ("path", "source", "documentation")
             }:
                 raise RuntimeError(f"Conflicting policy for {key}: {existing} / {route}")
-    add_cli_subscriptions(routes, events)
+    routes = cli_routes | routes
+    events = cli_events | events
+    add_cli_subscriptions(routes, cli_events)
     allowed = sum("scopes" in route for route in routes.values())
     event_count = sum("scopes" in rule for rule in events.values())
     if allowed < 1000 or event_count < 150:

@@ -10,7 +10,7 @@ import (
 )
 
 const employeeID = "contact:user.employee_id:readonly"
-const permissionSetVersion = "feishu-docs-2026-12-19"
+const permissionSetVersion = "feishu-docs-2026-12-19+lark-cli-ed12508"
 
 type routeRule struct {
 	method, template string
@@ -22,74 +22,43 @@ type routeRule struct {
 	specificity      string
 }
 
-func rule(method, template string, scopes ...string) routeRule {
-	groups := make([][]string, 0, len(scopes))
-	for _, scope := range scopes {
-		groups = append(groups, []string{scope})
-	}
-	return routeRule{method: method, template: template, groups: groups}
-}
-
-func fields(rule routeRule, scopes ...string) routeRule {
-	rule.fields = scopes
-	return rule
-}
-
-// API contracts: https://open.feishu.cn/llms.txt
-// Preserve local security rules and SDK compatibility where the general policy
-// from the public docs is insufficient.
+// Layer gateway-specific protections and SDK compatibility on allowed routes.
+// A nil groups field keeps the operation scopes from the generated catalog.
 var openAPIOverrides = []routeRule{
-	fields(rule("POST", "/open-apis/im/v1/messages", "im:message:send_as_bot", "im:message", "im:message:send"), employeeID),
+	{method: "POST", template: "/open-apis/im/v1/messages", fields: []string{employeeID}},
 	{method: "GET", template: "/open-apis/im/v1/messages", groups: [][]string{
 		{"im:message", "im:message.group_msg"}, {"im:message:readonly", "im:message.group_msg"}, {"im:message.history:readonly", "im:message.group_msg"},
 	}, fields: []string{employeeID}},
-	rule("POST", "/open-apis/im/v1/messages/{message_id}/reply", "im:message:send_as_bot", "im:message", "im:message:send"),
-	rule("PATCH", "/open-apis/im/v1/messages/{message_id}", "im:message", "im:message:send_as_bot", "im:message:update"),
-	rule("PUT", "/open-apis/im/v1/messages/{message_id}", "im:message", "im:message:send_as_bot", "im:message:update"),
-	rule("DELETE", "/open-apis/im/v1/messages/{message_id}", "im:message", "im:message:recall", "im:message:send_as_bot"),
 	{method: "GET", template: "/open-apis/im/v1/messages/{message_id}", groups: [][]string{
 		{"im:message", "im:message.group_msg"}, {"im:message:readonly", "im:message.group_msg"},
 	}, fields: []string{employeeID}},
-	rule("POST", "/open-apis/im/v1/messages/{message_id}/forward", "im:message:send_as_bot", "im:message"),
 	{method: "GET", template: "/open-apis/im/v1/messages/{message_id}/resources/{file_key}", groups: [][]string{
 		{"im:resource"}, {"im:message", "im:message.group_msg"}, {"im:message:readonly", "im:message.group_msg"}, {"im:message.history:readonly", "im:message.group_msg"},
 	}},
-	rule("POST", "/open-apis/im/v1/images", "im:resource", "im:resource:upload"),
-	rule("GET", "/open-apis/im/v1/images/{image_key}", "im:resource"),
-	rule("POST", "/open-apis/im/v1/files", "im:resource", "im:resource:upload"),
-	rule("GET", "/open-apis/im/v1/files/{file_key}", "im:resource"),
-	fields(rule("GET", "/open-apis/im/v1/chats", "im:chat:read", "im:chat:readonly", "im:chat", "im:chat.group_info:readonly"), employeeID),
-	fields(rule("POST", "/open-apis/im/v1/chats", "im:chat", "im:chat:create"), employeeID),
-	fields(rule("GET", "/open-apis/im/v1/chats/{chat_id}", "im:chat:read", "im:chat:readonly", "im:chat"), employeeID),
-	fields(rule("PUT", "/open-apis/im/v1/chats/{chat_id}", "im:chat", "im:chat:update"), employeeID),
-	fields(rule("GET", "/open-apis/im/v1/chats/{chat_id}/members", "im:chat.members:read", "im:chat:readonly", "im:chat", "im:chat.group_info:readonly"), employeeID),
-	rule("GET", "/open-apis/im/v1/chats/{chat_id}/members/is_in_chat", "im:chat.members:read", "im:chat:readonly", "im:chat", "im:chat.group_info:readonly"),
-	fields(rule("POST", "/open-apis/im/v1/chats/{chat_id}/members", "im:chat.members:write_only", "im:chat"), employeeID),
-	fields(rule("DELETE", "/open-apis/im/v1/chats/{chat_id}/members", "im:chat.members:write_only", "im:chat"), employeeID),
-	rule("GET", "/open-apis/im/v1/chats/{chat_id}/chat_tabs/list_tabs", "im:chat.tabs:read", "im:chat:readonly", "im:chat"),
-	rule("POST", "/open-apis/im/v1/chats/{chat_id}/chat_tabs", "im:chat.tabs:write_only", "im:chat"),
-	rule("DELETE", "/open-apis/im/v1/chats/{chat_id}/chat_tabs/delete_tabs", "im:chat.tabs:write_only", "im:chat"),
-	rule("POST", "/open-apis/im/v1/messages/{message_id}/reactions", "im:message.reactions:write_only", "im:message"),
-	fields(rule("GET", "/open-apis/im/v1/messages/{message_id}/reactions", "im:message.reactions:read", "im:message:readonly"), employeeID),
-	rule("DELETE", "/open-apis/im/v1/messages/{message_id}/reactions/{reaction_id}", "im:message.reactions:write_only", "im:message"),
-	fields(rule("PATCH", "/open-apis/im/v1/messages/{message_id}/urgent_app", "im:message.urgent", "im:message.urgent:app_send"), employeeID),
-	fields(rule("PATCH", "/open-apis/im/v1/messages/{message_id}/urgent_sms", "im:message.urgent:sms", "im:message.urgent:sms_send"), employeeID),
-	fields(rule("PATCH", "/open-apis/im/v1/messages/{message_id}/urgent_phone", "im:message.urgent:phone", "im:message.urgent:phone_send"), employeeID),
-	rule("POST", "/open-apis/ephemeral/v1/send", "im:message:send_as_bot", "im:message", "im:message:update"),
-	rule("POST", "/open-apis/ephemeral/v1/delete", "im:message:send_as_bot", "im:message", "im:message:update"),
-	rule("POST", "/open-apis/interactive/v1/card/update", "im:message:send_as_bot", "im:message", "im:message:update"),
-	{method: "GET", template: "/open-apis/bot/v3/info", groups: [][]string{{}}},
-	rule("GET", "/open-apis/application/v6/scopes", "application:application:self_manage"),
-	fields(rule("POST", "/open-apis/application/v6/app_badge/set", "application:application:self_manage"), employeeID),
-	{method: "GET", template: "/open-apis/application/v6/applications/{app_id}", ownApp: true,
-		groups: [][]string{{"application:application:self_manage"}, {"admin:app.info:readonly"}},
-		fields: []string{employeeID}},
-	rule("POST", "/open-apis/im/v2/url_previews/batch_update", "im:url_preview.update"),
-	fields(rule("GET", "/open-apis/contact/v3/users/{user_id}", "contact:contact.base:readonly", "contact:contact:access_as_app", "contact:contact:readonly", "contact:contact:readonly_as_app"),
+	{method: "GET", template: "/open-apis/im/v1/images/{image_key}", groups: [][]string{{"im:resource"}}},
+	{method: "GET", template: "/open-apis/im/v1/files/{file_key}", groups: [][]string{{"im:resource"}}},
+	{method: "GET", template: "/open-apis/im/v1/chats", fields: []string{employeeID}},
+	{method: "POST", template: "/open-apis/im/v1/chats", fields: []string{employeeID}},
+	{method: "GET", template: "/open-apis/im/v1/chats/{chat_id}", fields: []string{employeeID}},
+	{method: "PUT", template: "/open-apis/im/v1/chats/{chat_id}", fields: []string{employeeID}},
+	{method: "GET", template: "/open-apis/im/v1/chats/{chat_id}/members", fields: []string{employeeID}},
+	{method: "POST", template: "/open-apis/im/v1/chats/{chat_id}/members", fields: []string{employeeID}},
+	{method: "DELETE", template: "/open-apis/im/v1/chats/{chat_id}/members", fields: []string{employeeID}},
+	{method: "GET", template: "/open-apis/im/v1/messages/{message_id}/reactions", fields: []string{employeeID}},
+	{method: "PATCH", template: "/open-apis/im/v1/messages/{message_id}/urgent_app", fields: []string{employeeID}},
+	{method: "PATCH", template: "/open-apis/im/v1/messages/{message_id}/urgent_sms", fields: []string{employeeID}},
+	{method: "PATCH", template: "/open-apis/im/v1/messages/{message_id}/urgent_phone", fields: []string{employeeID}},
+	{method: "GET", template: "/open-apis/bot/v3/info", trailingSlash: true},
+	{method: "GET", template: "/open-apis/application/v6/scopes", groups: [][]string{{"application:application:self_manage"}}},
+	{method: "POST", template: "/open-apis/application/v6/app_badge/set",
+		groups: [][]string{{"application:application:self_manage"}}, fields: []string{employeeID}},
+	{method: "GET", template: "/open-apis/application/v6/applications/{app_id}", ownApp: true, fields: []string{employeeID}},
+	{method: "GET", template: "/open-apis/contact/v3/users/{user_id}", fields: []string{
 		"directory:employee.base.email:read", "contact:user.assign_info:read", "contact:user.base:readonly", "contact:user.department:readonly",
 		"contact:user.department_path:readonly", "contact:user.dotted_line_leader_info.read", "contact:user.employee:readonly", "contact:user.employee_number:read",
 		"contact:user.gender:readonly", "contact:user.phone:readonly", employeeID, "contact:user.user_geo", "contact:user.email:readonly",
-		"contact:user.job_family:readonly", "contact:user.job_level:readonly", "contact:contact:access_as_app", "contact:contact:readonly", "contact:contact:readonly_as_app"),
+		"contact:user.job_family:readonly", "contact:user.job_level:readonly", "contact:contact:access_as_app", "contact:contact:readonly", "contact:contact:readonly_as_app",
+	}},
 }
 
 func hasFieldScopes(fields, consumer []string) bool {
@@ -160,11 +129,18 @@ func buildOpenAPIRoutes() (map[routeBucket][]routeRule, int) {
 			fields: row.Fields, trailingSlash: row.TrailingSlash,
 		}
 	}
-	for _, entry := range openAPIOverrides {
-		key := shape(entry.method, entry.template)
-		official := rules[key]
-		entry.trailingSlash = official.trailingSlash || entry.template == "/open-apis/bot/v3/info"
-		entry.fields = slices.Concat(entry.fields, official.fields)
+	for _, override := range openAPIOverrides {
+		key := shape(override.method, override.template)
+		entry := rules[key]
+		if len(entry.groups) == 0 {
+			continue
+		}
+		if len(override.groups) > 0 {
+			entry.groups = override.groups
+		}
+		entry.ownApp = override.ownApp
+		entry.trailingSlash = entry.trailingSlash || override.trailingSlash
+		entry.fields = slices.Concat(entry.fields, override.fields)
 		slices.Sort(entry.fields)
 		entry.fields = slices.Compact(entry.fields)
 		rules[key] = entry

@@ -133,7 +133,8 @@ x-authorization:
     网关用 HTTP 方法及路径模板查询版本化权限表，按当前 token 身份类型检查
     消费者的 scopes。这版的 token 类型为 tenant，业务 OpenAPI 与 WebSocket 回包配置独立。
     同一个 scope 可用于事件授权，也可满足一个或多个 HTTP 接口的权限要求。
-    每组权限可以要求全部 scope，多个组之间满足一组即可。
+    CLI 目录有定义的路由采用目录声明的身份和操作权限，其余路由由飞书公开文档补充。
+    CLI 的 scopes 是备选权限。若声明了 requiredScopes，必须具备该列表中的全部权限。
     权限表使用飞书路径模板。例如 POST /open-apis/im/v1/messages
     允许 im:message:send_as_bot、im:message
     或 im:message:send。GET 同一路径是查询历史，使用另一条规则。
@@ -146,8 +147,8 @@ x-authorization:
     通过鉴权后，消费者使用真实应用在该路由上的数据范围。
     飞书继续用真实应用身份执行自己的原生权限。网关的 chat_ids 只限制 WebSocket。
 
-    WebSocket 使用飞书官方文档和 SDK 目录中的 event_type、订阅 scope 和字段权限，
-    结合消费者配置的 event_types、scopes 和 chat_ids 按整帧授权。
+    WebSocket 使用飞书官方文档和 CLI 事件目录中的 event_type 和订阅身份，
+    根据原始帧的订阅 scope、字段权限以及消费者的 event_types、scopes 和 chat_ids 授权。
     支持飞书事件 1.0 的 event.type 与 2.0 的 header.event_type。
     im.message.receive_v1 按飞书的私聊、群聊 @、群聊全量及发送者类型规则分发。
     敏感字段需要对应权限。业务类型、会话范围或完整字段可见性无法核验时，
@@ -155,6 +156,8 @@ x-authorization:
     仅支持用户身份订阅的事件不在第一期投递范围内。需要对具体资源订阅时，
     例如云文档和审批定义，需先按飞书要求完成资源订阅。
   references:
+    - https://github.com/larksuite/cli/tree/ed1250820a5838b150a94488a8ecde50a0bdf009/internal/registry/catalog
+    - https://github.com/larksuite/cli/blob/ed1250820a5838b150a94488a8ecde50a0bdf009/cmd/event/testdata/golden/list_json.golden
     - https://open.feishu.cn/document/ukTMukTMukTM/uMTNz4yM1MjLzUzM
     - https://open.feishu.cn/document/home/introduction-to-scope-and-authorization/configure-app-data-permissions
     - https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/events/receive

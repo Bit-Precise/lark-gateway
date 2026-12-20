@@ -12,6 +12,8 @@ func TestCatalogRoutesThroughProxy(t *testing.T) {
 	appPath := "/open-apis/application/v6/applications/" + testApp
 	documentPath := "/open-apis/docx/v1/documents/example"
 	calendarPath := "/open-apis/calendar/v4/calendars/example@group.calendar.feishu.cn"
+	chatBotsPath := "/open-apis/im/v1/chats/oc_example/members/bots"
+	const chatBotsResponse = `{"code":0,"data":{"items":[{"bot_id":"ou_example","bot_name":"Example"}]}}`
 	batchPath := "/open-apis/message/v4/batch_send/"
 	payload := []byte{0, 1, 0xff}
 	g := startTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -27,6 +29,12 @@ func TestCatalogRoutesThroughProxy(t *testing.T) {
 				t.Errorf("unexpected upstream request: %s", r.URL)
 			}
 			writeJSON(w, 200, map[string]any{"code": 0})
+		case chatBotsPath:
+			if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer upstream-token" {
+				t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, chatBotsResponse)
 		case batchPath:
 			got, err := io.ReadAll(r.Body)
 			if err != nil || !bytes.Equal(got, payload) || r.URL.RawQuery != "x=%2B" || r.Header.Get("Authorization") != "Bearer upstream-token" {
@@ -60,6 +68,14 @@ func TestCatalogRoutesThroughProxy(t *testing.T) {
 	call(t, g, "GET", "/open-apis/application/v6/applications/cli_aaaaaaaaaaaaaaaa/app_versions", reader, "", 403)
 	call(t, g, "POST", "/open-apis/application/v6/scopes/apply", reader, "{}", 403)
 	call(t, g, "GET", "/open-apis/calendar/v4/calendars/%2F", reader, "", 400)
+	call(t, g, "GET", chatBotsPath, reader, "", 403)
+	for _, scope := range []string{"im:chat.members:read", "im:chat:readonly", "im:chat", "im:chat.group_info:readonly"} {
+		chatReader := newToken("chat bots "+scope, scope)
+		got := call(t, g, "GET", chatBotsPath, chatReader, "", 200)
+		if jsonText(got) != chatBotsResponse {
+			t.Fatalf("group bot list for %s: %v", scope, got)
+		}
+	}
 	batchSender := newToken("batch", "im:message", "im:message:send_multi_users")
 	call(t, g, "POST", batchPath, batchSender, "{}", 403)
 	allTargets := newToken("batch all targets", "im:message", "im:message:send_multi_users", "im:message:send_multi_depts", employeeID)
@@ -79,10 +95,84 @@ func TestCatalogRoutesThroughProxy(t *testing.T) {
 	}
 }
 
+func TestCLICatalogProxyScopes(t *testing.T) {
+	const calendarList = "/open-apis/calendar/v4/calendars"
+	const messageFolder = "/open-apis/im/v1/files/file_example/folder"
+	const commentReaction = "/open-apis/drive/v2/files/file_example/comments/reaction"
+	const subscriptionStatus = "/open-apis/drive/v1/user/subscription_status"
+	const mail = "/open-apis/mail/v1/user_mailboxes/mailbox_example"
+	const mailRead = "mail:user_mailbox.message:readonly"
+	mailFields := []string{"mail:user_mailbox.message.subject:read", "mail:user_mailbox.message.address:read", "mail:user_mailbox.message.body:read"}
+	mailAll := append([]string{mailRead}, mailFields...)
+	// Leave the body scope out of the upstream grants so the mail get tests
+	// exercise requiredScopes independently of the field-permission check.
+	mailWithoutBody := mailAll[:len(mailAll)-1]
+
+	g := startTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			writeJSON(w, 200, map[string]any{"code": 0, "tenant_access_token": "upstream-token", "expire": 7200})
+		case "/callback/ws/endpoint", "/open-apis/bot/v3/info/":
+			http.NotFound(w, r)
+		case "/open-apis/application/v6/applications/" + testApp:
+			scopes := make([]feishuScope, 0, len(mailWithoutBody))
+			for _, scope := range mailWithoutBody {
+				scopes = append(scopes, feishuScope{Name: scope, Types: []string{"tenant"}})
+			}
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"app": feishuApp{ID: testApp, Scopes: scopes}}})
+		case calendarList, messageFolder, commentReaction, subscriptionStatus, "/open-apis/task/v2/tasks",
+			mail + "/messages/message_example", mail + "/messages/batch_get", mail + "/threads/thread_example":
+			if r.Header.Get("Authorization") != "Bearer upstream-token" {
+				t.Errorf("unexpected upstream credential for %s %s", r.Method, r.URL)
+			}
+			writeJSON(w, 200, map[string]any{"code": 0, "forwarded": true})
+		default:
+			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+	}), "")
+	register(t, g, "enabled")
+
+	for _, tc := range []struct {
+		name, method, path string
+		scopes             []string
+		want               int
+	}{
+		{"calendar narrow scope", "GET", calendarList, []string{"calendar:calendar.calendar:readonly"}, 200},
+		{"message folder", "GET", messageFolder, []string{"im:message.history:readonly"}, 200},
+		{"message folder requires message scope", "GET", messageFolder, []string{"im:resource"}, 403},
+		{"comment reaction", "POST", commentReaction, []string{"docs:document.comment:write_only"}, 200},
+		{"subscription uses CLI scope", "GET", subscriptionStatus, []string{"docs:document.comment:read"}, 200},
+		{"subscription rejects old scope", "GET", subscriptionStatus, []string{"docs:event:subscribe"}, 403},
+		{"task list accepts tenant", "GET", "/open-apis/task/v2/tasks", []string{"task:task:read"}, 200},
+		{"mail get requires all scopes", "GET", mail + "/messages/message_example", mailWithoutBody, 403},
+		{"mail get with all scopes", "GET", mail + "/messages/message_example", mailAll, 200},
+		{"mail batch get requires all scopes", "POST", mail + "/messages/batch_get", mailWithoutBody, 403},
+		{"mail batch get with all scopes", "POST", mail + "/messages/batch_get", mailAll, 200},
+		{"mail thread checks exposed fields", "GET", mail + "/threads/thread_example", []string{mailRead}, 403},
+		{"mail thread with field scopes", "GET", mail + "/threads/thread_example", mailAll, 200},
+		{"user-only chat nickname", "GET", "/open-apis/im/v1/chats/oc_example/nickname", []string{"im:chat"}, 403},
+		{"user-only scope on mixed identity route", "POST", "/open-apis/im/v1/chats", []string{"im:chat:create_by_user"}, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, secret := addConsumer(t, g, jsonText(map[string]any{
+				"consumer_name": tc.name, "event_types": []string{}, "scopes": tc.scopes,
+			}), 201)
+			credentials := jsonText(map[string]string{"app_id": testApp, "app_secret": secret})
+			token := call(t, g, "POST", "/open-apis/auth/v3/tenant_access_token/internal", "", credentials, 200)["tenant_access_token"].(string)
+			result := call(t, g, tc.method, tc.path, token, "", tc.want)
+			if tc.want == 200 && result["forwarded"] != true {
+				t.Fatal(result)
+			}
+		})
+	}
+}
+
 func TestCatalogRoutesRespectLiteralSegments(t *testing.T) {
 	for _, tc := range []struct{ method, path, template string }{
 		{"GET", "/open-apis/contact/v3/users/batch", "/open-apis/contact/v3/users/batch"},
 		{"GET", "/open-apis/contact/v3/users/ou_123", "/open-apis/contact/v3/users/{user_id}"},
+		{"GET", "/open-apis/approval/v4/instances/detail", ""},
 		{"POST", "/open-apis/calendar/v4/calendars/subscription", ""},
 		{"GET", "/open-apis/calendar/v4/calendars//", ""},
 		{"GET", "/open-apis/app/v1/ambiguous", ""},

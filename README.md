@@ -64,11 +64,13 @@ Chart 使用单副本、`Recreate` 和持久卷。网关将内部应用 UUID、�
 3. 将飞书 App ID、消费者的 App Secret 和网关域名配置为 botmux 的 `larkAppId`、`larkAppSecret` 和 `openApiBaseUrl`。同一进程中并用多个消费者时，为每个身份配置独立的 SDK token 缓存。
 4. 使用原始 WebSocket 客户端读取其他消费者的回包副本时，先按 pbbp2 的 `biz_rt` 和响应体识别回包。
 
-网关从飞书公开文档和官方 CLI 定义生成[应用身份路由权限表](internal/gateway/feishu_permissions.json)，覆盖日历、云文档、云空间、多维表格和即时消息等模块。请求使用消费者的 tenant token，网关按方法、路径和 scopes 授权，再携带真实应用 token 流式转发原始请求与响应。需要字段权限的接口会检查真实应用是否能够返回消费者无权访问的字段。凭据签发和应用授权管理由网关单独处理，用户身份专用或缺少权限定义的业务路由返回 403。
+网关按 HTTP 方法、路径模板和消费者 scopes 授权，再携带真实应用的 tenant token 流式转发原始请求与响应。权限表优先采用飞书官方 CLI 目录声明的身份和操作 scopes，其余路由由飞书公开文档补充。`scopes` 满足任意一项即可，声明了 `requiredScopes` 的接口须同时满足该列表中的全部权限。字段权限取自飞书文档和 CLI 字段注解，由网关依据真实应用和消费者的 scopes 检查。凭据和应用授权接口使用网关自己的规则，仅支持用户身份的业务路由返回 403。[路由权限表](internal/gateway/feishu_permissions.json) · [飞书 CLI 目录](https://github.com/larksuite/cli/tree/ed1250820a5838b150a94488a8ecde50a0bdf009/internal/registry/catalog)
 
-WebSocket 按[飞书事件权限表](internal/gateway/feishu_events.json)授权投递，覆盖即时消息、云文档、任务、通讯录、审批和企业会议等可通过应用身份订阅的事件。支持两版事件格式。消费者需订阅对应 event type，并具备该事件和实际载荷字段所要求的 scopes。日历变更、邮箱通知等只支持用户身份订阅的事件排除在第一期范围内。按资源订阅的事件仍需按飞书要求完成资源订阅。
+本次同步后，`/open-apis/drive/v1/user/{subscription,remove_subscription,subscription_status}` 对应的消费者 scope 为 `docs:document.comment:read`。读取单封或批量读取邮件时，同时需要 `mail:user_mailbox.message:readonly` 以及邮件主题、地址和正文的读取权限。
 
-运行 `python3 scripts/build-feishu-permissions.py --cache /tmp/lark-gateway-feishu-docs` 更新两份权限表。生成结果保留官方来源及排除原因。应用内嵌该快照，部署后自动使用随构建发布的规则。复核新增规则时需检查身份专用权限、组合权限和字段权限。
+WebSocket 按事件类型、消费者订阅和载荷字段权限授权投递。生成器读取飞书 CLI 的 `event list --json` 快照，核对事件类型、应用身份和回调类型，并补充公开文档未收录的事件。已有公开文档的事件使用原始帧的订阅 scope 和字段权限，另有画板更新和任务变更等由 CLI 目录补充的事件。仅支持用户身份的订阅会被排除。按资源订阅的事件仍需按飞书要求完成资源订阅。[网关事件权限表](internal/gateway/feishu_events.json) · [飞书 CLI 事件目录](https://github.com/larksuite/cli/blob/ed1250820a5838b150a94488a8ecde50a0bdf009/cmd/event/testdata/golden/list_json.golden)
+
+运行 `python3 scripts/build-feishu-permissions.py --cache /tmp/lark-gateway-feishu-docs` 更新两份权限表。脚本从 `CLI_REVISION` 指定的提交读取 manifest，校验各服务文件的 SHA-256。生成结果保留官方来源及排除原因。应用内嵌该快照，部署后使用随构建发布的规则。
 
 消费者表单读取飞书应用的权限和订阅。读取应用详情或版本信息可能需要 `application:application:self_manage`。当订阅详情缺失时，事件候选会使用网关支持的类型。
 
