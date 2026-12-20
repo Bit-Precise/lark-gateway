@@ -24,13 +24,12 @@ type fragments struct {
 }
 
 type delivery struct {
-	event      auditEvent
-	frame      frame
-	deadline   time.Time
-	timer      *time.Timer
-	responder  *downstream
-	recipients []*downstream
-	delivered  chan struct{}
+	event     auditEvent
+	frame     frame
+	deadline  time.Time
+	timer     *time.Timer
+	responder *downstream
+	delivered chan struct{}
 }
 
 func decodeJSON(data []byte, out any) error {
@@ -118,7 +117,7 @@ func (group *fragments) withPayload(payload []byte) [][]byte {
 }
 
 func subscribed(c consumerView, event string) bool {
-	return event != "" && (slices.Contains(c.EventTypes, event) || slices.Contains(c.EventTypes, "*"))
+	return event != "" && slices.Contains(c.EventTypes, event)
 }
 
 func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
@@ -191,6 +190,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 	}
 	filteredByConsumer := make(map[*downstream]filteredDelivery)
 	framesByPayload := make(map[string][][]byte)
+	var recipients []*downstream
 	for _, consumer := range consumers {
 		if !subscribed(consumer, kind) {
 			continue
@@ -227,7 +227,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 			}
 			filteredByConsumer[down] = filteredDelivery{frames: frames, redactedFields: redactedFields}
 		}
-		d.recipients = append(d.recipients, down)
+		recipients = append(recipients, down)
 		if consumer.AllowResponse {
 			d.responder = down
 		}
@@ -242,7 +242,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 			}
 		})
 	}
-	for _, down := range d.recipients {
+	for _, down := range recipients {
 		isResponder := down == d.responder
 		consumer := down.consumer.ID
 		filtered, wasRedacted := filteredByConsumer[down]
@@ -346,21 +346,6 @@ func (c *upstreamConnection) reply(u *upstreams, down *downstream, f frame, wire
 		return
 	}
 	u.s.queueEvent(d.event, down.consumer.ID, auditUpTX, auditTransmitted, "", "consumer", result.Code)
-	for _, other := range d.recipients {
-		if other == down {
-			continue
-		}
-		complete := func(err error) {
-			state := auditTransmitted
-			if err != nil {
-				state = "failed"
-			}
-			u.s.queueEvent(d.event, other.consumer.ID, auditDownTX, state, "", "", result.Code)
-		}
-		if !other.queue(outbound{frames: [][]byte{wire}, completed: complete, deadline: time.Now().Add(time.Second)}) {
-			complete(errUnavailable)
-		}
-	}
 }
 
 func matchesResponseFrame(a, b frame) bool {

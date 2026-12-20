@@ -30,9 +30,6 @@ func TestEventAuditGroupsAndScopesTimeline(t *testing.T) {
 		id := newID()
 		stamp = stamp.Add(time.Millisecond)
 		data := map[string]any{"id": id, "app_id": app.AppID, "occurred_at": stamp, "event_type": "im.message.receive_v1", "stage": stage, "result": result}
-		if stage == "reply_copy" {
-			data["ack_code"] = 200
-		}
 		for key, value := range map[string]string{"event_id": event, "delivery_id": delivery, "consumer_id": consumer} {
 			if value != "" {
 				data[key] = value
@@ -46,29 +43,27 @@ func TestEventAuditGroupsAndScopesTimeline(t *testing.T) {
 	}
 	const eventID = "Feishu.Mixed/123+456"
 	delivery := newID()
-	add(a, eventID, delivery, "", "received", "received")
-	firstRow := add(a, eventID, delivery, first, "delivery", "written")
-	const legacyFields = `["$.event.message.user_agent","$.event.sender.sender_id.user_id"]`
-	if _, err := g.db.ExecContext(t.Context(), `UPDATE event_audit SET data = data || jsonb_build_object('trimmed_keys',$1::jsonb) WHERE id=$2`, legacyFields, firstRow); err != nil {
+	add(a, eventID, delivery, "", auditUpRX, "received")
+	firstRow := add(a, eventID, delivery, first, auditDownTX, auditTransmitted)
+	const redactedPaths = `["$.event.message.user_agent","$.event.sender.sender_id.user_id"]`
+	if _, err := g.db.ExecContext(t.Context(), `UPDATE event_audit SET data = data || jsonb_build_object('redacted_fields',$1::jsonb) WHERE id=$2`, redactedPaths, firstRow); err != nil {
 		t.Fatal(err)
 	}
-	add(a, eventID, delivery, second, "delivery", "written")
-	add(a, eventID, delivery, first, "consumer_reply", "accepted")
-	add(a, eventID, delivery, first, "upstream_ack", "written")
-	copyID := add(a, eventID, delivery, second, "reply_copy", "written")
-	copyTime := stamp.Format(time.RFC3339Nano)
+	add(a, eventID, delivery, second, auditDownTX, auditTransmitted)
+	add(a, eventID, delivery, first, auditDownRX, "accepted")
+	add(a, eventID, delivery, first, auditUpTX, auditTransmitted)
 	retry := newID()
-	add(a, eventID, retry, "", "received", "received")
-	add(a, eventID, retry, first, "delivery", "skipped")
-	add(a, eventID, retry, "", "upstream_ack", "written")
+	add(a, eventID, retry, "", auditUpRX, "received")
+	add(a, eventID, retry, first, auditDownTX, "skipped")
+	add(a, eventID, retry, "", auditUpTX, auditTransmitted)
 	privateRetry := newID()
-	add(a, eventID, privateRetry, "", "received", "received")
-	add(a, eventID, privateRetry, second, "delivery", "written")
+	add(a, eventID, privateRetry, "", auditUpRX, "received")
+	add(a, eventID, privateRetry, second, auditDownTX, auditTransmitted)
 	const privateEventID = "private-event"
-	add(a, privateEventID, newID(), second, "delivery", "written")
+	add(a, privateEventID, newID(), second, auditDownTX, auditTransmitted)
 	unnamed := newID()
-	add(a, "", unnamed, "", "received", "received")
-	unnamedRow := add(a, "", unnamed, first, "delivery", "written")
+	add(a, "", unnamed, "", auditUpRX, "received")
+	unnamedRow := add(a, "", unnamed, first, auditDownTX, auditTransmitted)
 
 	path := api + "/apps/" + testApp + "/consumers/" + first + "/events"
 	filter := "event_id=" + url.QueryEscape(eventID)
@@ -123,11 +118,8 @@ func TestEventAuditGroupsAndScopesTimeline(t *testing.T) {
 	if firstDelivery["id"] != firstRow {
 		t.Fatal("consumer timeline has a different consumer's audit", userDetail)
 	}
-	if firstDelivery["result"] != "transmitted" {
-		t.Fatal("consumer timeline did not normalize the legacy write result", firstDelivery)
-	}
-	if _, exists := firstDelivery["trimmed_keys"]; exists || jsonText(firstDelivery["redacted_fields"]) != legacyFields {
-		t.Fatal("consumer timeline did not normalize the legacy redaction field", firstDelivery)
+	if jsonText(firstDelivery["redacted_fields"]) != redactedPaths {
+		t.Fatal("consumer timeline omitted the redacted field paths", firstDelivery)
 	}
 	assertStages(steps(userDetail, 1), "up_rx", "down_tx", "up_tx")
 	withUserQuery := call(t, g, "GET", userResource+"?id="+unnamedRow+"&event_id="+privateEventID, "maintainer", "", 200)
@@ -152,27 +144,20 @@ func TestEventAuditGroupsAndScopesTimeline(t *testing.T) {
 		t.Fatal("query parameters changed the administrator event detail", withQuery)
 	}
 	rows := steps(adminDetail, 0)
-	assertStages(rows, "up_rx", "down_tx", "down_tx", "down_rx", "up_tx", "down_tx")
+	assertStages(rows, "up_rx", "down_tx", "down_tx", "down_rx", "up_tx")
+	assertStages(steps(adminDetail, 2), "up_rx", "down_tx")
 	if rows[1].(map[string]any)["consumer_name"] != "first" || rows[2].(map[string]any)["consumer_name"] != "second" {
 		t.Fatal("admin timeline should identify consumers", adminDetail)
 	}
 	adminDelivery := rows[1].(map[string]any)
-	if _, exists := adminDelivery["trimmed_keys"]; exists || jsonText(adminDelivery["redacted_fields"]) != legacyFields {
-		t.Fatal("admin timeline did not normalize the legacy redaction field", adminDelivery)
+	if jsonText(adminDelivery["redacted_fields"]) != redactedPaths {
+		t.Fatal("admin timeline omitted the redacted field paths", adminDelivery)
 	}
 	otherDelivery := rows[2].(map[string]any)
 	if _, exists := otherDelivery["redacted_fields"]; exists {
 		t.Fatal("unredacted delivery disclosed redaction metadata", otherDelivery)
 	}
-	ackCopy := rows[5].(map[string]any)
-	if ackCopy["ack_code"] != float64(200) || ackCopy["result"] != "transmitted" {
-		t.Fatal("legacy ACK copy should keep the code and expose the current result", ackCopy)
-	}
-	page = call(t, g, "GET", adminPath+"?delivery_id="+delivery+"&stage=down_tx&from="+url.QueryEscape(copyTime), "admin", "", 200)
-	if page["total"] != float64(1) || page["data"].([]any)[0].(map[string]any)["id"] != copyID {
-		t.Fatal("down_tx filter must include legacy ACK copies", page)
-	}
-	add(other, eventID, newID(), "", "received", "received")
+	add(other, eventID, newID(), "", auditUpRX, "received")
 	page = call(t, g, "GET", adminPath+"?"+filter, "admin", "", 200)
 	if page["total"] != float64(2) {
 		t.Fatal("different apps must not be merged", page)
@@ -198,16 +183,13 @@ func TestEventAuditRawEventAccess(t *testing.T) {
  "message":{"chat_type":"group","mentions":[{"id":{"open_id":"ou_gateway_bot"}}]},"large_integer":9007199254740993}}`
 	)
 	sent := auditEvent{app: app, id: newID(), eventID: eventID, eventType: messageReceiveEvent}
-	legacySent := auditEvent{app: app, id: newID(), eventID: eventID, eventType: messageReceiveEvent}
 	failed := auditEvent{app: app, id: newID(), eventID: eventID, eventType: messageReceiveEvent}
 	redacted := auditEvent{app: app, id: newID(), eventID: eventID, eventType: messageReceiveEvent}
-	for _, event := range []auditEvent{sent, legacySent, failed, redacted} {
+	for _, event := range []auditEvent{sent, failed, redacted} {
 		g.eventRecord(eventAuditEntry{event: event, stage: auditUpRX, result: "received", raw: []byte(payload), botID: botID})
 	}
 	g.eventRecord(eventAuditEntry{event: sent, consumer: consumer, stage: auditDownTX, result: "transmitted"})
-	g.eventRecord(eventAuditEntry{event: legacySent, consumer: consumer, stage: auditDownTX, result: "written"})
 	g.eventRecord(eventAuditEntry{event: failed, consumer: consumer, stage: auditDownTX, result: "failed", reason: "downstream_write"})
-	g.eventRecord(eventAuditEntry{event: failed, consumer: consumer, stage: auditDownTX, result: "transmitted", code: 200})
 	g.eventRecord(eventAuditEntry{event: redacted, consumer: consumer, stage: auditDownTX, result: "transmitted", reason: reasonFieldsRedacted})
 	var stored string
 	var hasInlinePayload bool
@@ -218,8 +200,8 @@ func TestEventAuditRawEventAccess(t *testing.T) {
 	assertRaw := func(detail map[string]any, wantByDelivery map[string]string) {
 		t.Helper()
 		rows := detail["deliveries"].([]any)
-		if len(rows) != 4 {
-			t.Fatal("expected four deliveries", rows)
+		if len(rows) != 3 {
+			t.Fatal("expected three deliveries", rows)
 		}
 		for _, record := range rows {
 			delivery := record.(map[string]any)
@@ -237,9 +219,9 @@ func TestEventAuditRawEventAccess(t *testing.T) {
 	}
 	userPath := api + "/apps/" + testApp + "/consumers/" + consumer + "/events/" + url.PathEscape(eventID)
 	adminPath := api + "/admin/events/" + url.PathEscape(eventID)
-	adminRaw := map[string]string{sent.id: payload, legacySent.id: payload, failed.id: payload, redacted.id: payload}
+	adminRaw := map[string]string{sent.id: payload, failed.id: payload, redacted.id: payload}
 	assertRaw(call(t, g, "GET", adminPath, "admin", "", 200), adminRaw)
-	assertRaw(call(t, g, "GET", userPath, "maintainer", "", 200), map[string]string{sent.id: payload, legacySent.id: payload})
+	assertRaw(call(t, g, "GET", userPath, "maintainer", "", 200), map[string]string{sent.id: payload})
 	call(t, g, "GET", userPath, "other", "", 403)
 	call(t, g, "PATCH", api+"/admin/apps/"+testApp+"/consumers/"+consumer, "admin", `{"scopes":["im:message.group_at_msg:readonly"]}`, 200)
 	assertRaw(call(t, g, "GET", userPath, "maintainer", "", 200), nil)

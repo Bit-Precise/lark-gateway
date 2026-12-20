@@ -101,7 +101,6 @@ func TestFrontendAndSpecServed(t *testing.T) {
 		"/lark-gateway/api/v1/me":               401,
 		"/lark-gateway/api/v1/admin/websockets": 404,
 		"/lark-gateway/api/v1/unknown":          404,
-		"/lark-gateway/v1/me":                   404,
 		"/healthz":                              200,
 		"/readyz":                               200,
 	} {

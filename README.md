@@ -64,23 +64,12 @@ helm upgrade --install lark-gateway oci://ghcr.io/<组织>/charts/lark-gateway \
 
 Chart 使用单副本和 `Recreate` 策略。网关在 PostgreSQL 中保存应用、消费者凭据、成员关系和审计。启动时自动建表，并通过 PostgreSQL 会话锁确保同一 schema 同时由一个实例使用。升级会重建 WebSocket 连接。备份数据库时保留对应的加密密钥。入口代理应支持 WebSocket 升级和流式响应，保留根域名下的 `/callback/ws/endpoint`、`/ws/v2` 和 `/open-apis/`，并在访问日志中省略握手票据。配置 `trustedProxies` 后，网关仅信任由这些代理传入的客户端地址链。
 
-### 从 SQLite 切换
-
-准备空的 PostgreSQL 数据库，停止旧网关写入后取得 SQLite 一致快照。有 WAL 文件时使用 SQLite 的 `.backup` 命令。沿用原来的网关加密密钥。
-
-```bash
-lark-gateway init-db
-python3 scripts/import-sqlite.py /path/to/gateway-backup.db
-```
-
-两条命令从 `LARK_GATEWAY_DATABASE_URL` 读取目标地址。导入需要本机有 `psql`，会在同一个 PostgreSQL 事务中复制数据并校验各表的记录数。成功后再启动新版本。
-
 ## 接入
 
 1. 在飞书开放平台启用长连接订阅，发布应用的事件、回调和 scopes。网关为每个注册应用向飞书发起长连接。
 2. 在控制台注册应用，创建消费者，勾选飞书 scopes 和事件，按昵称或邮箱搜索初始维护者。同一应用只有一个未删除的消费者可开启 `allow_websocket_response`。
 3. 将飞书 App ID、消费者的 App Secret 和网关域名配置为 botmux 的 `larkAppId`、`larkAppSecret` 和 `openApiBaseUrl`。同一进程中并用多个消费者时，为每个身份配置独立的 SDK token 缓存。
-4. 使用原始 WebSocket 客户端读取其他消费者的回包副本时，先按 pbbp2 的 `biz_rt` 和响应体识别回包。
+4. 消费者按订阅接收飞书事件。网关校验消费者的 ACK 和同步回调响应后，只将回包发给飞书。
 
 网关按 HTTP 方法、路径模板和消费者 scopes 授权，再携带真实应用的 tenant token 流式转发原始请求与响应。权限表优先采用飞书官方 CLI 目录声明的身份和操作 scopes，其余路由由飞书公开文档补充。`scopes` 满足任意一项即可，声明了 `requiredScopes` 的接口须同时满足该列表中的全部权限。字段权限取自飞书文档和 CLI 字段注解，由网关依据真实应用和消费者的 scopes 检查。资料未明确规定权限的业务请求在消费者凭据认证后透传，由飞书执行原生权限校验。凭据和应用授权接口由网关保留，仅支持用户身份的业务路由返回 403。[路由权限表](internal/gateway/feishu_permissions.json) · [飞书 CLI 目录](https://github.com/larksuite/cli/tree/ed1250820a5838b150a94488a8ecde50a0bdf009/internal/registry/catalog)
 

@@ -28,23 +28,17 @@ func TestConsumerRequestAuditPath(t *testing.T) {
 	records := map[string]string{}
 	const feishuID = "Feishu.Mixed/123+456"
 	byFeishuID := "request_id=" + url.QueryEscape(feishuID)
-	for _, id := range []string{first, second, ""} {
+	for _, id := range []string{first, second} {
 		recordID := newID()
 		records[id] = recordID
 		_, err := g.db.ExecContext(t.Context(), "INSERT INTO request_audit(id,ts,app_uuid,consumer_id,data) VALUES($1,$2,$3,$4,$5)",
-			recordID, time.Now().UnixNano(), a.ID, nullString(id), jsonText(map[string]any{
-				"id": recordID, "request_id": feishuID, "consumer_id": id, "authorization": "allowed", "duration_ms": 46,
+			recordID, time.Now().UnixNano(), a.ID, id, jsonText(map[string]any{
+				"id": recordID, "request_id": feishuID, "consumer_id": id, "duration": 46,
 			}))
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	legacyID := newID()
-	if _, err := g.db.ExecContext(t.Context(), "INSERT INTO request_audit(id,ts,app_uuid,consumer_id,data) VALUES($1,$2,$3,$4,$5)",
-		legacyID, time.Now().UnixNano(), a.ID, first, jsonText(map[string]string{"id": legacyID, "status": "rejected", "authorization": "unauthenticated", "reason_code": "token_inactive"})); err != nil {
-		t.Fatal(err)
-	}
-
 	path := consumerPath + "/requests"
 	assertOnlyFirst := func(path, token string) {
 		t.Helper()
@@ -54,10 +48,10 @@ func TestConsumerRequestAuditPath(t *testing.T) {
 			t.Fatalf("expected one record for %s, got %v", first, result)
 		}
 		row := rows[0].(map[string]any)
-		if row["id"] != records[first] || row["consumer_id"] != first || row["authorization"] != nil {
+		if row["id"] != records[first] || row["consumer_id"] != first {
 			t.Fatalf("unexpected request audit row: %v", row)
 		}
-		if row["duration"] != float64(46) || row["duration_ms"] != nil {
+		if row["duration"] != float64(46) {
 			t.Fatalf("unexpected request audit duration: %v", row)
 		}
 	}
@@ -83,7 +77,7 @@ func TestConsumerRequestAuditPath(t *testing.T) {
 
 	detail := path + "/" + records[first]
 	got := call(t, g, "GET", detail, "developer", "", 200)
-	if got["id"] != records[first] || got["request_id"] != feishuID || got["consumer_id"] != first || got["authorization"] != nil {
+	if got["id"] != records[first] || got["request_id"] != feishuID || got["consumer_id"] != first {
 		t.Fatal("unexpected detail", got)
 	}
 	withQuery := call(t, g, "GET", detail+"?id="+records[second]+"&request_id=different&page=invalid", "developer", "", 200)
@@ -95,20 +89,17 @@ func TestConsumerRequestAuditPath(t *testing.T) {
 	call(t, g, "GET", path+"/detail?id="+records[first], "maintainer", "", 400)
 	call(t, g, "GET", path+"/"+url.PathEscape(feishuID), "maintainer", "", 400)
 	call(t, g, "GET", path+"/"+records[second], "maintainer", "", 404)
-	call(t, g, "GET", path+"/"+records[""], "maintainer", "", 404)
-	call(t, g, "GET", path+"/"+legacyID, "maintainer", "", 404)
 	adminDetail := api + "/admin/requests/"
 	call(t, g, "GET", adminDetail+records[first], "maintainer", "", 403)
 	call(t, g, "GET", adminDetail+url.PathEscape(feishuID), "admin", "", 400)
 	call(t, g, "GET", adminDetail+newID(), "admin", "", 404)
-	call(t, g, "GET", adminDetail+legacyID, "admin", "", 404)
 	for consumer, id := range records {
 		got = call(t, g, "GET", adminDetail+strings.ToUpper(id), "admin", "", 200)
-		if got["id"] != id || got["request_id"] != feishuID || got["consumer_id"] != consumer || got["authorization"] != nil {
+		if got["id"] != id || got["request_id"] != feishuID || got["consumer_id"] != consumer {
 			t.Fatal("administrator detail did not use the audit primary key", got)
 		}
-		if got["duration"] != float64(46) || got["duration_ms"] != nil {
-			t.Fatal("administrator detail did not expose the historical duration", got)
+		if got["duration"] != float64(46) {
+			t.Fatal("administrator detail omitted the recorded duration", got)
 		}
 	}
 	got = call(t, g, "GET", adminDetail+records[first]+"?id="+records[second]+"&request_id=different", "admin", "", 200)
@@ -126,59 +117,4 @@ func TestConsumerRequestAuditPath(t *testing.T) {
 	call(t, g, "GET", path, "developer", "", 403)
 	call(t, g, "GET", detail, "maintainer", "", 200)
 	call(t, g, "GET", detail, "developer", "", 403)
-}
-
-func TestAuditReadsExistingRecordsWithoutRewriting(t *testing.T) {
-	g := startTest(t, http.NotFoundHandler())
-	register(t, g, "disabled")
-	a, err := lookupApp(t.Context(), g.db, testApp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct{ path, table, legacyID, upstreamField, field, upstreamID string }{
-		{"/events", "event_audit", "audit_id", "event_id", "event_id", "Feishu-Event"},
-		{"/requests", "request_audit", "request_id", "upstream_request_id", "request_id", "Feishu-Request"},
-		{"/requests", "request_audit", "request_id", "upstream_request_id", "request_id", ""},
-	} {
-		id := newID()
-		payload := map[string]string{tc.legacyID: id}
-		if tc.upstreamID != "" {
-			payload[tc.upstreamField] = tc.upstreamID
-		}
-		if tc.path == "/requests" {
-			payload["authorization"] = "allowed"
-			payload["status"] = "completed"
-			if tc.upstreamID == "" {
-				payload["authorization"] = "denied"
-				payload["status"] = "rejected"
-				payload["reason_code"] = "scope_denied"
-			}
-		}
-		if _, err := g.db.ExecContext(t.Context(), "INSERT INTO "+tc.table+"(id,ts,app_uuid,data) VALUES($1,$2,$3,$4)",
-			id, time.Now().UnixNano(), a.ID, jsonText(payload)); err != nil {
-			t.Fatal(err)
-		}
-		auditID := id
-		if tc.path == "/events" && tc.upstreamID != "" {
-			auditID = tc.upstreamID
-		}
-		detail := call(t, g, "GET", api+"/admin"+tc.path+"/"+url.PathEscape(auditID), "admin", "", 200)
-		got := detail
-		if tc.path == "/events" {
-			got = got["deliveries"].([]any)[0].(map[string]any)["steps"].([]any)[0].(map[string]any)
-		}
-		if got["id"] != id || got["audit_id"] != nil || got["upstream_request_id"] != nil || got["authorization"] != nil {
-			t.Fatal(got)
-		}
-		if tc.upstreamID == "" && detail[tc.field] != nil || tc.upstreamID != "" && detail[tc.field] != tc.upstreamID {
-			t.Fatal("unexpected Feishu identifier", detail)
-		}
-		if tc.path == "/requests" && tc.upstreamID == "" && (got["status"] != "rejected" || got["reason_code"] != "scope_denied") {
-			t.Fatal("historical authorization denial lost its outcome", got)
-		}
-		var unchanged bool
-		if err := g.db.QueryRowContext(t.Context(), "SELECT data=$1 FROM "+tc.table+" WHERE id=$2", jsonText(payload), id).Scan(&unchanged); err != nil || !unchanged {
-			t.Fatal("stored audit changed", err)
-		}
-	}
 }

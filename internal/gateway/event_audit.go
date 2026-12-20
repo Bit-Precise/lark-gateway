@@ -9,25 +9,13 @@ import (
 
 const eventAuditSource = " FROM event_audit t JOIN apps a ON a.id=t.app_uuid"
 
-// Feishu can retry an event. Keep those deliveries in one group. Older
-// records without a Feishu ID are grouped by delivery when available.
+// Group Feishu retries by event ID and events without one by delivery ID.
 const eventAuditKey = `COALESCE('event:' || NULLIF(t.data->>'event_id',''),
  'delivery:' || NULLIF(t.data->>'delivery_id',''), 'record:' || t.id)`
 
-const eventAuditStage = `(CASE t.data->>'stage'
- WHEN 'received' THEN '` + auditUpRX + `'
- WHEN 'delivery' THEN '` + auditDownTX + `'
- WHEN 'consumer_reply' THEN '` + auditDownRX + `'
- WHEN 'upstream_ack' THEN '` + auditUpTX + `'
- WHEN 'reply_copy' THEN '` + auditDownTX + `'
- ELSE t.data->>'stage' END)`
-
-const eventAuditResult = `(CASE t.data->>'result' WHEN 'written' THEN '` + auditTransmitted + `'
- ELSE t.data->>'result' END)`
-
 // Member access to the original payload requires a successful unredacted event write.
-const eventAuditOriginalDelivered = `COALESCE((t.data->>'stage' IN ('delivery','` + auditDownTX + `'))
- AND NOT (t.data ? 'ack_code') AND ` + eventAuditResult + `='` + auditTransmitted + `'
+const eventAuditOriginalDelivered = `COALESCE(t.data->>'stage'='` + auditDownTX + `'
+ AND t.data->>'result'='` + auditTransmitted + `'
  AND COALESCE(t.data->>'reason_code','') <> '` + reasonFieldsRedacted + `',false)`
 
 type eventAuditSummary struct {
@@ -102,7 +90,7 @@ func (s *Server) listEventAudit(w http.ResponseWriter, r *http.Request, q auditQ
 		if !amongst(stage, auditUpRX, auditDownTX, auditDownRX, auditUpTX) {
 			return errInvalid
 		}
-		q.match(eventAuditStage+"=", stage)
+		q.match("t.data->>'stage'=", stage)
 	}
 	const fields = `id,app_id,event_id,event_type,last_seen,delivery_count`
 	source := `FROM (SELECT min(t.id) AS id, a.app_id,
@@ -166,21 +154,18 @@ func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q audi
 		// App-level records are visible only for a delivery already visible
 		// to this consumer. Other consumers' rows stay outside its scope.
 		filter += ` AND (t.consumer_id=$3 OR (t.consumer_id IS NULL
- AND ` + eventAuditStage + ` IN ('` + auditUpRX + `','` + auditUpTX + `')
- AND EXISTS (SELECT 1 FROM event_audit visible WHERE visible.app_uuid=t.app_uuid
-  AND visible.consumer_id=$3 AND visible.data->>'delivery_id'=NULLIF(t.data->>'delivery_id',''))))`
+ AND t.data->>'stage' IN ('` + auditUpRX + `','` + auditUpTX + `')
+ AND EXISTS (SELECT 1 FROM event_audit t_consumer WHERE t_consumer.app_uuid=t.app_uuid
+  AND t_consumer.consumer_id=$3 AND t_consumer.data->>'delivery_id'=NULLIF(t.data->>'delivery_id',''))))`
 		args = append(args, consumer.ID)
 	}
-	fields := "((" + eventAuditData + `) - ARRAY['app_id','delivery_id','event_id','event_type','trimmed_keys','redacted_fields']) ||
- jsonb_strip_nulls(jsonb_build_object(
-  'consumer_name',c.name,'stage',` + eventAuditStage + `,'result',` + eventAuditResult + `,
-  'redacted_fields',COALESCE(NULLIF(t.data->'redacted_fields','null'::jsonb),t.data->'trimmed_keys')
- )),
+	fields := `(t.data - ARRAY['app_id','delivery_id','event_id','event_type']) ||
+ jsonb_strip_nulls(jsonb_build_object('consumer_name',c.name)),
  t.id,COALESCE(t.data->>'delivery_id',''),a.app_id,COALESCE(t.data->>'event_id',''),COALESCE(t.data->>'event_type',''),
  COALESCE(p.bot_open_id,''),COALESCE(p.payload,''),
  ` + eventAuditOriginalDelivered
 	const joins = " LEFT JOIN consumers c ON c.id=t.consumer_id AND c.app_uuid=t.app_uuid" +
-		" LEFT JOIN event_audit_payloads p ON p.audit_id=t.id AND t.consumer_id IS NULL AND " + eventAuditStage + "='" + auditUpRX + "'"
+		" LEFT JOIN event_audit_payloads p ON p.audit_id=t.id AND t.consumer_id IS NULL AND t.data->>'stage'='" + auditUpRX + "'"
 	steps, err := records(ctx, tx, "SELECT "+fields+eventAuditSource+joins+filter+" ORDER BY t.ts,t.id", args,
 		func(row scanner) (eventAuditStep, error) {
 			var step eventAuditStep

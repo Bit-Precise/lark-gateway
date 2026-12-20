@@ -208,14 +208,6 @@ func TestConsumerEventSubscriptionWritesRequireExplicitIDs(t *testing.T) {
 	path := api + "/admin/apps/" + testApp + "/consumers/" + id
 	call(t, g, "PATCH", path, "admin", `{"event_types":["*"]}`, 400)
 
-	// A consumer created before explicit IDs were required can still be edited.
-	if _, err := g.db.Exec("UPDATE consumers SET event_types=$1 WHERE id=$2", `["*"]`, id); err != nil {
-		t.Fatal(err)
-	}
-	renamed := call(t, g, "PATCH", path, "admin", `{"consumer_name":"renamed"}`, 200)
-	if jsonText(renamed["event_types"]) != `["*"]` {
-		t.Fatal(renamed)
-	}
 	updated := call(t, g, "PATCH", path, "admin", `{"event_types":["im.message.receive_v1"]}`, 200)
 	if jsonText(updated["event_types"]) != `["im.message.receive_v1"]` {
 		t.Fatal(updated)
@@ -333,9 +325,8 @@ func TestProxyPreservesWireAndAudits(t *testing.T) {
 		t.Fatal("forwarded request audit detail did not preserve both identifiers", got)
 	}
 	var duration int64
-	var legacyDuration bool
-	if err := g.db.QueryRowContext(t.Context(), `SELECT (data->>'duration')::bigint, data ? 'duration_ms' FROM request_audit WHERE id=$1`, recordID).Scan(&duration, &legacyDuration); err != nil || duration < 0 || legacyDuration {
-		t.Fatalf("unexpected stored duration: %d, legacy field: %t, error: %v", duration, legacyDuration, err)
+	if err := g.db.QueryRowContext(t.Context(), `SELECT (data->>'duration')::bigint FROM request_audit WHERE id=$1`, recordID).Scan(&duration); err != nil || duration < 0 {
+		t.Fatalf("unexpected stored duration: %d, error: %v", duration, err)
 	}
 	rejected := map[string]int{}
 	for _, row := range call(t, g, "GET", api+"/admin/requests?app_id="+testApp, "admin", "", 200)["data"].([]any) {
@@ -426,16 +417,6 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 	}
 	config := `{"consumer_name":"target","event_types":["im.message.receive_v1","card.action.trigger","example.undocumented_v1"],"scopes":["im:message.p2p_msg:readonly","im:message.group_msg"],"allow_websocket_response":true}`
 	id, secret := addConsumer(t, g, config, 201)
-	// An upgraded database can still have the old column and saved filters.
-	if _, err := g.db.ExecContext(t.Context(), `ALTER TABLE consumers ADD COLUMN IF NOT EXISTS chat_ids TEXT`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := g.db.ExecContext(t.Context(), `UPDATE consumers SET chat_ids='["oc_legacy"]' WHERE id=$1`, id); err != nil {
-		t.Fatal(err)
-	}
-	if detail := call(t, g, "GET", api+"/admin/apps/"+testApp+"/consumers/"+id, "admin", "", 200); detail["chat_ids"] != nil {
-		t.Fatal("consumer detail exposed the old chat filter", detail)
-	}
 	_, observerSecret := addConsumer(t, g, `{"consumer_name":"observer","event_types":["im.message.receive_v1","card.action.trigger","example.undocumented_v1"],"scopes":["im:message.p2p_msg:readonly","im:message.group_msg","contact:user.employee_id:readonly","im:user_agent:read"]}`, 201)
 	ticketURL := func(secret string) string {
 		t.Helper()
@@ -545,10 +526,6 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("ACK did not reach upstream")
 	}
-	if !bytes.Equal(read(observer), ack.bytes()) {
-		t.Fatal("ACK copy changed")
-	}
-
 	// Feishu can deliver fragments out of order. The limited responder still
 	// needs to ACK using the transport metadata of the completing fragment.
 	group := event
@@ -580,7 +557,7 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 		}
 		filtered[seq] = decoded.payload
 		if want := append(part.bytes(), wireExtension...); !bytes.Equal(read(observer), want) {
-			t.Fatalf("fully authorized consumer did not get the original fragment %d", seq)
+			t.Fatalf("observer did not get the expected fragment %d after the previous upstream ACK", seq)
 		}
 	}
 	wantPayload := `{"event":{"message":{"chat_type":"group","content":"test","counter":18446744073709551615,"mentions":[{"id":{"open_id":"ou_person"}},{"id":{"open_id":"ou_other"}}]},"sender":{"sender_id":{"open_id":"ou_sender"},"sender_type":"user"}},"header":{"event_id":"evt_filtered","event_type":"im.message.receive_v1"},"schema":"2.0"}`
@@ -599,16 +576,13 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("filtered delivery was not acknowledged upstream")
 	}
-	if !bytes.Equal(read(observer), filteredACK.bytes()) {
-		t.Fatal("filtered delivery changed the ACK copy")
-	}
 	// WebSocket writes complete before the audit writer persists their records.
 	for {
 		var count int
 		if err := g.db.QueryRowContext(ctx, "SELECT count(*) FROM event_audit WHERE data->>'event_id'=$1", "evt_filtered").Scan(&count); err != nil {
 			t.Fatal(err)
 		}
-		if count == 6 {
+		if count >= 5 {
 			break
 		}
 		select {
@@ -619,11 +593,15 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 	}
 	filteredAudit := call(t, g, "GET", api+"/admin/events/evt_filtered", "admin", "", 200)
 	steps := filteredAudit["deliveries"].([]any)[0].(map[string]any)["steps"].([]any)
-	var found bool
+	if len(steps) != 5 {
+		t.Fatalf("expected five audit steps for the event, got %v", steps)
+	}
+	var found, acceptedACK, upstreamACK bool
 	for _, row := range steps {
 		step := row.(map[string]any)
-		if _, exists := step["trimmed_keys"]; exists {
-			t.Fatal("event audit exposed the previous redaction field", step)
+		if step["consumer_id"] == id && step["ack_code"] == float64(200) {
+			acceptedACK = acceptedACK || step["stage"] == "down_rx" && step["result"] == "accepted"
+			upstreamACK = upstreamACK || step["stage"] == "up_tx" && step["result"] == "transmitted"
 		}
 		redactedFields, present := step["redacted_fields"]
 		if step["stage"] == "down_tx" && step["consumer_id"] == id {
@@ -639,16 +617,18 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 	if !found {
 		t.Fatal("missing filtered delivery audit")
 	}
+	if !acceptedACK || !upstreamACK {
+		t.Fatal("missing consumer ACK or upstream response audit", steps)
+	}
 	var storedFields string
-	var storedLegacyField bool
-	if err := g.db.QueryRowContext(ctx, `SELECT (data->'redacted_fields')::text, data ? 'trimmed_keys' FROM event_audit
-		WHERE data->>'event_id'=$1 AND consumer_id=$2 AND data->>'stage'='down_tx'`, "evt_filtered", id).Scan(&storedFields, &storedLegacyField); err != nil || storedFields == "" || storedLegacyField {
-		t.Fatalf("expected redacted_fields in the stored delivery: %s, %t, %v", storedFields, storedLegacyField, err)
+	if err := g.db.QueryRowContext(ctx, `SELECT (data->'redacted_fields')::text FROM event_audit
+		WHERE data->>'event_id'=$1 AND consumer_id=$2 AND data->>'stage'='down_tx'`, "evt_filtered", id).Scan(&storedFields); err != nil || storedFields == "" {
+		t.Fatalf("expected redacted_fields in the stored delivery: %s, %v", storedFields, err)
 	}
 	var sentSteps int
 	if err := g.db.QueryRowContext(ctx, `SELECT count(*) FROM event_audit
-		WHERE data->>'event_id'=$1 AND data->>'stage' IN ('down_tx','up_tx') AND data->>'result'='transmitted'`, "evt_filtered").Scan(&sentSteps); err != nil || sentSteps != 4 {
-		t.Fatalf("expected four transmitted steps in storage, got %d: %v", sentSteps, err)
+		WHERE data->>'event_id'=$1 AND data->>'stage' IN ('down_tx','up_tx') AND data->>'result'='transmitted'`, "evt_filtered").Scan(&sentSteps); err != nil || sentSteps != 3 {
+		t.Fatalf("expected two event transmissions and one upstream ACK in storage, got %d: %v", sentSteps, err)
 	}
 
 	for _, tc := range []struct {
@@ -691,9 +671,6 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatalf("%s: rounded ACK did not reach upstream", tc.name)
 		}
-		if !bytes.Equal(read(observer), clientWire) {
-			t.Fatalf("%s: observer's ACK copy changed", tc.name)
-		}
 	}
 
 	unknown := event
@@ -717,17 +694,14 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("response for an undocumented event did not reach upstream")
 	}
-	if !bytes.Equal(read(observer), unknown.bytes()) {
-		t.Fatal("response copy for an undocumented event changed")
-	}
-
 	callback := event
 	callback.headers = append([]header(nil), event.headers...)
 	callback.headers[1].value = "wire_callback"
 	callback.payload = []byte(`{"schema":"2.0","header":{"app_id":"` + testApp + `","event_type":"card.action.trigger"},"event":{"context":{"open_chat_id":"oc_test"}}}`)
 	write(peer, callback.bytes())
-	read(responder)
-	read(observer)
+	if !bytes.Equal(read(responder), callback.bytes()) || !bytes.Equal(read(observer), callback.bytes()) {
+		t.Fatal("the next downstream frame should be the callback event")
+	}
 	callback.headers = append(callback.headers, header{"biz_rt", "5"})
 	callback.payload = []byte(jsonText(responsePayload{Code: 200, Data: []byte(`{"toast":{"type":"success","content":"ok"}}`)}))
 	write(responder, callback.bytes())
@@ -738,9 +712,6 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("callback response did not reach upstream")
-	}
-	if !bytes.Equal(read(observer), callback.bytes()) {
-		t.Fatal("callback response copy changed")
 	}
 	path := "/apps/" + testApp + "/consumers/" + id + "/websockets"
 	detail := call(t, g, "GET", api+"/admin"+path, "admin", "", 200)
@@ -755,8 +726,9 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 	call(t, g, "GET", api+path, "other", "", 403)
 	event.headers[1].value = "wire_late"
 	write(peer, event.bytes())
-	read(responder)
-	read(observer)
+	if !bytes.Equal(read(responder), event.bytes()) || !bytes.Equal(read(observer), event.bytes()) {
+		t.Fatal("the next downstream frame should be the event after the callback response")
+	}
 	call(t, g, "PATCH", api+"/admin/apps/"+testApp, "admin", `{"status":"disabled"}`, 200)
 	if _, _, err := responder.Read(ctx); err == nil {
 		t.Fatal("socket survived app disable")

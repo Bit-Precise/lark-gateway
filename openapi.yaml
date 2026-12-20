@@ -192,7 +192,7 @@ x-upstream-proxy:
 
     网关优先处理自身的凭据端点。其他签发或交换上游凭据的路由、以及变更上游应用
     凭据和授权的管理路由由网关保留。应用详情响应会移除上游凭据字段。
-    消费者的事件流包含按权限过滤字段后的 WebSocket 事件和其他消费者的合法回包副本。
+    消费者的事件流包含按权限过滤字段后的 WebSocket 事件。
 
 x-audit:
   description: |
@@ -206,7 +206,7 @@ x-audit:
     例如 page=3&page_size=20。每次查询先按当前权限和筛选条件计算 total，再取该页数据。
     页码超出结果范围时返回空 data 和当前 total。无效分页参数返回 HTTP 400。
     各页独立查询。新增或过期记录及权限变更可能改变后续页面的数据和 total。
-    WebSocket 审计记录业务事件的接收、消费者投递、消费者回包、写回飞书和回包副本。
+    WebSocket 审计记录业务事件的接收、消费者投递、消费者回包和写回飞书。
     每次飞书投递都有独立的 delivery_id，同一次投递的各环节共用该 ID。
     event_id 来自飞书事件 2.0 的 header.event_id 或事件 1.0 的 uuid。
     request_id 来自飞书响应的 X-Tt-Logid，缺失时读取飞书的 X-Request-Id。
@@ -426,7 +426,7 @@ paths:
         上游连接代次和 URL 中的 device_id、service_id。service_id 沿用上游连接的值。
         每个消费者同一时间只有一条有效连接，新连接成功升级后替换旧连接。
         网关将本次 HTTP 升级请求的客户端 IP 和 User-Agent 记录在新连接上。
-        消费者收到授权的事件帧及其他消费者的合法回包副本。事件字段按消费者 scopes 过滤。
+        消费者收到授权的事件帧。事件字段按消费者 scopes 过滤。
         事件流只包含在线期间的数据。x-websocket 中提供解码结构及 Base64 样本。
 
         **按消费者订阅分发。** 在消费者的 event_types 列出需要处理的事件。
@@ -442,7 +442,7 @@ paths:
         | 方向 | 帧 | Protobuf 字段 |
         | --- | --- | --- |
         | 飞书 → gateway → 获授权的订阅者 | 消息事件 | method=1，headers.type=event，payload.header.event_type=im.message.receive_v1 |
-        | 允许上行的消费者 → gateway → 飞书，副本 → 其他订阅者 | ACK | method=1，保留传输 headers，追加 biz_rt，payload 为 `{"code":200}` |
+        | 允许上行的消费者 → gateway → 飞书 | ACK | method=1，保留传输 headers，追加 biz_rt，payload 为 `{"code":200}` |
         | 消费者 → gateway | SDK 心跳 | method=0，headers.type=ping |
         | gateway → 同一客户端 | SDK 心跳响应 | method=0，headers.type=pong，payload 为心跳和重连配置 |
 
@@ -498,23 +498,18 @@ paths:
         gatewayToConsumer: |
           网关收齐分片后读取事件类型和授权范围，再按原到达顺序投递二进制分片。
           字段全部获授权时原样投递，否则只替换分片中的 JSON 内容，保留传输标识和分片编号。
-          网关将已接纳的合法回包复制给已收到该事件的
-          其他订阅者。副本保留原始 pbbp2 字节，
-          在该消费者连接的事件分片之后发送。客户端用传输标识关联上下行。
         consumerToGateway: |
           只有 allow_websocket_response=true 的消费者可以为网关实际投递给该连接的在途事件发 ACK
           或同步回调结果。
           网关按应用、上游连接代次、事件帧标识、下游连接和当前授权校验回包。
           在途事件的回包归属在首次投递时确定。网关丢弃并计数无上行权限的有效格式回包，
-          以兼容 SDK 的自动 ACK。读取其他消费者回包副本时，客户端在原始 WebSocket
-          消息层解码，并在交给 SDK 事件分发器前拦下 ACK，因为它也带 type=event。
+          以兼容 SDK 的自动 ACK。校验通过的回包只发往飞书。
         correlation: |
           pbbp2 headers.message_id 是传输标识，与 payload.event.message.message_id
           属于不同字段。事件分片用传输 message_id、sum 和 seq 组装。ACK 用同一次
           投递的传输标识关联，保留原帧字段，payload 为 UTF-8 JSON。
-          消费者收到带 biz_rt 且 payload 为有效回包 JSON 的帧时，先按 ACK
-          处理。ACK 的 payload 自身完整，沿用原事件的 sum 与 seq。其余业务帧按事件
-          分片组装，然后读取 v2 的 payload.header.event_type 或 v1 的 payload.event.type。
+          ACK 的 payload 自身完整，沿用原事件的 sum 与 seq。消费者将收到的事件帧组装后，
+          读取 v2 的 payload.header.event_type 或 v1 的 payload.event.type。
         examples:
           messageEvent:
             description: 飞书 → gateway → 获授权的订阅者
@@ -552,7 +547,7 @@ paths:
                     content: '{"text":"你好"}'
             binaryBase64: CCkQZRjpByABKg0KBHR5cGUSBWV2ZW50KhYKCm1lc3NhZ2VfaWQSCHdpcmVfMDAxKhUKCHRyYWNlX2lkEgl0cmFjZV8wMDEqCAoDc3VtEgExKggKA3NlcRIBMEK/A3sic2NoZW1hIjoiMi4wIiwiaGVhZGVyIjp7ImV2ZW50X2lkIjoiZXZ0XzAwMSIsImV2ZW50X3R5cGUiOiJpbS5tZXNzYWdlLnJlY2VpdmVfdjEiLCJjcmVhdGVfdGltZSI6IjE3OTc2NjAwMDAwMDAiLCJhcHBfaWQiOiJjbGlfMDEyMzQ1Njc4OWFiY2RlZiIsInRlbmFudF9rZXkiOiJ0ZW5hbnRfZXhhbXBsZSJ9LCJldmVudCI6eyJzZW5kZXIiOnsic2VuZGVyX2lkIjp7Im9wZW5faWQiOiJvdV9leGFtcGxlIn0sInNlbmRlcl90eXBlIjoidXNlciIsInRlbmFudF9rZXkiOiJ0ZW5hbnRfZXhhbXBsZSJ9LCJtZXNzYWdlIjp7Im1lc3NhZ2VfaWQiOiJvbV8wMDEiLCJjaGF0X2lkIjoib2NfZXhhbXBsZSIsImNoYXRfdHlwZSI6InAycCIsIm1lc3NhZ2VfdHlwZSI6InRleHQiLCJjcmVhdGVfdGltZSI6IjE3OTc2NjAwMDAwMDAiLCJjb250ZW50Ijoie1widGV4dFwiOlwi5L2g5aW9XCJ9In19fQ==
           eventAck:
-            description: 允许上行的消费者 → gateway → 飞书，同一二进制消息复制给其他获授权的订阅者
+            description: 允许上行的消费者 → gateway → 飞书
             decoded:
               SeqID: 41
               LogID: 101
@@ -2662,9 +2657,8 @@ components:
       type: string
       enum: [up_rx, down_tx, down_rx, up_tx]
       description: |
-        以网关为视角。up_rx 是接收飞书事件，down_tx 是向消费者发送事件或回包副本，
+        以网关为视角。up_rx 是接收飞书事件，down_tx 是向消费者发送事件，
         down_rx 是接收消费者回包，up_tx 是向飞书写回响应。
-        down_tx 记录含 ack_code 时表示回包副本。
     EventAuditResult:
       type: string
       enum: [received, transmitted, accepted, skipped, rejected, timeout, failed]
@@ -2918,14 +2912,6 @@ components:
       type: string
       pattern: '^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$'
       example: im.message.receive_v1
-    EventSelectors:
-      type: array
-      uniqueItems: true
-      description: 已保存的飞书事件订阅。旧版配置可能包含 *。
-      items:
-        anyOf:
-          - $ref: '#/components/schemas/EventType'
-          - const: '*'
     EventTypes:
       type: array
       uniqueItems: true
@@ -3072,7 +3058,7 @@ components:
             consumer_name:
               $ref: '#/components/schemas/ConsumerName'
             event_types:
-              $ref: '#/components/schemas/EventSelectors'
+              $ref: '#/components/schemas/EventTypes'
             status:
               $ref: '#/components/schemas/StoredResourceStatus'
             deleted_at:

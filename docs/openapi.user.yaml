@@ -88,7 +88,7 @@ x-audit:
     例如 page=3&page_size=20。每次查询先按当前权限和筛选条件计算 total，再取该页数据。
     页码超出结果范围时返回空 data 和当前 total。无效分页参数返回 HTTP 400。
     各页独立查询。新增或过期记录及权限变更可能改变后续页面的数据和 total。
-    WebSocket 审计记录业务事件的接收、消费者投递、消费者回包、写回飞书和回包副本。
+    WebSocket 审计记录业务事件的接收、消费者投递、消费者回包和写回飞书。
     每次飞书投递都有独立的 delivery_id，同一次投递的各环节共用该 ID。
     event_id 来自飞书事件 2.0 的 header.event_id 或事件 1.0 的 uuid。
     request_id 来自飞书响应的 X-Tt-Logid，缺失时读取飞书的 X-Request-Id。
@@ -1401,9 +1401,8 @@ components:
       - down_rx
       - up_tx
       description: |
-        以网关为视角。up_rx 是接收飞书事件，down_tx 是向消费者发送事件或回包副本，
+        以网关为视角。up_rx 是接收飞书事件，down_tx 是向消费者发送事件，
         down_rx 是接收消费者回包，up_tx 是向飞书写回响应。
-        down_tx 记录含 ack_code 时表示回包副本。
     EventType:
       type: string
       pattern: ^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$
@@ -1598,7 +1597,7 @@ components:
           consumer_name:
             $ref: '#/components/schemas/ConsumerName'
           event_types:
-            $ref: '#/components/schemas/EventSelectors'
+            $ref: '#/components/schemas/EventTypes'
           status:
             $ref: '#/components/schemas/StoredResourceStatus'
           deleted_at:
@@ -1618,14 +1617,12 @@ components:
       - disabled
       - deleted
       description: 网关记录的资源状态。DELETE 将状态置为 deleted。
-    EventSelectors:
+    EventTypes:
       type: array
       uniqueItems: true
-      description: 已保存的飞书事件订阅。旧版配置可能包含 *。
+      description: 要订阅的具体飞书事件 ID。空数组表示未订阅。
       items:
-        anyOf:
-        - $ref: '#/components/schemas/EventType'
-        - const: '*'
+        $ref: '#/components/schemas/EventType'
     ConsumerName:
       type: string
       minLength: 1
@@ -1670,12 +1667,6 @@ components:
           $ref: '#/components/schemas/AllowWebSocketResponse'
         scopes:
           $ref: '#/components/schemas/Scopes'
-    EventTypes:
-      type: array
-      uniqueItems: true
-      description: 要订阅的具体飞书事件 ID。空数组表示未订阅。
-      items:
-        $ref: '#/components/schemas/EventType'
     ResourceStatus:
       type: string
       enum:

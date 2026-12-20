@@ -110,9 +110,7 @@ func newServer(parent context.Context, c Config, client *http.Client, transport 
 	s.routes.HandleFunc("GET "+browserLogoutPath, methodNotAllowed)
 	s.routes.HandleFunc("GET "+managementPrefix+"/spec/{view}", s.spec)
 	s.routes.HandleFunc("GET "+managementPrefix+"/", s.frontend)
-	for _, prefix := range []string{managementPrefix + "/api/", managementPrefix + "/v1/"} {
-		s.routes.HandleFunc("GET "+prefix, func(w http.ResponseWriter, r *http.Request) { writeError(w, r, errNotFound) })
-	}
+	s.routes.HandleFunc("GET "+managementPrefix+"/api/", func(w http.ResponseWriter, r *http.Request) { writeError(w, r, errNotFound) })
 	s.routes.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, managementPrefix+"/", http.StatusTemporaryRedirect)
 	})

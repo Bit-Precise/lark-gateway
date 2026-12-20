@@ -875,9 +875,8 @@ export interface components {
          */
         TotalCount: number;
         /**
-         * @description 以网关为视角。up_rx 是接收飞书事件，down_tx 是向消费者发送事件或回包副本，
+         * @description 以网关为视角。up_rx 是接收飞书事件，down_tx 是向消费者发送事件，
          *     down_rx 是接收消费者回包，up_tx 是向飞书写回响应。
-         *     down_tx 记录含 ack_code 时表示回包副本。
          * @enum {string}
          */
         EventAuditStage: "up_rx" | "down_tx" | "down_rx" | "up_tx";
@@ -1061,8 +1060,6 @@ export interface components {
         ConsumerSecret: string;
         /** @example im.message.receive_v1 */
         EventType: string;
-        /** @description 已保存的飞书事件订阅。旧版配置可能包含 *。 */
-        EventSelectors: (components["schemas"]["EventType"] | "*")[];
         /** @description 要订阅的具体飞书事件 ID。空数组表示未订阅。 */
         EventTypes: components["schemas"]["EventType"][];
         /**
@@ -1147,7 +1144,7 @@ export interface components {
             app_id: components["schemas"]["AppId"];
             readonly consumer_id: components["schemas"]["ConsumerId"];
             consumer_name: components["schemas"]["ConsumerName"];
-            event_types: components["schemas"]["EventSelectors"];
+            event_types: components["schemas"]["EventTypes"];
             status: components["schemas"]["StoredResourceStatus"];
             deleted_at?: components["schemas"]["DeletedAt"];
             credential_version: number;

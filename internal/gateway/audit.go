@@ -18,22 +18,7 @@ func scanAudit(row scanner) (json.RawMessage, error) {
 	return json.RawMessage(payload), err
 }
 
-// Older log payloads are projected to the current API shape without rewriting them.
-const eventAuditData = `CASE WHEN t.data->>'id' IS NULL
-	THEN (t.data - 'audit_id') || jsonb_build_object('id',t.id) ELSE t.data END`
-
-const feishuRequestID = `CASE WHEN t.data->>'id' IS NULL
-	THEN t.data->>'upstream_request_id' ELSE t.data->>'request_id' END`
-
-const requestAuditData = `((CASE WHEN t.data->>'id' IS NULL
-	THEN (t.data - 'upstream_request_id' - 'request_id') || jsonb_strip_nulls(jsonb_build_object('id',t.id,'request_id',` + feishuRequestID + `))
-	ELSE t.data END) - 'authorization' - 'duration_ms')
-	|| jsonb_strip_nulls(jsonb_build_object('duration',COALESCE(t.data->'duration',t.data->'duration_ms')))`
-
 const requestAuditSource = " FROM request_audit t JOIN apps a ON a.id=t.app_uuid"
-
-// Exclude historical authentication failures while preserving authorization denials.
-const requestAuditVisible = `t.data->>'authorization' IS DISTINCT FROM 'unauthenticated'`
 
 type auditQuery struct {
 	filters []string
@@ -110,7 +95,7 @@ func (q *auditQuery) filterAdmin(query url.Values) error {
 func (s *Server) requestAudit(admin, detail bool) action {
 	return func(w http.ResponseWriter, r *http.Request, u user) error {
 		ctx := r.Context()
-		q := auditQuery{filters: []string{requestAuditVisible}}
+		var q auditQuery
 		var p pagination
 		if detail {
 			id := r.PathValue("requestId")
@@ -137,7 +122,7 @@ func (s *Server) requestAudit(admin, detail bool) action {
 			q.match("t.consumer_id=", consumer.ID)
 		}
 		if detail {
-			record, err := scanAudit(s.db.QueryRowContext(ctx, "SELECT "+requestAuditData+requestAuditSource+q.where(), q.args...))
+			record, err := scanAudit(s.db.QueryRowContext(ctx, "SELECT t.data"+requestAuditSource+q.where(), q.args...))
 			if err != nil {
 				return err
 			}
@@ -152,7 +137,7 @@ func (s *Server) requestAudit(admin, detail bool) action {
 			}
 		}
 		if requestID := query.Get("request_id"); requestID != "" {
-			q.match("("+feishuRequestID+")=", requestID)
+			q.match("t.data->>'request_id'=", requestID)
 		}
 		if err := q.filterTime(query); err != nil {
 			return err
@@ -166,7 +151,7 @@ func (s *Server) requestAudit(admin, detail bool) action {
 		if path := query.Get("path_template"); path != "" {
 			q.match("t.data->>'path_template'=", path)
 		}
-		out, err := queryPage(ctx, s.db, requestAuditData, requestAuditSource+q.where(), "t.ts DESC,t.id DESC", q.args, p, scanAudit)
+		out, err := queryPage(ctx, s.db, "t.data", requestAuditSource+q.where(), "t.ts DESC,t.id DESC", q.args, p, scanAudit)
 		if err != nil {
 			return err
 		}
@@ -267,8 +252,7 @@ func (s *Server) eventRecord(entry eventAuditEntry) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	// Older gateways return the event_audit JSON unchanged. Keep raw payloads
-	// out of that object so a rollback cannot expose them through its API.
+	// Raw payloads are accessed through the event timeline's permission check.
 	if _, err := s.db.ExecContext(ctx, `WITH audit AS (
 	 INSERT INTO event_audit(id,ts,app_uuid,consumer_id,data) VALUES($1,$2,$3,$4,$5) RETURNING id
 	) INSERT INTO event_audit_payloads(audit_id,payload,bot_open_id)

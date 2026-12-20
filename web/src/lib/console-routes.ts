@@ -93,10 +93,6 @@ export function matchConsoleRoute(pathname: string): ConsoleRoute | undefined {
     if (app?.appId && appIDPattern.test(app.appId))
       return { admin, tab, appId: app.appId }
   }
-  // Existing bookmarks for the application page open its consumers.
-  const appId = match("/apps/:appId")?.appId
-  if (appId && appIDPattern.test(appId))
-    return { admin, tab: "consumers", appId }
 }
 
 const appIDPattern = /^cli_[0-9a-f]{16}$/

@@ -306,21 +306,6 @@ func TestOIDCClientBindingAndCodeExchange(t *testing.T) {
 	if got := browser("POST", "/lark-gateway/auth/logout", audience, "", session); got.Code != http.StatusSeeOther || got.Header().Get("Location") != "/lark-gateway/" {
 		t.Fatal("logout without an active session should return to the console", got.Code)
 	}
-	legacy := &http.Cookie{Name: browserAccessCookie, Value: newSecret()}
-	legacyAccess := signedBrowserToken(t, private, issuer, audience, clientID, "legacy-token-id", "")
-	if _, err := s.db.ExecContext(t.Context(), "INSERT INTO browser_sessions(hash,encrypted_token,expires) VALUES($1,$2,$3)",
-		digest(legacy.Value), s.db.seal(legacy.Value, legacyAccess), time.Now().Add(time.Hour).Unix()); err != nil {
-		t.Fatal(err)
-	}
-	if got := browser("GET", api+"/me", "", "", legacy); got.Code != 200 {
-		t.Fatal("previous browser session format was rejected", got.Code)
-	}
-	legacyLogout := browser("POST", "/lark-gateway/auth/logout", audience, "", legacy)
-	legacyTarget, err := url.Parse(legacyLogout.Header().Get("Location"))
-	if err != nil || legacyLogout.Code != http.StatusSeeOther || legacyTarget.Scheme+"://"+legacyTarget.Host+legacyTarget.Path != issuer+"/logout" ||
-		legacyTarget.Query().Get("client_id") != clientID || legacyTarget.Query().Has("post_logout_redirect_uri") || legacyTarget.Query().Has("id_token_hint") {
-		t.Fatal("previous browser session did not use the IdP's default logout return", legacyLogout.Code)
-	}
 	state, stateCookie = begin("//elsewhere.example/lark-gateway/apps")
 	if got := callback("sample-code", state, stateCookie); got.Code != http.StatusFound || got.Header().Get("Location") != "/lark-gateway/apps" {
 		t.Fatal("login allowed an external return URL", got.Code, got.Header().Get("Location"))

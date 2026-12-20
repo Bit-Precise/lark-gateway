@@ -221,12 +221,7 @@ func (s *Server) openBrowserSession(session string, encrypted []byte) (browserSe
 		return browserSessionTokens{}, err
 	}
 	var tokens browserSessionTokens
-	if strings.HasPrefix(plain, "{") {
-		err = json.Unmarshal([]byte(plain), &tokens)
-	} else {
-		// Earlier sessions serialized the access JWT alone.
-		tokens.AccessToken = plain
-	}
+	err = json.Unmarshal([]byte(plain), &tokens)
 	return tokens, err
 }
 
@@ -281,14 +276,12 @@ func (s *Server) logoutBrowser(w http.ResponseWriter, r *http.Request) {
 		}
 		if err == nil && expires > time.Now().Unix() && b.endSession != nil {
 			tokens, err := s.openBrowserSession(cookie.Value, encrypted)
-			if err == nil && tokens.AccessToken != "" {
+			if err == nil && tokens.IDToken != "" {
 				endpoint := *b.endSession
 				query := endpoint.Query()
 				query.Set("client_id", b.oauth2.ClientID)
-				if tokens.IDToken != "" {
-					query.Set("id_token_hint", tokens.IDToken)
-					query.Set("post_logout_redirect_uri", b.origin+returnTo)
-				}
+				query.Set("id_token_hint", tokens.IDToken)
+				query.Set("post_logout_redirect_uri", b.origin+returnTo)
 				endpoint.RawQuery = query.Encode()
 				target = endpoint.String()
 			}

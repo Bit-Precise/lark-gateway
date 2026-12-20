@@ -119,20 +119,6 @@ func openDatabase(databaseURL string) (*sql.DB, error) {
 	return db, nil
 }
 
-// InitDatabase creates the PostgreSQL tables before an offline import.
-func InitDatabase(ctx context.Context) error {
-	databaseURL, err := databaseURLFromEnv()
-	if err != nil {
-		return err
-	}
-	db, err := openDatabase(databaseURL)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	return initStore(ctx, db, false)
-}
-
 func openStore(ctx context.Context, databaseURL string, key []byte) (*store, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil || len(key) != 32 {
@@ -147,14 +133,14 @@ func openStore(ctx context.Context, databaseURL string, key []byte) (*store, err
 		return nil, err
 	}
 	s := &store{db, aead}
-	if err := initStore(ctx, db, true); err != nil {
+	if err := initStore(ctx, db); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func initStore(ctx context.Context, db *sql.DB, recoverPending bool) error {
+func initStore(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -167,10 +153,8 @@ func initStore(ctx context.Context, db *sql.DB, recoverPending bool) error {
 	if _, err := tx.ExecContext(ctx, schema); err != nil {
 		return err
 	}
-	if recoverPending {
-		if _, err := tx.ExecContext(ctx, `UPDATE request_audit SET data=jsonb_set(data,'{status}','"unknown"') WHERE data->>'status'='pending'`); err != nil {
-			return err
-		}
+	if _, err := tx.ExecContext(ctx, `UPDATE request_audit SET data=jsonb_set(data,'{status}','"unknown"') WHERE data->>'status'='pending'`); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

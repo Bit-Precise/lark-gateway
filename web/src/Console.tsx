@@ -448,7 +448,6 @@ function PermissionChoices({
   loading,
   warning,
   listClassName,
-  preserveExisting = false,
 }: {
   name: string
   label: string
@@ -457,10 +456,8 @@ function PermissionChoices({
   loading: boolean
   warning?: string
   listClassName?: string
-  preserveExisting?: boolean
 }) {
   const [query, setQuery] = useState("")
-  const [changed, setChanged] = useState(false)
   const [selected, setSelected] = useState<ConsumerOption[]>(() =>
     initial.map((value) => ({ value, description: "已配置" }))
   )
@@ -485,7 +482,6 @@ function PermissionChoices({
     matches.length > 0 &&
     matches.every((option) => selectedSet.has(option.value))
   function toggleAll() {
-    if (preserveExisting) setChanged(true)
     const matchedValues = new Set(matches.map((option) => option.value))
     setSelected((previous) => {
       const rest = previous.filter((option) => !matchedValues.has(option.value))
@@ -528,11 +524,6 @@ function PermissionChoices({
         <Skeleton aria-label={`正在读取${label}`} className="h-9 w-full" />
       )}
       {warning && <FieldDescription role="status">{warning}</FieldDescription>}
-      {preserveExisting && !changed && (
-        <FieldDescription>
-          当前使用旧版通配订阅。调整事件选项并保存后，将按选中的具体事件订阅。
-        </FieldDescription>
-      )}
       {!loading && !warning && matches.length === 0 && (
         <FieldDescription>
           {term ? "没有匹配的候选项" : "暂无候选项"}
@@ -543,7 +534,6 @@ function PermissionChoices({
         options={rows}
         selected={selectedValues}
         onChange={(value, checked) => {
-          if (preserveExisting) setChanged(true)
           setSelected((previous) =>
             checked
               ? [...previous, byValue.get(value) ?? { value }]
@@ -551,9 +541,6 @@ function PermissionChoices({
           )
         }}
       />
-      {preserveExisting && changed && (
-        <input type="hidden" name={name + "_changed"} value="true" />
-      )}
       {selectedValues.map((value) => (
         <input key={value} type="hidden" name={name} value={value} />
       ))}
@@ -607,10 +594,9 @@ function ConsumerPermissions({
           name="events"
           label="事件类型"
           options={options?.event_types ?? []}
-          initial={consumer?.event_types.filter((event) => event !== "*")}
+          initial={consumer?.event_types}
           loading={!result}
           listClassName={listClassName}
-          preserveExisting={consumer?.event_types.includes("*")}
         />
       </FieldGroup>
       {scopesUnavailable && (
@@ -1590,12 +1576,7 @@ function EventTimeline({ event }: { event: EventAuditDetails }) {
                           <ResultIcon />
                         </TraceIcon>
                         <span className="min-w-0">
-                          <TraceTitle>
-                            {step.stage === "down_tx" &&
-                            step.ack_code !== undefined
-                              ? "网关转发回包副本"
-                              : eventStageLabels[step.stage]}
-                          </TraceTitle>
+                          <TraceTitle>{eventStageLabels[step.stage]}</TraceTitle>
                           <TraceDescription className="flex flex-wrap gap-x-2 wrap-anywhere">
                             {step.consumer_id && (
                               <span title={step.consumer_id}>
@@ -2253,16 +2234,9 @@ export default function Console({
         </>
       ),
       run: async (data) => {
-        const { event_types, ...policy } = consumerPolicy(data)
         await api(admin ? "adminUpdateConsumer" : "updateConsumer", {
           path: { appId: consumer.app_id, consumerId: consumer.consumer_id },
-          body: {
-            ...policy,
-            event_types:
-              consumer.event_types.includes("*") && !data.has("events_changed")
-                ? undefined
-                : event_types,
-          },
+          body: consumerPolicy(data),
         })
         return undefined
       },
@@ -2540,9 +2514,7 @@ export default function Console({
                   <div>
                     <div className="text-muted-foreground">事件类型</div>
                     <div className="wrap-anywhere">
-                      {currentConsumer.event_types.includes("*")
-                        ? "旧版通配订阅"
-                        : currentConsumer.event_types.join("、") || "—"}
+                      {currentConsumer.event_types.join("、") || "—"}
                     </div>
                   </div>
                   <div>
