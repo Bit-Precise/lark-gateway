@@ -15,6 +15,18 @@ const eventAuditSource = " FROM event_audit t JOIN apps a ON a.id=t.app_uuid"
 const eventAuditKey = `COALESCE('event:' || NULLIF(t.data->>'event_id',''),
  'delivery:' || NULLIF(t.data->>'delivery_id',''), 'record:' || t.id)`
 
+const eventAuditStage = `(CASE t.data->>'stage'
+ WHEN 'received' THEN '` + auditUpRX + `'
+ WHEN 'delivery' THEN '` + auditDownTX + `'
+ WHEN 'consumer_reply' THEN '` + auditDownRX + `'
+ WHEN 'upstream_ack' THEN '` + auditUpTX + `'
+ WHEN 'reply_copy' THEN '` + auditDownTX + `'
+ ELSE t.data->>'stage' END)`
+
+// A successful ACK copy does not establish that the original event was delivered.
+const eventAuditDelivered = `COALESCE((t.data->>'stage' IN ('delivery','` + auditDownTX + `'))
+ AND NOT (t.data ? 'ack_code') AND t.data->>'result'='written',false)`
+
 type eventAuditSummary struct {
 	ID            string    `json:"id"`
 	AppID         string    `json:"app_id"`
@@ -35,7 +47,7 @@ func scanEventAuditSummary(row scanner) (eventAuditSummary, error) {
 func (s *Server) eventAuditHandler(admin, detail bool) action {
 	return func(w http.ResponseWriter, r *http.Request, u user) error {
 		var q auditQuery
-		var consumerID string
+		var consumer *consumerView
 		if admin {
 			if err := q.filterAdmin(r.URL.Query()); err != nil {
 				return err
@@ -44,19 +56,19 @@ func (s *Server) eventAuditHandler(admin, detail bool) action {
 			s.policyMu.Lock()
 			defer s.policyMu.Unlock()
 			u.Admin = false
-			consumer, err := authorizedConsumer(r, s.db, u, false, true)
+			current, err := authorizedConsumer(r, s.db, u, false, true)
 			if err != nil {
 				return err
 			}
-			q.match("t.app_uuid=", consumer.AppUUID)
-			q.match("t.consumer_id=", consumer.ID)
-			consumerID = consumer.ID
+			q.match("t.app_uuid=", current.AppUUID)
+			q.match("t.consumer_id=", current.ID)
+			consumer = &current
 		}
 		if eventID := r.URL.Query().Get("event_id"); eventID != "" {
 			q.match("t.data->>'event_id'=", eventID)
 		}
 		if detail {
-			return s.eventAuditDetail(w, r, q, consumerID)
+			return s.eventAuditDetail(w, r, q, consumer)
 		}
 		return s.listEventAudit(w, r, q)
 	}
@@ -81,10 +93,10 @@ func (s *Server) listEventAudit(w http.ResponseWriter, r *http.Request, q auditQ
 		q.match("t.data->>'delivery_id'=", delivery)
 	}
 	if stage := query.Get("stage"); stage != "" {
-		if !amongst(stage, "received", "delivery", "consumer_reply", "upstream_ack", "reply_copy") {
+		if !amongst(stage, auditUpRX, auditDownTX, auditDownRX, auditUpTX) {
 			return errInvalid
 		}
-		q.match("t.data->>'stage'=", stage)
+		q.match(eventAuditStage+"=", stage)
 	}
 	const fields = `id,app_id,event_id,event_type,last_seen,delivery_count`
 	source := `FROM (SELECT min(t.id) AS id, a.app_id,
@@ -108,19 +120,18 @@ type eventAuditGroup struct {
 
 type eventAuditStep struct {
 	json.RawMessage
-	ID         string
-	DeliveryID string
-	AppID      string
-	EventID    string
-	EventType  string
+	ID, DeliveryID, AppID, EventID, EventType string
+	BotID, RawEvent                           string
+	Delivered                                 bool
 }
 
 type eventAuditDelivery struct {
 	DeliveryID string            `json:"delivery_id,omitempty"`
+	RawEvent   string            `json:"raw_event,omitempty"`
 	Steps      []json.RawMessage `json:"steps"`
 }
 
-func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q auditQuery, consumerID string) error {
+func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q auditQuery, consumer *consumerView) error {
 	ctx := r.Context()
 	query := r.URL.Query()
 	id := query.Get("id")
@@ -153,21 +164,27 @@ func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q audi
 	group := groups[0]
 	args := []any{group.appUUID, group.key}
 	filter := " WHERE t.app_uuid=$1 AND " + eventAuditKey + "=$2"
-	if consumerID != "" {
+	if consumer != nil {
 		// App-level records are visible only for a delivery already visible
 		// to this consumer. Other consumers' rows stay outside its scope.
 		filter += ` AND (t.consumer_id=$3 OR (t.consumer_id IS NULL
- AND t.data->>'stage' IN ('received','upstream_ack')
+ AND ` + eventAuditStage + ` IN ('` + auditUpRX + `','` + auditUpTX + `')
  AND EXISTS (SELECT 1 FROM event_audit visible WHERE visible.app_uuid=t.app_uuid
   AND visible.consumer_id=$3 AND visible.data->>'delivery_id'=NULLIF(t.data->>'delivery_id',''))))`
-		args = append(args, consumerID)
+		args = append(args, consumer.ID)
 	}
-	fields := "(" + eventAuditData + `) || jsonb_strip_nulls(jsonb_build_object('consumer_name',c.name)),
- t.id,COALESCE(t.data->>'delivery_id',''),a.app_id,COALESCE(t.data->>'event_id',''),COALESCE(t.data->>'event_type','')`
-	steps, err := records(ctx, tx, "SELECT "+fields+eventAuditSource+" LEFT JOIN consumers c ON c.id=t.consumer_id AND c.app_uuid=t.app_uuid"+filter+" ORDER BY t.ts,t.id", args,
+	fields := "((" + eventAuditData + `) - ARRAY['app_id','delivery_id','event_id','event_type']) ||
+ jsonb_strip_nulls(jsonb_build_object('consumer_name',c.name,'stage',` + eventAuditStage + `)),
+ t.id,COALESCE(t.data->>'delivery_id',''),a.app_id,COALESCE(t.data->>'event_id',''),COALESCE(t.data->>'event_type',''),
+ COALESCE(p.bot_open_id,''),COALESCE(p.payload,''),
+ ` + eventAuditDelivered
+	const joins = " LEFT JOIN consumers c ON c.id=t.consumer_id AND c.app_uuid=t.app_uuid" +
+		" LEFT JOIN event_audit_payloads p ON p.audit_id=t.id AND t.consumer_id IS NULL AND " + eventAuditStage + "='" + auditUpRX + "'"
+	steps, err := records(ctx, tx, "SELECT "+fields+eventAuditSource+joins+filter+" ORDER BY t.ts,t.id", args,
 		func(row scanner) (eventAuditStep, error) {
 			var step eventAuditStep
-			err := row.Scan(&step.RawMessage, &step.ID, &step.DeliveryID, &step.AppID, &step.EventID, &step.EventType)
+			err := row.Scan(&step.RawMessage, &step.ID, &step.DeliveryID, &step.AppID, &step.EventID, &step.EventType,
+				&step.BotID, &step.RawEvent, &step.Delivered)
 			return step, err
 		})
 	if err != nil {
@@ -181,6 +198,14 @@ func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q audi
 	}
 	deliveries := []eventAuditDelivery{}
 	positions := map[string]int{}
+	delivered := map[string]bool{}
+	if consumer != nil {
+		for _, step := range steps {
+			if step.Delivered && step.DeliveryID != "" {
+				delivered[step.DeliveryID] = true
+			}
+		}
+	}
 	for _, step := range steps {
 		key := "delivery:" + step.DeliveryID
 		if step.DeliveryID == "" {
@@ -192,7 +217,11 @@ func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q audi
 			positions[key] = position
 			deliveries = append(deliveries, eventAuditDelivery{DeliveryID: step.DeliveryID})
 		}
-		deliveries[position].Steps = append(deliveries[position].Steps, step.RawMessage)
+		delivery := &deliveries[position]
+		delivery.Steps = append(delivery.Steps, step.RawMessage)
+		if step.RawEvent != "" && (consumer == nil || (delivered[step.DeliveryID] && auditPayloadAllowed(*consumer, step))) {
+			delivery.RawEvent = step.RawEvent
+		}
 	}
 	first := steps[0]
 	noCache(w)
@@ -203,4 +232,11 @@ func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q audi
 		Deliveries []eventAuditDelivery `json:"deliveries"`
 	}{first.AppID, first.EventID, first.EventType, deliveries})
 	return nil
+}
+
+func auditPayloadAllowed(consumer consumerView, step eventAuditStep) bool {
+	rule, supported := eventScopeRules[step.EventType]
+	var envelope map[string]any
+	return supported && subscribed(consumer, step.EventType) && decodeJSON([]byte(step.RawEvent), &envelope) == nil &&
+		eventAllowed(consumer, rule, envelope, objectField(envelope, "event"), step.BotID)
 }

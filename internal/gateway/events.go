@@ -160,7 +160,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 		return
 	}
 	var registeredResponder bool
-	u.s.queueEvent(audit, "", "received", "received", "", "", 0)
+	u.s.queueReceivedEvent(audit, payload, c.owner.botID)
 	for _, consumer := range consumers {
 		if !subscribed(consumer, kind) {
 			continue
@@ -180,7 +180,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 			reason = "scope_denied"
 		}
 		if reason != "" {
-			u.s.queueEvent(audit, consumer.ID, "delivery", "skipped", reason, "", 0)
+			u.s.queueEvent(audit, consumer.ID, auditDownTX, "skipped", reason, "", 0)
 			continue
 		}
 		d.recipients = append(d.recipients, down)
@@ -203,9 +203,9 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 		consumer := down.consumer.ID
 		result := func(err error) {
 			if err != nil {
-				u.s.queueEvent(audit, consumer, "delivery", "failed", "downstream_write", "", 0)
+				u.s.queueEvent(audit, consumer, auditDownTX, "failed", "downstream_write", "", 0)
 			} else {
-				u.s.queueEvent(audit, consumer, "delivery", "written", "", "", 0)
+				u.s.queueEvent(audit, consumer, auditDownTX, "written", "", "", 0)
 			}
 			if isResponder && err == nil {
 				close(d.delivered)
@@ -248,7 +248,7 @@ func (c *upstreamConnection) localACK(u *upstreams, d *delivery, code int, reaso
 		result = "failed"
 		reason = "upstream_write"
 	}
-	u.s.queueEvent(d.event, "", "upstream_ack", result, reason, "gateway", code)
+	u.s.queueEvent(d.event, "", auditUpTX, result, reason, "gateway", code)
 }
 
 type responsePayload struct {
@@ -271,7 +271,7 @@ func (c *upstreamConnection) reply(u *upstreams, down *downstream, f frame, wire
 		return
 	}
 	if d.responder != down || !matchesResponseFrame(d.frame, f) || len(result.Data) > 0 && !json.Valid(result.Data) {
-		u.s.queueEvent(d.event, down.consumer.ID, "consumer_reply", "rejected", "unexpected_response", "", result.Code)
+		u.s.queueEvent(d.event, down.consumer.ID, auditDownRX, "rejected", "unexpected_response", "", result.Code)
 		return
 	}
 	select {
@@ -289,18 +289,18 @@ func (c *upstreamConnection) reply(u *upstreams, down *downstream, f frame, wire
 	if !current || !time.Now().Before(d.deadline) || !c.removeDelivery(id, d) {
 		return
 	}
-	u.s.queueEvent(d.event, down.consumer.ID, "consumer_reply", "accepted", "", "", result.Code)
+	u.s.queueEvent(d.event, down.consumer.ID, auditDownRX, "accepted", "", "", result.Code)
 	if err := c.write(restoreResponseIDs(wire, d.frame, f), d.deadline); err != nil {
-		u.s.queueEvent(d.event, down.consumer.ID, "upstream_ack", "failed", "upstream_write", "consumer", result.Code)
+		u.s.queueEvent(d.event, down.consumer.ID, auditUpTX, "failed", "upstream_write", "consumer", result.Code)
 		return
 	}
-	u.s.queueEvent(d.event, down.consumer.ID, "upstream_ack", "written", "", "consumer", result.Code)
+	u.s.queueEvent(d.event, down.consumer.ID, auditUpTX, "written", "", "consumer", result.Code)
 	for _, other := range d.recipients {
 		if other == down {
 			continue
 		}
 		if len(result.Headers) != 0 || (len(result.Data) != 0 && !replyDataAllowed(d.event.eventType, other.consumer.Scopes, result.Data)) {
-			u.s.queueEvent(d.event, other.consumer.ID, "reply_copy", "skipped", "scope_denied", "", result.Code)
+			u.s.queueEvent(d.event, other.consumer.ID, auditDownTX, "skipped", "scope_denied", "", result.Code)
 			continue
 		}
 		complete := func(err error) {
@@ -308,7 +308,7 @@ func (c *upstreamConnection) reply(u *upstreams, down *downstream, f frame, wire
 			if err != nil {
 				state = "failed"
 			}
-			u.s.queueEvent(d.event, other.consumer.ID, "reply_copy", state, "", "", result.Code)
+			u.s.queueEvent(d.event, other.consumer.ID, auditDownTX, state, "", "", result.Code)
 		}
 		if !other.queue(outbound{frames: [][]byte{wire}, completed: complete, deadline: time.Now().Add(time.Second)}) {
 			complete(errUnavailable)

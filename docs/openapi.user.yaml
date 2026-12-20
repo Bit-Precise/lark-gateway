@@ -77,7 +77,7 @@ x-identifiers:
     event_id、request_id 保留飞书分配的标识。connection_id、delivery_id 用于网关链路关联。
 x-audit:
   description: |
-    网关持久化审计元数据，默认保留 30 天。应用和消费者软删除后，已有记录保留至到期。
+    网关持久化审计记录，默认保留 30 天。应用和消费者软删除后，已有记录保留至到期。
     普通用户使用 /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/events 或 /requests
     查询指定消费者的审计。调用方须是该消费者的当前成员。路径中的应用与消费者组合不存在时返回 HTTP 404。
     全局 admin 通过 /lark-gateway/v1/admin/events 和 /lark-gateway/v1/admin/requests
@@ -94,6 +94,8 @@ x-audit:
     飞书未提供标识时省略相应字段，例如网关在转发前拒绝的请求。
     详情查询至少提供一个标识。同时提供两个标识时须匹配同一记录。
     事件审计按应用和飞书 event_id 聚合。详情按 delivery_id 展示每次投递的时间线。
+    网关接收时按投递保存分片组装后的原始事件 JSON。原文与审计记录同时到期。
+    全局管理员可在事件详情查看已保存的原文。普通用户只能查看曾成功投递给所属消费者、且按当前策略允许的原文。
     管理端遇到跨应用的同名 event_id 时，可用 app_id 消除歧义。请求审计遇到重复的飞书 request_id 时可用 id 定位记录。
     记录客户端 IP、User-Agent、鉴权结论、匹配的路由、上下游 HTTP 状态及耗时。
     默认使用请求的直接对端 IP。仅当直接对端是部署侧配置的受信代理时，才使用转发头，
@@ -101,7 +103,7 @@ x-audit:
     请求未提供 User-Agent 时记录 null。鉴权失败时，能确认消费者归属的记录可由其成员查询。
     未归属消费者的请求记录可由全局 admin 查询。无法确认应用归属的请求仅保留在网关内部审计中。
     HTTP 200 表示收到上游 HTTP 响应，飞书业务码仍在原样透传的响应正文中。
-    审计只保存技术元数据。凭据、查询字符串、业务正文、附件及 WebSocket 原始帧均不入库。
+    OpenAPI 请求审计仅保存上述 HTTP 元数据。
 paths:
   /lark-gateway/config.json:
     get:
@@ -649,6 +651,7 @@ paths:
         查询至少包含飞书 event_id 或该消费者可见的审计记录 id。
         返回该消费者的处理环节，以及它可见的投递对应的网关接收和网关自行回包记录。
         每次投递按时间升序展示，其他消费者的记录由管理员查询。
+        消费者曾成功收到该次投递，且当前策略允许接收时，详情包含已保存的原始事件 JSON。
       security:
       - userOidc:
         - openid
@@ -1194,6 +1197,7 @@ components:
           $ref: '#/components/schemas/AppId'
         event_id:
           type: string
+          description: 飞书业务事件 ID。飞书重推时可能重复。
         event_type:
           $ref: '#/components/schemas/EventType'
         deliveries:
@@ -1206,6 +1210,10 @@ components:
             properties:
               delivery_id:
                 type: string
+                description: 一次上游投递的网关标识。可关联到原事件时返回。
+              raw_event:
+                type: string
+                description: 分片组装后的飞书事件 JSON 原文。已保存且调用方有权查看时返回。
               steps:
                 type: array
                 items:
@@ -1216,7 +1224,6 @@ components:
       required:
       - id
       - occurred_at
-      - app_id
       - stage
       - result
       properties:
@@ -1225,21 +1232,11 @@ components:
         occurred_at:
           type: string
           format: date-time
-        app_id:
-          $ref: '#/components/schemas/AppId'
         consumer_id:
           $ref: '#/components/schemas/ConsumerId'
         consumer_name:
           type: string
           description: 消费者当前的显示名称。
-        delivery_id:
-          type: string
-          description: 一次上游投递的网关标识。可关联到原事件时返回。
-        event_type:
-          $ref: '#/components/schemas/EventType'
-        event_id:
-          type: string
-          description: 飞书业务事件 ID。飞书重推时可能重复。
         transport_message_id:
           type: string
           description: pbbp2 传输头中的 message_id。
@@ -1258,7 +1255,7 @@ components:
           description: 上游回包由谁生成。
         ack_code:
           type: integer
-          description: 上游回包的 SDK 状态码，例如 200 或 500。
+          description: 回包的 SDK 状态码，例如 200 或 500。
         reason_code:
           type: string
           description: 由网关生成的原因码，例如 scope_denied、consumer_offline 或 ack_timeout。
@@ -1278,15 +1275,14 @@ components:
     EventAuditStage:
       type: string
       enum:
-      - received
-      - delivery
-      - consumer_reply
-      - upstream_ack
-      - reply_copy
+      - up_rx
+      - down_tx
+      - down_rx
+      - up_tx
       description: |
-        received 是网关收到并识别上游业务事件，delivery 是向一个消费者分发事件，
-        consumer_reply 是网关检查一个消费者回包，upstream_ack 是网关处理上游回包，
-        reply_copy 是向一个消费者复制合法回包。
+        以网关为视角。up_rx 是接收飞书事件，down_tx 是向消费者发送事件或回包副本，
+        down_rx 是接收消费者回包，up_tx 是向飞书写回响应。
+        down_tx 记录含 ack_code 时表示回包副本。
     EventType:
       type: string
       pattern: ^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$

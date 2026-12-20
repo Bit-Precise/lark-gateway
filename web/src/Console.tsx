@@ -2,6 +2,8 @@ import {
   useCallback,
   useEffect,
   useId,
+  lazy,
+  Suspense,
   useRef,
   useState,
   type FormEvent,
@@ -1416,7 +1418,6 @@ const auditFieldLabels: Record<string, string> = {
   started_at: "请求时间",
   event_type: "事件类型",
   event_id: "飞书事件 ID",
-  delivery_id: "投递 ID",
   transport_message_id: "传输消息 ID",
   trace_id: "Trace ID",
   stage: "处理环节",
@@ -1534,11 +1535,14 @@ function AuditFields({ record }: { record: object }) {
 }
 
 const eventStageLabels: Record<EventAuditRecord["stage"], string> = {
-  received: "网关收到飞书事件",
-  delivery: "网关分发给消费者",
-  consumer_reply: "网关收到消费者的回复",
-  upstream_ack: "网关向飞书回复",
-  reply_copy: "网关转发回包副本",
+  up_rx: "网关收到飞书事件",
+  down_tx: "网关分发给消费者",
+  down_rx: "网关收到消费者的回复",
+  up_tx: "网关向飞书回复",
+}
+
+function isEventAuditStage(value: string): value is EventAuditRecord["stage"] {
+  return Object.hasOwn(eventStageLabels, value)
 }
 
 const eventResultLabels: Record<EventAuditRecord["result"], string> = {
@@ -1550,6 +1554,8 @@ const eventResultLabels: Record<EventAuditRecord["result"], string> = {
   timeout: "超时",
   failed: "失败",
 }
+
+const RawEventJSON = lazy(() => import("@/components/raw-event-json"))
 
 function EventTimeline({ event }: { event: EventAuditDetails }) {
   const formatTime = new Intl.DateTimeFormat(undefined, {
@@ -1574,7 +1580,7 @@ function EventTimeline({ event }: { event: EventAuditDetails }) {
           />
         </CardContent>
       </Card>
-      {event.deliveries.map(({ delivery_id, steps }, index) => (
+      {event.deliveries.map(({ delivery_id, raw_event, steps }, index) => (
         <Card key={delivery_id ?? steps[0]?.id}>
           <CardHeader>
             <CardTitle>投递 {index + 1}</CardTitle>
@@ -1606,7 +1612,10 @@ function EventTimeline({ event }: { event: EventAuditDetails }) {
                         </TraceIcon>
                         <span className="min-w-0">
                           <TraceTitle>
-                            {eventStageLabels[step.stage]}
+                            {step.stage === "down_tx" &&
+                            step.ack_code !== undefined
+                              ? "网关转发回包副本"
+                              : eventStageLabels[step.stage]}
                           </TraceTitle>
                           <TraceDescription className="flex flex-wrap gap-x-2 wrap-anywhere">
                             {step.consumer_id && (
@@ -1633,6 +1642,11 @@ function EventTimeline({ event }: { event: EventAuditDetails }) {
                     </TraceCollapsibleTrigger>
                     <TraceCollapsibleContent>
                       <AuditFields record={step} />
+                      {step.stage === "up_rx" && raw_event && (
+                        <Suspense fallback={<Skeleton className="mt-4 h-24" />}>
+                          <RawEventJSON raw={raw_event} />
+                        </Suspense>
+                      )}
                     </TraceCollapsibleContent>
                   </TraceCollapsible>
                 )
@@ -2147,14 +2161,7 @@ export default function Console({
   const loadEvents = useCallback<SearchPage<EventAuditSummary>>(
     (query, filters, signal) => {
       const { stage, event_type, event_id, delivery_id, from, to } = filters
-      if (
-        stage !== undefined &&
-        stage !== "received" &&
-        stage !== "delivery" &&
-        stage !== "consumer_reply" &&
-        stage !== "upstream_ack" &&
-        stage !== "reply_copy"
-      ) {
+      if (stage !== undefined && !isEventAuditStage(stage)) {
         return Promise.reject(new Error("无效的事件处理环节"))
       }
       const params: operations["listEventAudit"]["parameters"]["query"] = {

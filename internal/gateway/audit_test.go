@@ -119,15 +119,16 @@ func TestAuditReadsExistingRecordsWithoutRewriting(t *testing.T) {
 		if tc.upstreamID != "" {
 			query = tc.field + "=" + tc.upstreamID
 		}
-		got := call(t, g, "GET", path+query, "admin", "", 200)
+		detail := call(t, g, "GET", path+query, "admin", "", 200)
+		got := detail
 		if tc.path == "/events" {
 			got = got["deliveries"].([]any)[0].(map[string]any)["steps"].([]any)[0].(map[string]any)
 		}
 		if got["id"] != id || got["audit_id"] != nil || got["upstream_request_id"] != nil {
 			t.Fatal(got)
 		}
-		if tc.upstreamID == "" && got[tc.field] != nil || tc.upstreamID != "" && got[tc.field] != tc.upstreamID {
-			t.Fatal("unexpected Feishu identifier", got)
+		if tc.upstreamID == "" && detail[tc.field] != nil || tc.upstreamID != "" && detail[tc.field] != tc.upstreamID {
+			t.Fatal("unexpected Feishu identifier", detail)
 		}
 		var unchanged bool
 		if err := g.db.QueryRowContext(t.Context(), "SELECT data=$1 FROM "+tc.table+" WHERE id=$2", jsonText(payload), id).Scan(&unchanged); err != nil || !unchanged {

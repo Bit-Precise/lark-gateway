@@ -358,7 +358,7 @@ func TestFeishuGoSDKCompatibility(t *testing.T) {
 		for _, eventID := range []string{"evt_im.message.receive_v1", "approval_fixture"} {
 			var row map[string]any
 			for {
-				result := call(t, g, "GET", api+"/admin/events?event_id="+eventID+"&stage=received", "admin", "", 200)
+				result := call(t, g, "GET", api+"/admin/events?event_id="+eventID+"&stage=up_rx", "admin", "", 200)
 				if rows := result["data"].([]any); len(rows) == 1 {
 					row = rows[0].(map[string]any)
 					break
@@ -372,6 +372,15 @@ func TestFeishuGoSDKCompatibility(t *testing.T) {
 			if id, _ := row["id"].(string); !validUUID(id) || row["event_id"] != eventID || row["audit_id"] != nil {
 				t.Fatal("event audit did not retain the Feishu event ID", row)
 			}
+			var stage string
+			if err := g.db.QueryRowContext(ctx, "SELECT data->>'stage' FROM event_audit WHERE id=$1", row["id"]).Scan(&stage); err != nil || stage != "up_rx" {
+				t.Fatalf("new receives must be stored as up_rx: %q, %v", stage, err)
+			}
+		}
+		detail := call(t, g, "GET", api+"/admin/events/detail?event_id=approval_fixture", "admin", "", 200)
+		delivery := detail["deliveries"].([]any)[0].(map[string]any)
+		if delivery["raw_event"] != rawApproval {
+			t.Fatal("event audit did not retain the original Feishu payload", delivery)
 		}
 	})
 }

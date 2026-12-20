@@ -61,6 +61,10 @@ CREATE TABLE IF NOT EXISTS event_audit (
 );
 CREATE INDEX IF NOT EXISTS event_audit_app ON event_audit(app_uuid,ts DESC,id DESC);
 CREATE INDEX IF NOT EXISTS event_audit_time ON event_audit(ts DESC,id DESC);
+CREATE TABLE IF NOT EXISTS event_audit_payloads (
+	audit_id TEXT PRIMARY KEY REFERENCES event_audit(id) ON DELETE CASCADE,
+	payload TEXT NOT NULL, bot_open_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS request_audit (
 	id TEXT PRIMARY KEY, ts BIGINT NOT NULL, app_uuid TEXT REFERENCES apps(id),
 	consumer_id TEXT REFERENCES consumers(id), data JSONB NOT NULL

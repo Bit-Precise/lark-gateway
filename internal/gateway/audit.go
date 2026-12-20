@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 func scanAudit(row scanner) (json.RawMessage, error) {
@@ -175,45 +176,84 @@ type auditEvent struct {
 	id, eventType, eventID, messageID, traceID string
 }
 
+const (
+	auditUpRX   = "up_rx"
+	auditDownTX = "down_tx"
+	auditDownRX = "down_rx"
+	auditUpTX   = "up_tx"
+)
+
 type eventAuditEntry struct {
 	event                                   auditEvent
 	consumer, stage, result, reason, source string
 	code                                    int
+	raw                                     []byte
+	botID                                   string
 }
 
+// Use a byte budget so a burst of large events cannot fill the metadata queue
+// with gigabytes of payloads or block WebSocket delivery and ACK processing.
+const eventAuditRawByteBudget = 32 << 20
+
 func (s *Server) queueEvent(ev auditEvent, consumer, stage, result, reason, source string, code int) {
-	entry := eventAuditEntry{ev, consumer, stage, result, reason, source, code}
+	s.enqueueEventAudit(eventAuditEntry{event: ev, consumer: consumer, stage: stage, result: result, reason: reason, source: source, code: code})
+}
+
+func (s *Server) queueReceivedEvent(ev auditEvent, payload []byte, botID string) {
+	entry := eventAuditEntry{event: ev, stage: auditUpRX, result: "received", botID: botID}
+	if utf8.Valid(payload) {
+		size := int64(len(payload))
+		if s.eventRawBytes.Add(size) <= eventAuditRawByteBudget {
+			entry.raw = payload
+		} else {
+			s.eventRawBytes.Add(-size)
+			slog.Warn("event audit payload queue full", "delivery_id", ev.id)
+		}
+	}
+	s.enqueueEventAudit(entry)
+}
+
+func (s *Server) enqueueEventAudit(entry eventAuditEntry) {
 	select {
 	case s.eventAudit <- entry:
 	default:
-		slog.Error("event audit queue full", "delivery_id", ev.id)
+		s.eventRawBytes.Add(-int64(len(entry.raw)))
+		slog.Error("event audit queue full", "delivery_id", entry.event.id)
 	}
 }
 
 func (s *Server) writeEventAudit() {
 	for entry := range s.eventAudit {
-		s.eventRecord(entry.event, entry.consumer, entry.stage, entry.result, entry.reason, entry.source, entry.code)
+		s.eventRecord(entry)
+		s.eventRawBytes.Add(-int64(len(entry.raw)))
 	}
 }
 
-func (s *Server) eventRecord(ev auditEvent, consumer, stage, result, reason, source string, code int) {
+func (s *Server) eventRecord(entry eventAuditEntry) {
+	ev := entry.event
 	recordID := newID()
 	now := time.Now().UTC()
-	data := map[string]any{"id": recordID, "occurred_at": now, "app_id": ev.app.AppID, "stage": stage, "result": result}
+	data := map[string]any{"id": recordID, "occurred_at": now, "app_id": ev.app.AppID, "stage": entry.stage, "result": entry.result}
 	for key, value := range map[string]string{
-		"consumer_id": consumer, "delivery_id": ev.id, "event_type": ev.eventType, "event_id": ev.eventID,
-		"transport_message_id": ev.messageID, "trace_id": ev.traceID, "reason_code": reason, "ack_source": source,
+		"consumer_id": entry.consumer, "delivery_id": ev.id, "event_type": ev.eventType, "event_id": ev.eventID,
+		"transport_message_id": ev.messageID, "trace_id": ev.traceID, "reason_code": entry.reason, "ack_source": entry.source,
 	} {
 		if value != "" {
 			data[key] = value
 		}
 	}
-	if code != 0 {
-		data["ack_code"] = code
+	if entry.code != 0 {
+		data["ack_code"] = entry.code
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if _, err := s.db.ExecContext(ctx, "INSERT INTO event_audit(id,ts,app_uuid,consumer_id,data) VALUES($1,$2,$3,$4,$5)", recordID, now.UnixNano(), ev.app.ID, nullString(consumer), jsonText(data)); err != nil {
+	// Older gateways return the event_audit JSON unchanged. Keep raw payloads
+	// out of that object so a rollback cannot expose them through its API.
+	if _, err := s.db.ExecContext(ctx, `WITH audit AS (
+	 INSERT INTO event_audit(id,ts,app_uuid,consumer_id,data) VALUES($1,$2,$3,$4,$5) RETURNING id
+	) INSERT INTO event_audit_payloads(audit_id,payload,bot_open_id)
+	 SELECT id,$6,$7 FROM audit WHERE $6::text IS NOT NULL`,
+		recordID, now.UnixNano(), ev.app.ID, nullString(entry.consumer), jsonText(data), nullString(string(entry.raw)), entry.botID); err != nil {
 		slog.Error("write event audit", "id", recordID)
 	}
 }

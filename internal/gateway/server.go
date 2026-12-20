@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Bit-Precise/lark-gateway"
@@ -29,20 +30,21 @@ const api = "/lark-gateway/v1"
 const managementPrefix = "/lark-gateway"
 
 type Server struct {
-	config     Config
-	db         *store
-	client     *http.Client
-	transport  *http.Transport
-	upstream   *upstreams
-	verify     func(*http.Request, bool) (identity, error)
-	discovery  browserDiscovery
-	routes     *http.ServeMux
-	limits     *credentialLimits
-	ctx        context.Context
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
-	eventAudit chan eventAuditEntry
-	policyMu   sync.Mutex // Serializes persisted consumer changes and runtime connection changes.
+	config        Config
+	db            *store
+	client        *http.Client
+	transport     *http.Transport
+	upstream      *upstreams
+	verify        func(*http.Request, bool) (identity, error)
+	discovery     browserDiscovery
+	routes        *http.ServeMux
+	limits        *credentialLimits
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	eventAudit    chan eventAuditEntry
+	eventRawBytes atomic.Int64
+	policyMu      sync.Mutex // Serializes persisted consumer changes and runtime connection changes.
 }
 
 type browserDiscovery struct {

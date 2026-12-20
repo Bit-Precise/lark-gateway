@@ -331,6 +331,7 @@ export interface paths {
          * @description 查询至少包含飞书 event_id 或该消费者可见的审计记录 id。
          *     返回该消费者的处理环节，以及它可见的投递对应的网关接收和网关自行回包记录。
          *     每次投递按时间升序展示，其他消费者的记录由管理员查询。
+         *     消费者曾成功收到该次投递，且当前策略允许接收时，详情包含已保存的原始事件 JSON。
          */
         get: operations["getEventAudit"];
         put?: never;
@@ -716,6 +717,7 @@ export interface paths {
          * 全局管理员获取事件处理时间线
          * @description 查询至少包含飞书 event_id 或网关记录 id。可用 app_id 确定应用。
          *     consumer_id 用于筛选可定位的事件。找到事件后返回该应用内每次投递的完整时间线。
+         *     已保存的原始事件 JSON 随对应投递返回。
          */
         get: operations["adminGetEventAudit"];
         put?: never;
@@ -819,12 +821,12 @@ export interface components {
          */
         TotalCount: number;
         /**
-         * @description received 是网关收到并识别上游业务事件，delivery 是向一个消费者分发事件，
-         *     consumer_reply 是网关检查一个消费者回包，upstream_ack 是网关处理上游回包，
-         *     reply_copy 是向一个消费者复制合法回包。
+         * @description 以网关为视角。up_rx 是接收飞书事件，down_tx 是向消费者发送事件或回包副本，
+         *     down_rx 是接收消费者回包，up_tx 是向飞书写回响应。
+         *     down_tx 记录含 ack_code 时表示回包副本。
          * @enum {string}
          */
-        EventAuditStage: "received" | "delivery" | "consumer_reply" | "upstream_ack" | "reply_copy";
+        EventAuditStage: "up_rx" | "down_tx" | "down_rx" | "up_tx";
         /**
          * @description received 用于接收，accepted 用于接纳消费者回包，
          *     written 表示向目标 WebSocket 写出。其余值描述网关的处理结果。
@@ -852,10 +854,14 @@ export interface components {
         };
         EventAuditDetails: {
             app_id: components["schemas"]["AppId"];
+            /** @description 飞书业务事件 ID。飞书重推时可能重复。 */
             event_id?: string;
             event_type?: components["schemas"]["EventType"];
             deliveries: {
+                /** @description 一次上游投递的网关标识。可关联到原事件时返回。 */
                 delivery_id?: string;
+                /** @description 分片组装后的飞书事件 JSON 原文。已保存且调用方有权查看时返回。 */
+                raw_event?: string;
                 steps: components["schemas"]["EventAuditRecord"][];
             }[];
         };
@@ -863,15 +869,9 @@ export interface components {
             id: components["schemas"]["AuditId"];
             /** Format: date-time */
             occurred_at: string;
-            app_id: components["schemas"]["AppId"];
             consumer_id?: components["schemas"]["ConsumerId"];
             /** @description 消费者当前的显示名称。 */
             consumer_name?: string;
-            /** @description 一次上游投递的网关标识。可关联到原事件时返回。 */
-            delivery_id?: string;
-            event_type?: components["schemas"]["EventType"];
-            /** @description 飞书业务事件 ID。飞书重推时可能重复。 */
-            event_id?: string;
             /** @description pbbp2 传输头中的 message_id。 */
             transport_message_id?: string;
             /** @description pbbp2 传输头中的 trace_id。飞书提供时返回。 */
@@ -883,7 +883,7 @@ export interface components {
              * @enum {string}
              */
             ack_source?: "gateway" | "consumer";
-            /** @description 上游回包的 SDK 状态码，例如 200 或 500。 */
+            /** @description 回包的 SDK 状态码，例如 200 或 500。 */
             ack_code?: number;
             /** @description 由网关生成的原因码，例如 scope_denied、consumer_offline 或 ack_timeout。 */
             reason_code?: string;
