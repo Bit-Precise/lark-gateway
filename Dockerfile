@@ -25,7 +25,6 @@ FROM ${RUNTIME_IMAGE}
 WORKDIR /app
 COPY --from=server /out/lark-gateway /usr/local/bin/lark-gateway
 COPY --from=web /src/web/dist /app/web/dist
-ENV LARK_GATEWAY_DB=/data/gateway.db
 EXPOSE 8080
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/lark-gateway"]

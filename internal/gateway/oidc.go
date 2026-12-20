@@ -123,7 +123,7 @@ func (s *Server) authenticate(r *http.Request, profile bool) (user, error) {
 	u := user{Admin: s.isAdmin(id.Issuer, id.Subject)}
 	ctx := r.Context()
 	if !profile {
-		err = s.db.QueryRowContext(ctx, `SELECT id,nickname,picture,email FROM users WHERE issuer=? AND subject=?`, id.Issuer, id.Subject).Scan(&u.ID, &u.Nickname, &u.Picture, &u.Email)
+		err = s.db.QueryRowContext(ctx, `SELECT id,nickname,picture,email FROM users WHERE issuer=$1 AND subject=$2`, id.Issuer, id.Subject).Scan(&u.ID, &u.Nickname, &u.Picture, &u.Email)
 		if err == nil {
 			return u, nil
 		}
@@ -145,11 +145,11 @@ func (s *Server) authenticate(r *http.Request, profile bool) (user, error) {
 			id.Email = ""
 		}
 	}
-	stmt := `INSERT INTO users(id,issuer,subject,nickname,picture,email) VALUES(?,?,?,?,?,?)
+	stmt := `INSERT INTO users(id,issuer,subject,nickname,picture,email) VALUES($1,$2,$3,$4,$5,$6)
 	ON CONFLICT(issuer,subject) DO UPDATE SET nickname=excluded.nickname,picture=excluded.picture,email=excluded.email
 	RETURNING id,nickname,picture,email`
 	if !profile {
-		stmt = `INSERT INTO users(id,issuer,subject,nickname,picture,email) VALUES(?,?,?,?,?,?)
+		stmt = `INSERT INTO users(id,issuer,subject,nickname,picture,email) VALUES($1,$2,$3,$4,$5,$6)
 		ON CONFLICT(issuer,subject) DO UPDATE SET subject=excluded.subject
 		RETURNING id,nickname,picture,email`
 	}

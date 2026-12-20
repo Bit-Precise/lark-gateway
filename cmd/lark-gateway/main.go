@@ -44,6 +44,15 @@ func run() error {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "init-db" {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := gateway.InitDatabase(ctx); err != nil {
+			slog.Error("database initialization failed", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("gateway stopped", "error", err)
 		os.Exit(1)

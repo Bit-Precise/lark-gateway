@@ -10,21 +10,21 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/url"
-	"os"
-	"path/filepath"
-	"strings"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
-	"golang.org/x/sys/unix"
-	_ "modernc.org/sqlite"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/stdlib"
 )
+
+var errStoreLocked = errors.New("another gateway is using the PostgreSQL schema")
 
 const schema = `
 CREATE TABLE IF NOT EXISTS apps (
-	id TEXT PRIMARY KEY, app_id TEXT NOT NULL UNIQUE, encrypted_secret BLOB NOT NULL,
+	id TEXT PRIMARY KEY, app_id TEXT NOT NULL UNIQUE, encrypted_secret BYTEA NOT NULL,
 	credential_version INTEGER NOT NULL DEFAULT 1,
 	status TEXT NOT NULL CHECK(status IN ('enabled','disabled','deleted')),
 	app_name TEXT NOT NULL DEFAULT '', avatar_url TEXT NOT NULL DEFAULT '', deleted_at TEXT
@@ -37,12 +37,12 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS consumers (
 	id TEXT PRIMARY KEY, app_uuid TEXT NOT NULL REFERENCES apps(id), name TEXT NOT NULL,
 	status TEXT NOT NULL CHECK(status IN ('enabled','disabled','deleted')),
-	secret_hash BLOB NOT NULL UNIQUE, version INTEGER NOT NULL DEFAULT 1,
-	allow_response INTEGER NOT NULL CHECK(allow_response IN (0,1)),
+	secret_hash BYTEA NOT NULL UNIQUE, version INTEGER NOT NULL DEFAULT 1,
+	allow_response BOOLEAN NOT NULL,
 	event_types TEXT NOT NULL, scopes TEXT NOT NULL, chat_ids TEXT, deleted_at TEXT
 );
 CREATE INDEX IF NOT EXISTS consumers_app ON consumers(app_uuid,id);
-CREATE UNIQUE INDEX IF NOT EXISTS consumer_response ON consumers(app_uuid) WHERE allow_response = 1 AND status <> 'deleted';
+CREATE UNIQUE INDEX IF NOT EXISTS consumer_response ON consumers(app_uuid) WHERE allow_response AND status <> 'deleted';
 CREATE TABLE IF NOT EXISTS members (
 	id TEXT PRIMARY KEY, consumer_id TEXT NOT NULL REFERENCES consumers(id), user_id TEXT NOT NULL REFERENCES users(id),
 	role TEXT NOT NULL CHECK(role IN ('maintainer','developer')), deleted_at TEXT
@@ -50,20 +50,20 @@ CREATE TABLE IF NOT EXISTS members (
 CREATE UNIQUE INDEX IF NOT EXISTS current_member ON members(consumer_id,user_id) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS members_user ON members(user_id,consumer_id) WHERE deleted_at IS NULL;
 CREATE TABLE IF NOT EXISTS tenant_tokens (
-	hash BLOB PRIMARY KEY, consumer_id TEXT NOT NULL REFERENCES consumers(id),
-	version INTEGER NOT NULL, expires INTEGER NOT NULL
+	hash BYTEA PRIMARY KEY, consumer_id TEXT NOT NULL REFERENCES consumers(id),
+	version INTEGER NOT NULL, expires BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS tokens_consumer ON tenant_tokens(consumer_id);
 CREATE INDEX IF NOT EXISTS tokens_expires ON tenant_tokens(expires);
 CREATE TABLE IF NOT EXISTS event_audit (
-	id TEXT PRIMARY KEY, ts INTEGER NOT NULL, app_uuid TEXT NOT NULL REFERENCES apps(id),
-	consumer_id TEXT REFERENCES consumers(id), data TEXT NOT NULL
+	id TEXT PRIMARY KEY, ts BIGINT NOT NULL, app_uuid TEXT NOT NULL REFERENCES apps(id),
+	consumer_id TEXT REFERENCES consumers(id), data JSONB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS event_audit_app ON event_audit(app_uuid,ts DESC,id DESC);
 CREATE INDEX IF NOT EXISTS event_audit_time ON event_audit(ts DESC,id DESC);
 CREATE TABLE IF NOT EXISTS request_audit (
-	id TEXT PRIMARY KEY, ts INTEGER NOT NULL, app_uuid TEXT REFERENCES apps(id),
-	consumer_id TEXT REFERENCES consumers(id), data TEXT NOT NULL
+	id TEXT PRIMARY KEY, ts BIGINT NOT NULL, app_uuid TEXT REFERENCES apps(id),
+	consumer_id TEXT REFERENCES consumers(id), data JSONB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS request_audit_app ON request_audit(app_uuid,ts DESC,id DESC);
 CREATE INDEX IF NOT EXISTS request_audit_time ON request_audit(ts DESC,id DESC);
@@ -75,10 +75,57 @@ CREATE TABLE IF NOT EXISTS downstream_disconnects (
 type store struct {
 	*sql.DB
 	cipher.AEAD
-	lock *os.File
 }
 
-func openStore(path string, key []byte) (*store, error) {
+func postgresConfig(databaseURL string) (*pgx.ConnConfig, error) {
+	address, err := url.Parse(databaseURL)
+	if err != nil || (address.Scheme != "postgres" && address.Scheme != "postgresql") || address.Hostname() == "" {
+		return nil, errors.New("configure LARK_GATEWAY_DATABASE_URL with a PostgreSQL URL")
+	}
+	config, err := pgx.ParseConfig(databaseURL)
+	if err != nil {
+		return nil, errors.New("invalid PostgreSQL connection configuration")
+	}
+	return config, nil
+}
+
+func openDatabase(databaseURL string) (*sql.DB, error) {
+	config, err := postgresConfig(databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	// Each session must hold the gateway lock before it can read or write.
+	// Keeping one SQL connection also serializes the store's transactions.
+	db := stdlib.OpenDB(*config, stdlib.OptionAfterConnect(func(ctx context.Context, conn *pgx.Conn) error {
+		var acquired bool
+		err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtext('lark-gateway'), hashtext(current_schema()))`).Scan(&acquired)
+		if err != nil {
+			return err
+		}
+		if !acquired {
+			return errStoreLocked
+		}
+		return nil
+	}))
+	db.SetMaxOpenConns(1)
+	return db, nil
+}
+
+// InitDatabase creates the PostgreSQL tables before an offline import.
+func InitDatabase(ctx context.Context) error {
+	databaseURL, err := databaseURLFromEnv()
+	if err != nil {
+		return err
+	}
+	db, err := openDatabase(databaseURL)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return initStore(ctx, db, false)
+}
+
+func openStore(ctx context.Context, databaseURL string, key []byte) (*store, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil || len(key) != 32 {
 		return nil, errors.New("encryption key must contain 32 bytes")
@@ -87,53 +134,37 @@ func openStore(path string, key []byte) (*store, error) {
 	if err != nil {
 		return nil, err
 	}
-	path, err = filepath.Abs(path)
+	db, err := openDatabase(databaseURL)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return nil, err
-	}
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, err
-	}
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		lock.Close()
-		return nil, fmt.Errorf("acquire database process lock: %w", err)
-	}
-	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_txlock=immediate"}
-	db, err := sql.Open("sqlite", dsn.String())
-	if err != nil {
-		lock.Close()
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	s := &store{db, aead, lock}
-	if err := s.init(); err != nil {
-		s.Close()
+	s := &store{db, aead}
+	if err := initStore(ctx, db, true); err != nil {
+		db.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *store) init() error {
-	tx, err := s.Begin()
+func initStore(ctx context.Context, db *sql.DB, recoverPending bool) error {
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		var pgErr *pgconn.PgError
+		if errors.Is(err, errStoreLocked) || errors.As(err, &pgErr) {
+			return err
+		}
+		return errors.New("cannot connect to PostgreSQL")
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(schema); err != nil {
+	if _, err := tx.ExecContext(ctx, schema); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE request_audit SET data=json_set(data,'$.status','unknown') WHERE json_extract(data,'$.status')='pending'`); err != nil {
-		return err
+	if recoverPending {
+		if _, err := tx.ExecContext(ctx, `UPDATE request_audit SET data=jsonb_set(data,'{status}','"unknown"') WHERE data->>'status'='pending'`); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
-}
-
-func (s *store) Close() error {
-	return errors.Join(s.DB.Close(), s.lock.Close())
 }
 
 func (s *store) seal(id, secret string) []byte {
@@ -211,7 +242,7 @@ func scanApp(row scanner) (appRow, error) {
 }
 
 func lookupApp(ctx context.Context, db queryer, id string) (appRow, error) {
-	return scanApp(db.QueryRowContext(ctx, `SELECT `+appColumns+` FROM apps a WHERE a.app_id=?`, id))
+	return scanApp(db.QueryRowContext(ctx, `SELECT `+appColumns+` FROM apps a WHERE a.app_id=$1`, id))
 }
 
 const consumerColumns = `c.id,c.app_uuid,a.app_id,a.status,c.name,c.status,c.version,c.allow_response,c.event_types,c.scopes,c.chat_ids,c.deleted_at`
@@ -238,7 +269,7 @@ func scanConsumer(row scanner) (consumerView, error) {
 }
 
 func lookupConsumer(ctx context.Context, db queryer, app, consumer string) (consumerView, error) {
-	return scanConsumer(db.QueryRowContext(ctx, `SELECT `+consumerColumns+consumerJoin+`WHERE a.app_id=? AND c.id=?`, app, consumer))
+	return scanConsumer(db.QueryRowContext(ctx, `SELECT `+consumerColumns+consumerJoin+`WHERE a.app_id=$1 AND c.id=$2`, app, consumer))
 }
 
 func jsonText(value any) string {
@@ -277,6 +308,8 @@ func records[T any](ctx context.Context, db queryer, query string, args []any, s
 	return collect(rows, err, scan)
 }
 
+func bind(position int) string { return "$" + strconv.Itoa(position) }
+
 type pagination struct {
 	Page int `json:"page"`
 	Size int `json:"page_size"`
@@ -312,7 +345,8 @@ func queryPage[T any](ctx context.Context, db *store, columns, from, order strin
 	}
 	offset := p.offset(out.Total)
 	if offset < out.Total {
-		out.Data, err = records(ctx, tx, "SELECT "+columns+" "+from+" ORDER BY "+order+" LIMIT ? OFFSET ?", append(args, p.Size, offset), scan)
+		limit, skip := bind(len(args)+1), bind(len(args)+2)
+		out.Data, err = records(ctx, tx, "SELECT "+columns+" "+from+" ORDER BY "+order+" LIMIT "+limit+" OFFSET "+skip, append(args, p.Size, offset), scan)
 		if err != nil {
 			return out, err
 		}
@@ -321,5 +355,6 @@ func queryPage[T any](ctx context.Context, db *store, columns, from, order strin
 }
 
 func isUnique(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }

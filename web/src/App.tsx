@@ -55,7 +55,8 @@ async function startSession(): Promise<Session> {
     : await manager.getUser()
   if (callback) {
     const returnPath =
-      typeof auth?.state === "string" && matchConsoleRoute(auth.state)
+      typeof auth?.state === "string" &&
+      matchConsoleRoute(auth.state.split("?", 1)[0])
         ? auth.state
         : "/"
     history.replaceState(null, "", consoleBase + returnPath)
@@ -137,7 +138,9 @@ export default function App() {
                 onClick={() =>
                   void session.manager
                     .signinRedirect({
-                      state: location.pathname.slice(consoleBase.length),
+                      state:
+                        location.pathname.slice(consoleBase.length) +
+                        location.search,
                     })
                     .catch((err: Error) => setError(err.message))
                 }
@@ -166,7 +169,7 @@ function ConsoleSession({
   const [adminMode, setAdminMode] = useState(
     () => sessionStorage.getItem(adminModeKey) === profile.user_id
   )
-  const { pathname } = useLocation()
+  const { pathname, search } = useLocation()
   const navigate = useNavigate()
   const route = matchConsoleRoute(pathname)
   const admin = profile.is_global_admin && adminMode && route?.admin === true
@@ -178,13 +181,15 @@ function ConsoleSession({
   if (!route || (route.admin && !admin)) {
     return <Navigate to="/apps" replace />
   }
+  const path = consolePath(route)
+  if (pathname !== path) return <Navigate to={path + search} replace />
 
   return (
     <Suspense fallback={<Skeleton className="m-4 h-12 w-48" />}>
       <TooltipProvider>
         <SidebarProvider>
           <Console
-            key={consolePath(route)}
+            key={path + search}
             api={api}
             profile={profile}
             route={route}

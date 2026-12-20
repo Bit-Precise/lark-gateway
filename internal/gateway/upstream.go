@@ -473,6 +473,6 @@ func (u *upstreams) refreshProfile(a *appRuntime) {
 	if name == "" && avatar == "" {
 		return
 	}
-	u.s.db.ExecContext(ctx, `UPDATE apps SET app_name=COALESCE(NULLIF(?,''),app_name),avatar_url=COALESCE(NULLIF(?,''),avatar_url)
-	WHERE id=? AND credential_version=? AND status<>'deleted'`, name, avatar, a.a.ID, a.a.Version)
+	u.s.db.ExecContext(ctx, `UPDATE apps SET app_name=COALESCE(NULLIF($1,''),app_name),avatar_url=COALESCE(NULLIF($2,''),avatar_url)
+	WHERE id=$3 AND credential_version=$4 AND status<>'deleted'`, name, avatar, a.a.ID, a.a.Version)
 }

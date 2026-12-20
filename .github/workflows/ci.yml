@@ -8,6 +8,15 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      LARK_GATEWAY_TEST_DATABASE_URL: postgres://postgres:gateway-test@localhost:5432/postgres?sslmode=disable
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: gateway-test
+        ports: [5432:5432]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6

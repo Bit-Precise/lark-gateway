@@ -45,7 +45,7 @@ x-rbac:
     appDetail: 全局 admin 或应用下任一消费者的当前成员，含保留的历史成员关系
     consumerMember: 全局 admin 或该消费者的 maintainer、developer
     consumerMaintainer: 全局 admin 或该消费者的 maintainer
-    appAudit: 应用下消费者的当前成员，仅查询有成员身份的消费者记录
+    consumerAudit: 该消费者的当前 maintainer 或 developer，可查询该消费者的审计记录
   references:
   - https://openid.net/specs/openid-connect-core-1_0.html#ClaimStability
   - https://openid.net/specs/openid-connect-core-1_0.html#UserInfoResponse
@@ -72,30 +72,33 @@ x-identifiers:
     consumer_id 和 user_id 是网关生成的 UUID 主键。创建消费者时提交 consumer_name，
     网关在响应中返回 consumer_id。consumer_name 是可修改的显示名称，允许重名。
     成员关系用内部 UUID 区分各次记录，API 以 consumer_id 和 user_id 定位当前关系。
-    事件审计以 audit_id 为 UUID 主键。OpenAPI 请求审计使用网关生成的 UUID request_id，
-    同一个 ID 用于响应头 X-Request-Id 和审计查询。
-    connection_id、delivery_id 用于链路关联。飞书的 event_id、message_id、trace_id
-    和 upstream_request_id 沿用上游格式。
+    事件和 OpenAPI 请求审计记录都使用网关生成的 UUID id 作为主键。详情接口支持按飞书 ID、网关 id 或两者一起查询。
+    业务代理将自己的 id 随响应头 X-Lark-Gateway-Id 返回。
+    event_id、request_id 保留飞书分配的标识。connection_id、delivery_id 用于网关链路关联。
 x-audit:
   description: |
     网关持久化审计元数据，默认保留 30 天。应用和消费者软删除后，已有记录保留至到期。
-    /lark-gateway/v1/apps 下的审计按路径中的 appId 和调用方当前的消费者成员关系筛选。
-    该组接口对未知 App ID 返回 HTTP 404。
+    普通用户使用 /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/events 或 /requests
+    查询指定消费者的审计。调用方须是该消费者的当前成员。路径中的应用与消费者组合不存在时返回 HTTP 404。
     全局 admin 通过 /lark-gateway/v1/admin/events 和 /lark-gateway/v1/admin/requests
-    跨应用查询审计，包括未归属消费者的记录。可用 query 参数 app_id 限定应用。
-    两组接口均可按消费者和时间筛选。应用软删除后，仍可按原 App ID 查询历史审计。
+    跨应用查询审计，包括未归属消费者的记录。可用 query 参数 app_id 和 consumer_id 筛选。
+    两组接口均可按时间筛选。软删除后仍可按原有标识查询历史记录，普通用户查询仍须具备消费者成员身份。
     使用从 1 开始的 page 和 page_size 分页。客户端可直接请求任意有效页码，
     例如 page=3&page_size=20。每次查询先按当前权限和筛选条件计算 total，再取该页数据。
     页码超出结果范围时返回空 data 和当前 total。无效分页参数返回 HTTP 400。
     各页独立查询。新增或过期记录及权限变更可能改变后续页面的数据和 total。
     WebSocket 审计记录业务事件的接收、消费者投递、消费者回包、写回飞书和回包副本。
     每次飞书投递都有独立的 delivery_id，同一次投递的各环节共用该 ID。
-    OpenAPI 审计在业务代理入口生成 request_id，随响应头 X-Request-Id 返回。
+    event_id 来自飞书事件 2.0 的 header.event_id 或事件 1.0 的 uuid。
+    request_id 来自飞书响应的 X-Tt-Logid，缺失时读取飞书的 X-Request-Id。
+    飞书未提供标识时省略相应字段，例如网关在转发前拒绝的请求。
+    详情查询至少提供一个标识。同时提供两个标识时须匹配同一记录。
+    同一个飞书 ID 匹配到多条审计记录时，须附带网关 id 以定位其中一条。
     记录客户端 IP、User-Agent、鉴权结论、匹配的路由、上下游 HTTP 状态及耗时。
     默认使用请求的直接对端 IP。仅当直接对端是部署侧配置的受信代理时，才使用转发头，
     从右向左跳过受信代理以确定客户端 IP。转发头缺失或无效时使用直接对端 IP。
-    请求未提供 User-Agent 时记录 null。鉴权失败时，能确认应用归属的记录
-    可在该应用的审计接口查询，无法确认应用归属的记录仅保留在网关内部审计中。
+    请求未提供 User-Agent 时记录 null。鉴权失败时，能确认消费者归属的记录可由其成员查询。
+    仅确认应用归属的记录可由全局 admin 查询。无法确认应用归属的请求仅保留在网关内部审计中。
     HTTP 200 表示收到上游 HTTP 响应，飞书业务码仍在原样透传的响应正文中。
     审计只保存技术元数据。凭据、查询字符串、业务正文、附件及 WebSocket 原始帧均不入库。
 paths:
@@ -528,30 +531,30 @@ paths:
           $ref: '#/components/responses/GatewayForbidden'
         '404':
           $ref: '#/components/responses/GatewayNotFound'
-  /lark-gateway/v1/apps/{appId}/events:
+  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/events:
     parameters:
     - $ref: '#/components/parameters/AppId'
+    - $ref: '#/components/parameters/ConsumerId'
     get:
       tags:
       - Apps
       operationId: listEventAudit
-      summary: 查询 WebSocket 事件审计
+      summary: 查询消费者的 WebSocket 事件审计
       description: |
-        返回该应用的记录，按记录时间和记录 ID 倒序排列。一条记录对应一个处理环节。
-        消费者成员只会收到其可访问消费者的记录；指定其他消费者返回 403。
-        用 delivery_id 查看同一次飞书投递的接收、分发和回包。
+        返回归属该消费者的记录，按记录时间和记录 ID 倒序排列。一条记录对应一个处理环节。
+        用 delivery_id 关联该消费者在同一次飞书投递中的分发、回包及回包副本记录。
         分发成功表示网关已向下游连接写出消息。上行回包有独立记录。
         审计范围为业务帧。
       security:
       - userOidc:
         - openid
-      x-rbac: appAudit
+      x-rbac: consumerAudit
       parameters:
-      - $ref: '#/components/parameters/AuditConsumerId'
       - $ref: '#/components/parameters/AuditFrom'
       - $ref: '#/components/parameters/AuditTo'
       - $ref: '#/components/parameters/Page'
       - $ref: '#/components/parameters/PageSize'
+      - $ref: '#/components/parameters/FeishuEventId'
       - name: event_type
         in: query
         description: 飞书事件或回调类型
@@ -580,35 +583,30 @@ paths:
           $ref: '#/components/responses/GatewayNotFound'
         '503':
           $ref: '#/components/responses/GatewayUnavailable'
-  /lark-gateway/v1/apps/{appId}/requests:
+  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/requests:
     parameters:
     - $ref: '#/components/parameters/AppId'
+    - $ref: '#/components/parameters/ConsumerId'
     get:
       tags:
       - Apps
       operationId: listOpenApiAudit
-      summary: 查询 OpenAPI 代理请求审计
+      summary: 查询消费者的 OpenAPI 代理请求审计
       description: |
-        返回已确认归属该应用的请求，按请求开始时间和请求 ID 倒序排列。
-        消费者成员只会收到其可访问消费者的记录；指定其他消费者返回 403。
+        返回已确认归属该消费者的请求，按请求开始时间和请求 ID 倒序排列。
         包括已归属的认证失败、授权拒绝、已转发请求及上游故障，可按 request_id 定位。
         app_id 和 consumer_id 来自网关核实的身份绑定。
         进行中的记录可以在请求结束后更新。重启后无法确认的调用标记为 unknown。
       security:
       - userOidc:
         - openid
-      x-rbac: appAudit
+      x-rbac: consumerAudit
       parameters:
-      - $ref: '#/components/parameters/AuditConsumerId'
       - $ref: '#/components/parameters/AuditFrom'
       - $ref: '#/components/parameters/AuditTo'
       - $ref: '#/components/parameters/Page'
       - $ref: '#/components/parameters/PageSize'
-      - name: request_id
-        in: query
-        description: 网关生成的请求关联 ID
-        schema:
-          $ref: '#/components/schemas/RequestId'
+      - $ref: '#/components/parameters/FeishuRequestId'
       - name: method
         in: query
         description: HTTP 方法
@@ -639,6 +637,70 @@ paths:
           $ref: '#/components/responses/GatewayNotFound'
         '503':
           $ref: '#/components/responses/GatewayUnavailable'
+  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/events/detail:
+    parameters:
+    - $ref: '#/components/parameters/AppId'
+    - $ref: '#/components/parameters/ConsumerId'
+    get:
+      tags:
+      - Apps
+      operationId: getEventAudit
+      summary: 获取消费者的事件审计详情
+      description: 查询至少包含飞书 ID 或网关 id。记录不存在或归属其他消费者时返回 404。
+      security:
+      - userOidc:
+        - openid
+      x-rbac: consumerAudit
+      parameters:
+      - $ref: '#/components/parameters/FeishuEventId'
+      - $ref: '#/components/parameters/AuditRecordId'
+      responses:
+        '200':
+          $ref: '#/components/responses/EventAuditDetails'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+        '409':
+          $ref: '#/components/responses/AmbiguousAuditId'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
+  /lark-gateway/v1/apps/{appId}/consumers/{consumerId}/requests/detail:
+    parameters:
+    - $ref: '#/components/parameters/AppId'
+    - $ref: '#/components/parameters/ConsumerId'
+    get:
+      tags:
+      - Apps
+      operationId: getOpenApiAudit
+      summary: 获取消费者的 OpenAPI 请求审计详情
+      description: 查询至少包含飞书 ID 或网关 id。记录不存在或归属其他消费者时返回 404。
+      security:
+      - userOidc:
+        - openid
+      x-rbac: consumerAudit
+      parameters:
+      - $ref: '#/components/parameters/FeishuRequestId'
+      - $ref: '#/components/parameters/AuditRecordId'
+      responses:
+        '200':
+          $ref: '#/components/responses/OpenApiAuditDetails'
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+        '409':
+          $ref: '#/components/responses/AmbiguousAuditId'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
 components:
   securitySchemes:
     userOidc:
@@ -651,6 +713,12 @@ components:
   responses:
     GatewayUnavailable:
       description: 上游未就绪或服务暂时不可用
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+    AmbiguousAuditId:
+      description: 飞书 ID 匹配到多条记录，需附带内部 id
       content:
         application/json:
           schema:
@@ -679,6 +747,18 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/GatewayError'
+    OpenApiAuditDetails:
+      description: OpenAPI 请求审计记录
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OpenApiAuditRecord'
+    EventAuditDetails:
+      description: 事件审计记录
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/EventAuditRecord'
     OpenApiAuditList:
       description: OpenAPI 代理请求审计记录
       content:
@@ -706,7 +786,8 @@ components:
             page_size: 50
             total: 1
             data:
-            - request_id: d10c5ff9-bd7e-4f42-bf88-d4abe6a0e365
+            - id: d10c5ff9-bd7e-4f42-bf88-d4abe6a0e365
+              request_id: 20261219080500A9CC34E6B147D8F6E523
               started_at: '2026-12-19T08:05:00.100Z'
               app_id: cli_0123456789abcdef
               consumer_id: 63f7a076-c720-4735-a824-07dedc3b7c8f
@@ -718,7 +799,6 @@ components:
               status: completed
               http_status: 200
               upstream_http_status: 200
-              upstream_request_id: feishu_trace_003
               duration_ms: 46
     EventAuditList:
       description: 事件审计记录
@@ -747,7 +827,7 @@ components:
             page_size: 50
             total: 1
             data:
-            - audit_id: b6ca6c27-bc6b-4ae9-92fa-aab7844111b3
+            - id: b6ca6c27-bc6b-4ae9-92fa-aab7844111b3
               occurred_at: '2026-12-19T08:05:00.020Z'
               app_id: cli_0123456789abcdef
               consumer_id: 63f7a076-c720-4735-a824-07dedc3b7c8f
@@ -769,7 +849,7 @@ components:
             error:
               code: member_already_exists
               message: 此用户已是消费者成员
-              request_id: bf00e17c-2c96-4c8b-96c7-00878163f220
+              id: bf00e17c-2c96-4c8b-96c7-00878163f220
     ConsumerMemberList:
       description: 成员列表
       content:
@@ -861,7 +941,7 @@ components:
             error:
               code: uplink_consumer_conflict
               message: 此应用已有消费者设置 allow_websocket_response=true
-              request_id: bf00e17c-2c96-4c8b-96c7-00878163f220
+              id: bf00e17c-2c96-4c8b-96c7-00878163f220
     ConsumerDetails:
       description: 消费者详情
       content:
@@ -997,41 +1077,22 @@ components:
           required:
           - code
           - message
-          - request_id
+          - id
           properties:
             code:
               type: string
               example: invalid_request
             message:
               type: string
-            request_id:
-              $ref: '#/components/schemas/RequestId'
-    RequestId:
-      type: string
-      format: uuid
-      description: 网关生成的请求 ID，同时作为 OpenAPI 请求审计的主键。
-      example: d10c5ff9-bd7e-4f42-bf88-d4abe6a0e365
-    PageSize:
-      type: integer
-      minimum: 1
-      maximum: 100
-      description: 每页最多返回的记录数。
-      example: 20
-    Page:
-      type: integer
-      minimum: 1
-      description: 从 1 开始的页码。
-      example: 3
-    TotalCount:
-      type: integer
-      format: int64
-      minimum: 0
-      description: 当前调用方有权查看且符合筛选条件的总记录数，在分页前计算。
+            id:
+              type: string
+              format: uuid
+              description: 网关分配的调用标识。
     OpenApiAuditRecord:
       type: object
       additionalProperties: false
       required:
-      - request_id
+      - id
       - started_at
       - app_id
       - client_ip
@@ -1040,6 +1101,8 @@ components:
       - authorization
       - status
       properties:
+        id:
+          $ref: '#/components/schemas/AuditId'
         request_id:
           $ref: '#/components/schemas/RequestId'
         started_at:
@@ -1081,9 +1144,6 @@ components:
           minimum: 100
           maximum: 599
           description: 飞书返回的 HTTP 状态。未收到上游响应时省略。
-        upstream_request_id:
-          type: string
-          description: 由飞书响应头提供的请求 ID。
         duration_ms:
           type: integer
           minimum: 0
@@ -1121,20 +1181,26 @@ components:
       pattern: ^cli_[0-9a-f]{16}$
       description: 飞书开放平台分配的 App ID。
       example: cli_0123456789abcdef
+    RequestId:
+      type: string
+      description: 飞书响应头分配的请求标识。按原值保存，未收到时省略。
+      example: 20261219080500A9CC34E6B147D8F6E523
+    AuditId:
+      type: string
+      format: uuid
+      description: 网关生成的审计记录主键。
     EventAuditRecord:
       type: object
       additionalProperties: false
       required:
-      - audit_id
+      - id
       - occurred_at
       - app_id
       - stage
       - result
       properties:
-        audit_id:
-          type: string
-          format: uuid
-          description: 网关生成的事件审计记录主键。
+        id:
+          $ref: '#/components/schemas/AuditId'
         occurred_at:
           type: string
           format: date-time
@@ -1201,6 +1267,22 @@ components:
       type: string
       pattern: ^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$
       example: im.message.receive_v1
+    PageSize:
+      type: integer
+      minimum: 1
+      maximum: 100
+      description: 每页最多返回的记录数。
+      example: 20
+    Page:
+      type: integer
+      minimum: 1
+      description: 从 1 开始的页码。
+      example: 3
+    TotalCount:
+      type: integer
+      format: int64
+      minimum: 0
+      description: 当前调用方有权查看且符合筛选条件的总记录数，在分页前计算。
     ConsumerMember:
       type: object
       additionalProperties: false
@@ -1534,6 +1616,35 @@ components:
         is_global_admin:
           type: boolean
   parameters:
+    AuditRecordId:
+      name: id
+      in: query
+      schema:
+        $ref: '#/components/schemas/AuditId'
+    FeishuRequestId:
+      name: request_id
+      in: query
+      description: 精确匹配飞书请求 ID。
+      schema:
+        $ref: '#/components/schemas/RequestId'
+    ConsumerId:
+      name: consumerId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/ConsumerId'
+    AppId:
+      name: appId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/AppId'
+    FeishuEventId:
+      name: event_id
+      in: query
+      description: 精确匹配飞书事件 ID。
+      schema:
+        type: string
     PageSize:
       name: page_size
       in: query
@@ -1563,30 +1674,12 @@ components:
       schema:
         type: string
         format: date-time
-    AuditConsumerId:
-      name: consumer_id
-      in: query
-      description: 精确匹配消费者 UUID。
-      schema:
-        $ref: '#/components/schemas/ConsumerId'
-    AppId:
-      name: appId
-      in: path
-      required: true
-      schema:
-        $ref: '#/components/schemas/AppId'
     UserId:
       name: userId
       in: path
       required: true
       schema:
         $ref: '#/components/schemas/UserId'
-    ConsumerId:
-      name: consumerId
-      in: path
-      required: true
-      schema:
-        $ref: '#/components/schemas/ConsumerId'
   headers:
     NoStore:
       description: 响应禁止缓存

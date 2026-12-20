@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 )
 
 var openAPIPathPattern = regexp.MustCompile(`^/open-apis/[A-Za-z0-9_./@+:=~-]+$`)
@@ -37,8 +39,8 @@ func canonicalPath(r *http.Request) (string, error) {
 
 func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	started := time.Now().UTC()
-	id := requestID(r)
-	record := map[string]any{"request_id": id, "started_at": started, "client_ip": s.clientIP(r), "user_agent": userAgent(r), "method": r.Method, "authorization": "unauthenticated", "status": "pending"}
+	id := gatewayID(r)
+	record := map[string]any{"id": id, "started_at": started, "client_ip": s.clientIP(r), "user_agent": userAgent(r), "method": r.Method, "authorization": "unauthenticated", "status": "pending"}
 	var app appRow
 	var consumer consumerView
 	status := 0
@@ -70,12 +72,12 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		var err error
 		if inserted {
-			_, err = s.db.ExecContext(ctx, "UPDATE request_audit SET data=? WHERE id=?", jsonText(record), id)
+			_, err = s.db.ExecContext(ctx, "UPDATE request_audit SET data=$1 WHERE id=$2", jsonText(record), id)
 		} else {
-			_, err = s.db.ExecContext(ctx, "INSERT INTO request_audit(id,ts,app_uuid,consumer_id,data) VALUES(?,?,?,?,?)", id, started.UnixNano(), nullString(app.ID), nullString(consumer.ID), jsonText(record))
+			_, err = s.db.ExecContext(ctx, "INSERT INTO request_audit(id,ts,app_uuid,consumer_id,data) VALUES($1,$2,$3,$4,$5)", id, started.UnixNano(), nullString(app.ID), nullString(consumer.ID), jsonText(record))
 		}
 		if err != nil {
-			slog.Error("write request audit", "request_id", id)
+			slog.Error("write request audit", "id", id)
 		}
 	}()
 	reject := func(err *apiError, why string) { status = err.status; reason = why; writeError(w, r, err) }
@@ -84,13 +86,13 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(token, "t-gw-") && len(token) == 48 {
 		var expiry int64
 		var version int
-		err := s.db.QueryRowContext(r.Context(), "SELECT consumer_id,version,expires FROM tenant_tokens WHERE hash=?", digest(token)).Scan(&consumer.ID, &version, &expiry)
+		err := s.db.QueryRowContext(r.Context(), "SELECT consumer_id,version,expires FROM tenant_tokens WHERE hash=$1", digest(token)).Scan(&consumer.ID, &version, &expiry)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			reject(errUnavailable, "gateway_error")
 			return
 		}
 		if err == nil {
-			consumer, err = scanConsumer(s.db.QueryRowContext(r.Context(), "SELECT "+consumerColumns+consumerJoin+"WHERE c.id=?", consumer.ID))
+			consumer, err = scanConsumer(s.db.QueryRowContext(r.Context(), "SELECT "+consumerColumns+consumerJoin+"WHERE c.id=$1", consumer.ID))
 			if err != nil {
 				reject(errUnavailable, "gateway_error")
 				return
@@ -147,7 +149,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 	// Recheck the binding and policy after a potentially slow upstream token fetch.
 	var stillValid bool
-	err = s.db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM tenant_tokens t JOIN consumers c ON c.id=t.consumer_id JOIN apps a ON a.id=c.app_uuid WHERE t.hash=? AND t.expires>? AND t.version=c.version AND c.status='enabled' AND a.status='enabled' AND a.credential_version=? AND c.scopes=?)`,
+	err = s.db.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM tenant_tokens t JOIN consumers c ON c.id=t.consumer_id JOIN apps a ON a.id=c.app_uuid WHERE t.hash=$1 AND t.expires>$2 AND t.version=c.version AND c.status='enabled' AND a.status='enabled' AND a.credential_version=$3 AND c.scopes=$4)`,
 		digest(token), time.Now().Unix(), app.Version, jsonText(consumer.Scopes)).Scan(&stillValid)
 	if err != nil {
 		reject(errUnavailable, "gateway_error")
@@ -158,7 +160,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		reject(errForbidden, "policy_changed")
 		return
 	}
-	if _, err := s.db.ExecContext(r.Context(), "INSERT INTO request_audit(id,ts,app_uuid,consumer_id,data) VALUES(?,?,?,?,?)", id, started.UnixNano(), app.ID, consumer.ID, jsonText(record)); err != nil {
+	if _, err := s.db.ExecContext(r.Context(), "INSERT INTO request_audit(id,ts,app_uuid,consumer_id,data) VALUES($1,$2,$3,$4,$5)", id, started.UnixNano(), app.ID, consumer.ID, jsonText(record)); err != nil {
 		reject(errUnavailable, "audit_unavailable")
 		return
 	}
@@ -174,7 +176,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	up.RequestURI = ""
 	up.Header = r.Header.Clone()
 	stripHopHeaders(up.Header)
-	for _, header := range []string{"Cookie", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded", "X-Request-Id", "Proxy-Authorization"} {
+	for _, header := range []string{"Cookie", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded", larkcore.HttpHeaderKeyRequestId, larkcore.HttpHeaderKeyLogId, gatewayIDHeader, "Proxy-Authorization"} {
 		up.Header.Del(header)
 	}
 	up.Header.Set("Authorization", "Bearer "+upstreamToken)
@@ -192,8 +194,8 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 	defer response.Body.Close()
 	upstreamStatus = response.StatusCode
-	if upstreamID := response.Header.Get("X-Tt-Logid"); upstreamID != "" {
-		record["upstream_request_id"] = upstreamID
+	if upstreamID := (larkcore.ApiResp{Header: response.Header}).RequestId(); upstreamID != "" {
+		record["request_id"] = upstreamID
 	}
 	var body io.Reader = response.Body
 	if route.ownApp && upstreamStatus == http.StatusOK {
@@ -205,7 +207,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 	stripHopHeaders(response.Header)
 	for k, values := range response.Header {
-		if strings.EqualFold(k, "X-Request-Id") || strings.EqualFold(k, "Set-Cookie") {
+		if strings.EqualFold(k, gatewayIDHeader) || strings.EqualFold(k, "Set-Cookie") {
 			continue
 		}
 		for _, v := range values {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -13,13 +14,13 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/jackc/pgx/v5"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -31,18 +32,50 @@ type testGateway struct {
 	http *httptest.Server
 }
 
-func startTest(t *testing.T, upstream http.Handler, path string) *testGateway {
+func testDatabase(t *testing.T) string {
 	t.Helper()
+	dsn := os.Getenv("LARK_GATEWAY_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("set LARK_GATEWAY_TEST_DATABASE_URL to run PostgreSQL integration tests")
+	}
+	url, err := url.Parse(dsn)
+	if err != nil || (url.Scheme != "postgres" && url.Scheme != "postgresql") {
+		t.Fatal("LARK_GATEWAY_TEST_DATABASE_URL must be a PostgreSQL URL")
+	}
+	conn, err := pgx.Connect(t.Context(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "test_" + strings.ReplaceAll(newID(), "-", "")
+	schema := pgx.Identifier{name}.Sanitize()
+	if _, err := conn.Exec(t.Context(), "CREATE SCHEMA "+schema); err != nil {
+		conn.Close(context.Background())
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		defer conn.Close(ctx)
+		if _, err := conn.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+			t.Error(err)
+		}
+	})
+	query := url.Query()
+	query.Set("search_path", name)
+	url.RawQuery = query.Encode()
+	return url.String()
+}
+
+func startTest(t *testing.T, upstream http.Handler) *testGateway {
+	t.Helper()
+	database := testDatabase(t)
 	remote := httptest.NewServer(upstream)
 	t.Cleanup(remote.Close)
-	if path == "" {
-		path = filepath.Join(t.TempDir(), "gateway.db")
-	}
 	origin, _ := url.Parse(remote.URL)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	c := Config{Database: path, EncryptionKey: make([]byte, 32), FeishuURL: origin, Admins: []AdminIdentity{{testIssuer, "admin"}},
+	c := Config{Database: database, EncryptionKey: make([]byte, 32), FeishuURL: origin, Admins: []AdminIdentity{{testIssuer, "admin"}},
 		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32"), netip.MustParsePrefix("10.0.0.0/8")},
 	}
 	s, err := newServer(context.Background(), c, client, transport)
@@ -113,10 +146,13 @@ func addConsumer(t *testing.T, g *testGateway, body string, want int) (string, s
 }
 
 func TestManagementLifecycle(t *testing.T) {
-	g := startTest(t, http.NotFoundHandler(), "")
+	g := startTest(t, http.NotFoundHandler())
 	register(t, g, "disabled")
-	plain, _ := os.ReadFile(g.config.Database)
-	if bytes.Contains(plain, []byte("real-feishu-secret")) {
+	a, err := lookupApp(t.Context(), g.db, testApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(a.Encrypted, []byte("real-feishu-secret")) {
 		t.Fatal("upstream secret persisted in plaintext")
 	}
 	maintainer := call(t, g, "GET", api+"/me", "maintainer", "", 200)["user_id"].(string)
@@ -159,7 +195,7 @@ func TestManagementLifecycle(t *testing.T) {
 }
 
 func TestConsumerEventSubscriptionWritesRequireExplicitIDs(t *testing.T) {
-	g := startTest(t, http.NotFoundHandler(), "")
+	g := startTest(t, http.NotFoundHandler())
 	register(t, g, "disabled")
 	addConsumer(t, g, `{"consumer_name":"wildcard","event_types":["*"],"scopes":[]}`, 400)
 	id, _ := addConsumer(t, g, `{"consumer_name":"observer","event_types":[],"scopes":[]}`, 201)
@@ -167,7 +203,7 @@ func TestConsumerEventSubscriptionWritesRequireExplicitIDs(t *testing.T) {
 	call(t, g, "PATCH", path, "admin", `{"event_types":["*"]}`, 400)
 
 	// A consumer created before explicit IDs were required can still be edited.
-	if _, err := g.db.Exec("UPDATE consumers SET event_types=? WHERE id=?", `["*"]`, id); err != nil {
+	if _, err := g.db.Exec("UPDATE consumers SET event_types=$1 WHERE id=$2", `["*"]`, id); err != nil {
 		t.Fatal(err)
 	}
 	renamed := call(t, g, "PATCH", path, "admin", `{"consumer_name":"renamed"}`, 200)
@@ -181,7 +217,7 @@ func TestConsumerEventSubscriptionWritesRequireExplicitIDs(t *testing.T) {
 }
 
 func TestUserModeUsesMembershipPermissions(t *testing.T) {
-	g := startTest(t, http.NotFoundHandler(), "")
+	g := startTest(t, http.NotFoundHandler())
 	register(t, g, "disabled")
 	admin := call(t, g, "GET", api+"/me", "admin", "", 200)["user_id"].(string)
 	_, _ = addConsumer(t, g, `{"consumer_name":"member","event_types":[],"scopes":[]}`, 201)
@@ -234,14 +270,16 @@ func TestProxyPreservesWireAndAudits(t *testing.T) {
 				t.Errorf("proxy changed request: %s, %x", r.URL, data)
 			}
 			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Header().Set("X-Tt-Logid", "feishu-log")
+			w.Header().Set("X-Tt-Logid", "Feishu-Log")
+			w.Header().Set("X-Request-Id", "Feishu-Request-Header")
+			w.Header().Set(gatewayIDHeader, "not-the-gateway-id")
 			w.WriteHeader(206)
 			w.Write(payload)
 		default:
 			http.NotFound(w, r)
 		}
 	})
-	g := startTest(t, upstream, "")
+	g := startTest(t, upstream)
 	register(t, g, "enabled")
 	id, secret := addConsumer(t, g, `{"consumer_name":"bot","event_types":[],"scopes":["im:message:send_as_bot"]}`, 201)
 	credentials := jsonText(map[string]string{"app_id": testApp, "app_secret": secret})
@@ -258,8 +296,8 @@ func TestProxyPreservesWireAndAudits(t *testing.T) {
 	}
 	body, _ := io.ReadAll(response.Body)
 	response.Body.Close()
-	requestID := response.Header.Get("X-Request-Id")
-	if response.StatusCode != 206 || !bytes.Equal(body, payload) || !validUUID(requestID) {
+	recordID := response.Header.Get(gatewayIDHeader)
+	if response.StatusCode != 206 || !bytes.Equal(body, payload) || !validUUID(recordID) || response.Header.Get("X-Request-Id") != "Feishu-Request-Header" {
 		t.Fatalf("response: %d %x", response.StatusCode, body)
 	}
 	call(t, g, "GET", "/open-apis/im/v1/messages", token, "", 403)
@@ -267,11 +305,11 @@ func TestProxyPreservesWireAndAudits(t *testing.T) {
 	call(t, g, "POST", "/open-apis/auth/v3/app_access_token/internal", token, "{}", 403)
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		result := call(t, g, "GET", api+"/admin/requests?request_id="+requestID, "admin", "", 200)
+		result := call(t, g, "GET", api+"/admin/requests?request_id=Feishu-Log", "admin", "", 200)
 		if result["total"] == float64(1) {
 			row := result["data"].([]any)[0].(map[string]any)
 			if row["status"] == "completed" {
-				if row["client_ip"] != "203.0.113.80" || row["user_agent"] != "test consumer" || row["upstream_request_id"] != "feishu-log" {
+				if row["client_ip"] != "203.0.113.80" || row["user_agent"] != "test consumer" || row["request_id"] != "Feishu-Log" || row["id"] != recordID || row["upstream_request_id"] != nil {
 					t.Fatal(row)
 				}
 				break
@@ -281,6 +319,20 @@ func TestProxyPreservesWireAndAudits(t *testing.T) {
 			t.Fatal("audit did not complete")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	rejected := 0
+	for _, row := range call(t, g, "GET", api+"/admin/requests?app_id="+testApp, "admin", "", 200)["data"].([]any) {
+		entry := row.(map[string]any)
+		if entry["status"] != "rejected" {
+			continue
+		}
+		rejected++
+		if recordID, _ := entry["id"].(string); entry["request_id"] != nil || !validUUID(recordID) {
+			t.Fatal("rejected request has unexpected identifiers", entry)
+		}
+	}
+	if rejected != 3 {
+		t.Fatalf("got %d rejected audit records, want 3", rejected)
 	}
 	call(t, g, "POST", api+"/admin/apps/"+testApp+"/consumers/"+id+"/rotate-secret", "admin", "", 200)
 	call(t, g, "POST", "/open-apis/im/v1/messages", token, "{}", 401)
@@ -320,7 +372,7 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	})
-	g := startTest(t, upstream, "")
+	g := startTest(t, upstream)
 	defer close(done)
 	origin = g.config.FeishuURL.String()
 	register(t, g, "enabled")
@@ -512,26 +564,30 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 }
 
 func TestRestartMarksUnfinishedAuditsUnknown(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "persistent.db")
-	s, err := openStore(path, make([]byte, 32))
+	database := testDatabase(t)
+	s, err := openStore(t.Context(), database, make([]byte, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openStore(path, make([]byte, 32)); err == nil {
-		t.Fatal("database can be opened by two gateway instances")
+	defer s.Close()
+	if second, err := openStore(t.Context(), database, make([]byte, 32)); !errors.Is(err, errStoreLocked) {
+		if second != nil {
+			second.Close()
+		}
+		t.Fatalf("expected a database ownership conflict, got %v", err)
 	}
 	id := newID()
-	if _, err := s.Exec("INSERT INTO request_audit(id,ts,data) VALUES(?,?,?)", id, time.Now().UnixNano(), `{"status":"pending"}`); err != nil {
+	if _, err := s.Exec("INSERT INTO request_audit(id,ts,data) VALUES($1,$2,$3)", id, time.Now().UnixNano(), `{"status":"pending"}`); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
-	reopened, err := openStore(path, make([]byte, 32))
+	reopened, err := openStore(t.Context(), database, make([]byte, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
 	var state string
-	if err := reopened.QueryRow("SELECT json_extract(data,'$.status') FROM request_audit WHERE id=?", id).Scan(&state); err != nil || state != "unknown" {
+	if err := reopened.QueryRow("SELECT data->>'status' FROM request_audit WHERE id=$1", id).Scan(&state); err != nil || state != "unknown" {
 		t.Fatal(fmt.Sprint(state, err))
 	}
 }
@@ -578,7 +634,7 @@ func TestFieldPermissionAndConcurrentRevocation(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	})
-	g := startTest(t, upstream, "")
+	g := startTest(t, upstream)
 	register(t, g, "enabled")
 	id, secret := addConsumer(t, g, `{"consumer_name":"bot","event_types":[],"scopes":["im:message:send_as_bot"]}`, 201)
 	token := call(t, g, "POST", "/open-apis/auth/v3/tenant_access_token/internal", "", jsonText(map[string]string{"app_id": testApp, "app_secret": secret}), 200)["tenant_access_token"].(string)

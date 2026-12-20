@@ -24,10 +24,6 @@ func (s *Server) management() {
 	s.route("DELETE "+admin+"/apps/{appId}", true, s.deleteApp)
 	s.route("POST "+admin+"/apps/{appId}/consumers", true, s.createConsumer)
 	s.route("GET "+admin+"/websockets", true, s.listWebSockets)
-	s.route("GET "+admin+"/events", true, s.audit(true, true))
-	s.route("GET "+admin+"/requests", true, s.audit(true, false))
-	s.route("GET "+api+"/apps/{appId}/events", false, s.audit(false, true))
-	s.route("GET "+api+"/apps/{appId}/requests", false, s.audit(false, false))
 	for _, base := range []string{api, admin} {
 		restricted := base == admin
 		apps := base + "/apps"
@@ -49,7 +45,14 @@ func (s *Server) management() {
 		s.route("PATCH "+member, restricted, s.updateMember)
 		s.route("DELETE "+member, restricted, s.deleteMember)
 	}
-	s.route("GET "+api+"/apps/{appId}/consumers/{consumerId}/websockets", false, s.getWebSocket)
+	consumer := api + "/apps/{appId}/consumers/{consumerId}"
+	s.route("GET "+consumer+"/websockets", false, s.getWebSocket)
+	for path, source := range map[string]auditSource{"/events": eventAudits, "/requests": requestAudits} {
+		s.route("GET "+admin+path, true, s.audit(true, source, false))
+		s.route("GET "+admin+path+"/detail", true, s.audit(true, source, true))
+		s.route("GET "+consumer+path, false, s.audit(false, source, false))
+		s.route("GET "+consumer+path+"/detail", false, s.audit(false, source, true))
+	}
 }
 
 func (s *Server) route(pattern string, admin bool, handler action) {
@@ -93,11 +96,11 @@ func scanUser(row scanner) (user, error) {
 	return u, err
 }
 
-func (s *Server) userProjection() (string, []any) {
-	condition := "0"
+func (s *Server) userProjection(offset int) (string, []any) {
+	condition := "FALSE"
 	args := []any{}
 	for _, admin := range s.config.Admins {
-		condition += " OR (issuer=? AND subject=?)"
+		condition += " OR (issuer=" + bind(offset+len(args)+1) + " AND subject=" + bind(offset+len(args)+2) + ")"
 		args = append(args, admin.Issuer, admin.Subject)
 	}
 	return "id,nickname,picture,email,(" + condition + ")", args
@@ -119,17 +122,17 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request, _ user) error
 	from := "FROM users"
 	where := []any{}
 	if term != "" {
-		from += " WHERE id=? OR instr(lower(nickname),lower(?))>0 OR instr(lower(email),lower(?))>0"
-		where = []any{strings.ToLower(term), term, term}
+		from += " WHERE id=$1 OR strpos(lower(nickname),lower($2))>0 OR strpos(lower(email),lower($2))>0"
+		where = []any{strings.ToLower(term), term}
 	}
 	out := page[user]{Data: []user{}, pagination: p}
 	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) "+from, where...).Scan(&out.Total); err != nil {
 		return err
 	}
 	if offset := p.offset(out.Total); offset < out.Total {
-		columns, args := s.userProjection()
-		args = append(append(args, where...), p.Size, offset)
-		out.Data, err = records(ctx, tx, "SELECT "+columns+" "+from+" ORDER BY id LIMIT ? OFFSET ?", args, scanUser)
+		columns, args := s.userProjection(len(where))
+		order := " ORDER BY id LIMIT " + bind(len(where)+len(args)+1) + " OFFSET " + bind(len(where)+len(args)+2)
+		out.Data, err = records(ctx, tx, "SELECT "+columns+" "+from+order, append(append(where, args...), p.Size, offset), scanUser)
 		if err != nil {
 			return err
 		}
@@ -143,8 +146,8 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request, _ user) error
 }
 
 func (s *Server) getUser(w http.ResponseWriter, r *http.Request, _ user) error {
-	columns, args := s.userProjection()
-	result, err := scanUser(s.db.QueryRowContext(r.Context(), "SELECT "+columns+" FROM users WHERE id=?", append(args, r.PathValue("userId"))...))
+	columns, args := s.userProjection(0)
+	result, err := scanUser(s.db.QueryRowContext(r.Context(), "SELECT "+columns+" FROM users WHERE id="+bind(len(args)+1), append(args, r.PathValue("userId"))...))
 	if err != nil {
 		return err
 	}
@@ -163,7 +166,7 @@ func requireApp(ctx context.Context, db queryer, a appRow, u user, includeDelete
 	}
 	var ok bool
 	err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM members m JOIN consumers c ON c.id=m.consumer_id
-		WHERE m.user_id=? AND m.deleted_at IS NULL AND c.app_uuid=?`+filter+")", u.ID, a.ID).Scan(&ok)
+		WHERE m.user_id=$1 AND m.deleted_at IS NULL AND c.app_uuid=$2`+filter+")", u.ID, a.ID).Scan(&ok)
 	if err != nil {
 		return err
 	}
@@ -178,7 +181,7 @@ func requireConsumer(ctx context.Context, db queryer, c consumerView, u user, ma
 		return nil
 	}
 	var role string
-	err := db.QueryRowContext(ctx, "SELECT role FROM members WHERE consumer_id=? AND user_id=? AND deleted_at IS NULL", c.ID, u.ID).Scan(&role)
+	err := db.QueryRowContext(ctx, "SELECT role FROM members WHERE consumer_id=$1 AND user_id=$2 AND deleted_at IS NULL", c.ID, u.ID).Scan(&role)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && maintainer && role != "maintainer" {
 		return errForbidden
 	}
@@ -202,7 +205,7 @@ func (s *Server) listApps(w http.ResponseWriter, r *http.Request, u user) error 
 	args := []any{}
 	if !u.Admin {
 		from += ` AND EXISTS(SELECT 1 FROM consumers c JOIN members m ON m.consumer_id=c.id
-		WHERE c.app_uuid=a.id AND c.status<>'deleted' AND m.user_id=? AND m.deleted_at IS NULL)`
+		WHERE c.app_uuid=a.id AND c.status<>'deleted' AND m.user_id=$1 AND m.deleted_at IS NULL)`
 		args = append(args, u.ID)
 	}
 	out, err := queryPage(r.Context(), s.db, appColumns, from, "a.app_id", args, p, scanApp)
@@ -254,7 +257,7 @@ func (s *Server) createApp(w http.ResponseWriter, r *http.Request, _ user) error
 	defer s.policyMu.Unlock()
 	a := appRow{ID: newID(), AppID: input.AppID, Status: status, Version: 1}
 	a.Encrypted = s.db.seal(a.ID, input.Secret)
-	_, err := s.db.ExecContext(r.Context(), "INSERT INTO apps(id,app_id,encrypted_secret,status) VALUES(?,?,?,?)", a.ID, a.AppID, a.Encrypted, a.Status)
+	_, err := s.db.ExecContext(r.Context(), "INSERT INTO apps(id,app_id,encrypted_secret,status) VALUES($1,$2,$3,$4)", a.ID, a.AppID, a.Encrypted, a.Status)
 	if isUnique(err) {
 		return problem(409, "app_already_exists", "this Feishu app ID is already registered")
 	}
@@ -303,11 +306,11 @@ func (s *Server) updateApp(w http.ResponseWriter, r *http.Request, _ user) error
 	}
 	if a.Status == "disabled" && oldStatus != "disabled" {
 		a.Version++
-		if _, err := tx.ExecContext(ctx, "DELETE FROM tenant_tokens WHERE consumer_id IN (SELECT id FROM consumers WHERE app_uuid=?)", a.ID); err != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM tenant_tokens WHERE consumer_id IN (SELECT id FROM consumers WHERE app_uuid=$1)", a.ID); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE apps SET status=?,encrypted_secret=?,credential_version=? WHERE id=?", a.Status, a.Encrypted, a.Version, a.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE apps SET status=$1,encrypted_secret=$2,credential_version=$3 WHERE id=$4", a.Status, a.Encrypted, a.Version, a.ID); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -335,13 +338,13 @@ func (s *Server) deleteApp(w http.ResponseWriter, r *http.Request, _ user) error
 	}
 	if a.Status != "deleted" {
 		var exists bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM consumers WHERE app_uuid=? AND status<>'deleted')", a.ID).Scan(&exists); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM consumers WHERE app_uuid=$1 AND status<>'deleted')", a.ID).Scan(&exists); err != nil {
 			return err
 		}
 		if exists {
 			return problem(409, "app_has_undeleted_consumers", "delete all consumers before deleting the app")
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE apps SET status='deleted',deleted_at=?,credential_version=credential_version+1 WHERE id=?", timestamp(), a.ID); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE apps SET status='deleted',deleted_at=$1,credential_version=credential_version+1 WHERE id=$2", timestamp(), a.ID); err != nil {
 			return err
 		}
 	}

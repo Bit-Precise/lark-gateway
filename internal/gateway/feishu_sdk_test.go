@@ -26,6 +26,7 @@ import (
 func TestFeishuGoSDKCompatibility(t *testing.T) {
 	const (
 		upstreamToken = "synthetic-upstream-token"
+		upstreamID    = "Feishu-Request-From-SDK"
 		serviceID     = 1001
 		messageID     = "om_sdk_test"
 	)
@@ -56,6 +57,7 @@ func TestFeishuGoSDKCompatibility(t *testing.T) {
 				writeJSON(w, 400, map[string]int{"code": 1})
 				return
 			}
+			w.Header().Set(larkcore.HttpHeaderKeyRequestId, upstreamID)
 			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]string{"message_id": messageID}})
 		case "POST /callback/ws/endpoint":
 			var credentials larkws.BootstrapRequest
@@ -102,7 +104,7 @@ func TestFeishuGoSDKCompatibility(t *testing.T) {
 		}
 	})
 
-	g := startTest(t, upstream, "")
+	g := startTest(t, upstream)
 	register(t, g, "enabled")
 	id, secret := addConsumer(t, g, `{
 		"consumer_name":"official SDK",
@@ -159,11 +161,27 @@ func TestFeishuGoSDKCompatibility(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SDK automatic tenant token flow: %v", err)
 		}
-		if !sent.Success() || sent.Data == nil || larkcore.StringValue(sent.Data.MessageId) != messageID {
+		if !sent.Success() || sent.Data == nil || larkcore.StringValue(sent.Data.MessageId) != messageID || sent.RequestId() != upstreamID {
 			t.Fatalf("SDK message response: HTTP %d, Feishu code %d", sent.StatusCode, sent.Code)
 		}
 		if businessCalls.Load() != 1 {
 			t.Fatal("SDK did not complete exactly one business request with its gateway token")
+		}
+		var result map[string]any
+		for {
+			page := call(t, g, "GET", api+"/admin/requests?request_id="+upstreamID, "admin", "", 200)
+			if rows := page["data"].([]any); len(rows) == 1 {
+				result = rows[0].(map[string]any)
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("request audit did not complete")
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		if id, _ := result["id"].(string); !validUUID(id) || result["request_id"] != upstreamID {
+			t.Fatal("request audit did not retain the SDK request ID", result)
 		}
 	})
 
@@ -336,6 +354,24 @@ func TestFeishuGoSDKCompatibility(t *testing.T) {
 			}
 		default:
 			t.Fatal("SDK did not dispatch the v1 approval event")
+		}
+		for _, eventID := range []string{"evt_im.message.receive_v1", "approval_fixture"} {
+			var row map[string]any
+			for {
+				result := call(t, g, "GET", api+"/admin/events?event_id="+eventID+"&stage=received", "admin", "", 200)
+				if rows := result["data"].([]any); len(rows) == 1 {
+					row = rows[0].(map[string]any)
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatalf("missing received event audit for %s", eventID)
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			if id, _ := row["id"].(string); !validUUID(id) || row["event_id"] != eventID || row["audit_id"] != nil {
+				t.Fatal("event audit did not retain the Feishu event ID", row)
+			}
 		}
 	})
 }

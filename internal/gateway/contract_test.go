@@ -15,7 +15,7 @@ import (
 )
 
 func TestAllOpenAPIPathsAreMounted(t *testing.T) {
-	g := startTest(t, http.NotFoundHandler(), "")
+	g := startTest(t, http.NotFoundHandler())
 	spec, err := larkgateway.Specifications.ReadFile("openapi.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +46,7 @@ func TestAllOpenAPIPathsAreMounted(t *testing.T) {
 }
 
 func TestFrontendAndSpecServed(t *testing.T) {
-	g := startTest(t, http.NotFoundHandler(), "")
+	g := startTest(t, http.NotFoundHandler())
 	dir := t.TempDir()
 	g.config.WebDir = dir
 	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<h1>lark-gateway</h1>"), 0600); err != nil {
@@ -55,18 +55,20 @@ func TestFrontendAndSpecServed(t *testing.T) {
 	for path, want := range map[string]int{
 		"/":              307,
 		"/lark-gateway/": 200,
-		"/lark-gateway/apps/cli_0123456789abcdef/events": 200,
-		"/lark-gateway/admin/websockets":                 200,
-		"/lark-gateway/admin/users":                      200,
-		"/lark-gateway/config.json":                      200,
-		"/lark-gateway/spec/openapi.yaml":                200,
-		"/lark-gateway/spec/openapi.admin.yaml":          200,
-		"/lark-gateway/spec/openapi.user.yaml":           200,
-		"/lark-gateway/spec/other.yaml":                  404,
-		"/lark-gateway/asset.js":                         404,
-		"/lark-gateway/v1/unknown":                       404,
-		"/healthz":                                       200,
-		"/readyz":                                        200,
+		"/lark-gateway/apps/cli_0123456789abcdef/events":                                                  200,
+		"/lark-gateway/apps/cli_0123456789abcdef/consumers/63f7a076-c720-4735-a824-07dedc3b7c8f/events":   200,
+		"/lark-gateway/apps/cli_0123456789abcdef/consumers/63f7a076-c720-4735-a824-07dedc3b7c8f/requests": 200,
+		"/lark-gateway/admin/websockets":                                                                  200,
+		"/lark-gateway/admin/users":                                                                       200,
+		"/lark-gateway/config.json":                                                                       200,
+		"/lark-gateway/spec/openapi.yaml":                                                                 200,
+		"/lark-gateway/spec/openapi.admin.yaml":                                                           200,
+		"/lark-gateway/spec/openapi.user.yaml":                                                            200,
+		"/lark-gateway/spec/other.yaml":                                                                   404,
+		"/lark-gateway/asset.js":                                                                          404,
+		"/lark-gateway/v1/unknown":                                                                        404,
+		"/healthz":                                                                                        200,
+		"/readyz":                                                                                         200,
 	} {
 		recorder := httptest.NewRecorder()
 		request := httptest.NewRequest("GET", path, nil).WithContext(context.Background())

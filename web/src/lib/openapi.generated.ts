@@ -266,20 +266,20 @@ export interface paths {
         patch: operations["updateConsumerMember"];
         trace?: never;
     };
-    "/lark-gateway/v1/apps/{appId}/events": {
+    "/lark-gateway/v1/apps/{appId}/consumers/{consumerId}/events": {
         parameters: {
             query?: never;
             header?: never;
             path: {
                 appId: components["parameters"]["AppId"];
+                consumerId: components["parameters"]["ConsumerId"];
             };
             cookie?: never;
         };
         /**
-         * 查询 WebSocket 事件审计
-         * @description 返回该应用的记录，按记录时间和记录 ID 倒序排列。一条记录对应一个处理环节。
-         *     消费者成员只会收到其可访问消费者的记录；指定其他消费者返回 403。
-         *     用 delivery_id 查看同一次飞书投递的接收、分发和回包。
+         * 查询消费者的 WebSocket 事件审计
+         * @description 返回归属该消费者的记录，按记录时间和记录 ID 倒序排列。一条记录对应一个处理环节。
+         *     用 delivery_id 关联该消费者在同一次飞书投递中的分发、回包及回包副本记录。
          *     分发成功表示网关已向下游连接写出消息。上行回包有独立记录。
          *     审计范围为业务帧。
          */
@@ -292,24 +292,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/lark-gateway/v1/apps/{appId}/requests": {
+    "/lark-gateway/v1/apps/{appId}/consumers/{consumerId}/requests": {
         parameters: {
             query?: never;
             header?: never;
             path: {
                 appId: components["parameters"]["AppId"];
+                consumerId: components["parameters"]["ConsumerId"];
             };
             cookie?: never;
         };
         /**
-         * 查询 OpenAPI 代理请求审计
-         * @description 返回已确认归属该应用的请求，按请求开始时间和请求 ID 倒序排列。
-         *     消费者成员只会收到其可访问消费者的记录；指定其他消费者返回 403。
+         * 查询消费者的 OpenAPI 代理请求审计
+         * @description 返回已确认归属该消费者的请求，按请求开始时间和请求 ID 倒序排列。
          *     包括已归属的认证失败、授权拒绝、已转发请求及上游故障，可按 request_id 定位。
          *     app_id 和 consumer_id 来自网关核实的身份绑定。
          *     进行中的记录可以在请求结束后更新。重启后无法确认的调用标记为 unknown。
          */
         get: operations["listOpenApiAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lark-gateway/v1/apps/{appId}/consumers/{consumerId}/events/detail": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                appId: components["parameters"]["AppId"];
+                consumerId: components["parameters"]["ConsumerId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 获取消费者的事件审计详情
+         * @description 查询至少包含飞书 ID 或网关 id。记录不存在或归属其他消费者时返回 404。
+         */
+        get: operations["getEventAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lark-gateway/v1/apps/{appId}/consumers/{consumerId}/requests/detail": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                appId: components["parameters"]["AppId"];
+                consumerId: components["parameters"]["ConsumerId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * 获取消费者的 OpenAPI 请求审计详情
+         * @description 查询至少包含飞书 ID 或网关 id。记录不存在或归属其他消费者时返回 404。
+         */
+        get: operations["getOpenApiAudit"];
         put?: never;
         post?: never;
         delete?: never;
@@ -663,6 +709,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/lark-gateway/v1/admin/events/detail": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 全局管理员获取事件审计详情 */
+        get: operations["adminGetEventAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lark-gateway/v1/admin/requests/detail": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 全局管理员获取 OpenAPI 请求审计详情 */
+        get: operations["adminGetOpenApiAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -751,12 +831,13 @@ export interface components {
          * @enum {string}
          */
         EventAuditResult: "received" | "written" | "accepted" | "skipped" | "rejected" | "timeout" | "failed";
+        /**
+         * Format: uuid
+         * @description 网关生成的审计记录主键。
+         */
+        AuditId: string;
         EventAuditRecord: {
-            /**
-             * Format: uuid
-             * @description 网关生成的事件审计记录主键。
-             */
-            audit_id: string;
+            id: components["schemas"]["AuditId"];
             /** Format: date-time */
             occurred_at: string;
             app_id: components["schemas"]["AppId"];
@@ -785,9 +866,8 @@ export interface components {
         /** @enum {string} */
         OpenApiAuthorization: "unauthenticated" | "denied" | "allowed";
         /**
-         * Format: uuid
-         * @description 网关生成的请求 ID，同时作为 OpenAPI 请求审计的主键。
-         * @example d10c5ff9-bd7e-4f42-bf88-d4abe6a0e365
+         * @description 飞书响应头分配的请求标识。按原值保存，未收到时省略。
+         * @example 20261219080500A9CC34E6B147D8F6E523
          */
         RequestId: string;
         /**
@@ -801,7 +881,8 @@ export interface components {
          */
         UserAgent: string | null;
         OpenApiAuditRecord: {
-            request_id: components["schemas"]["RequestId"];
+            id: components["schemas"]["AuditId"];
+            request_id?: components["schemas"]["RequestId"];
             /** Format: date-time */
             started_at: string;
             app_id: components["schemas"]["AppId"];
@@ -824,8 +905,6 @@ export interface components {
             http_status?: number;
             /** @description 飞书返回的 HTTP 状态。未收到上游响应时省略。 */
             upstream_http_status?: number;
-            /** @description 由飞书响应头提供的请求 ID。 */
-            upstream_request_id?: string;
             /** @description 从网关接收请求到该次请求结束的耗时。 */
             duration_ms?: number;
             /** @description 由网关生成的原因码，例如 route_denied、scope_denied 或 upstream_timeout。 */
@@ -1057,7 +1136,11 @@ export interface components {
                 /** @example invalid_request */
                 code: string;
                 message: string;
-                request_id: components["schemas"]["RequestId"];
+                /**
+                 * Format: uuid
+                 * @description 网关分配的调用标识。
+                 */
+                id: string;
             };
         };
     };
@@ -1163,6 +1246,24 @@ export interface components {
             };
         };
         /** @description 事件审计记录 */
+        EventAuditDetails: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["EventAuditRecord"];
+            };
+        };
+        /** @description OpenAPI 请求审计记录 */
+        OpenApiAuditDetails: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["OpenApiAuditRecord"];
+            };
+        };
+        /** @description 事件审计记录 */
         EventAuditList: {
             headers: {
                 [name: string]: unknown;
@@ -1175,7 +1276,7 @@ export interface components {
                  *       "total": 1,
                  *       "data": [
                  *         {
-                 *           "audit_id": "b6ca6c27-bc6b-4ae9-92fa-aab7844111b3",
+                 *           "id": "b6ca6c27-bc6b-4ae9-92fa-aab7844111b3",
                  *           "occurred_at": "2026-12-19T08:05:00.020Z",
                  *           "app_id": "cli_0123456789abcdef",
                  *           "consumer_id": "63f7a076-c720-4735-a824-07dedc3b7c8f",
@@ -1212,7 +1313,8 @@ export interface components {
                  *       "total": 1,
                  *       "data": [
                  *         {
-                 *           "request_id": "d10c5ff9-bd7e-4f42-bf88-d4abe6a0e365",
+                 *           "id": "d10c5ff9-bd7e-4f42-bf88-d4abe6a0e365",
+                 *           "request_id": "20261219080500A9CC34E6B147D8F6E523",
                  *           "started_at": "2026-12-19T08:05:00.100Z",
                  *           "app_id": "cli_0123456789abcdef",
                  *           "consumer_id": "63f7a076-c720-4735-a824-07dedc3b7c8f",
@@ -1224,7 +1326,6 @@ export interface components {
                  *           "status": "completed",
                  *           "http_status": 200,
                  *           "upstream_http_status": 200,
-                 *           "upstream_request_id": "feishu_trace_003",
                  *           "duration_ms": 46
                  *         }
                  *       ]
@@ -1338,6 +1439,15 @@ export interface components {
                 "application/json": components["schemas"]["GatewayError"];
             };
         };
+        /** @description 飞书 ID 匹配到多条记录，需附带内部 id */
+        AmbiguousAuditId: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["GatewayError"];
+            };
+        };
         /** @description 标识已存在，或此应用已有允许上行的消费者 */
         GatewayConflict: {
             headers: {
@@ -1349,7 +1459,7 @@ export interface components {
                  *       "error": {
                  *         "code": "uplink_consumer_conflict",
                  *         "message": "此应用已有消费者设置 allow_websocket_response=true",
-                 *         "request_id": "bf00e17c-2c96-4c8b-96c7-00878163f220"
+                 *         "id": "bf00e17c-2c96-4c8b-96c7-00878163f220"
                  *       }
                  *     }
                  */
@@ -1367,7 +1477,7 @@ export interface components {
                  *       "error": {
                  *         "code": "app_has_undeleted_consumers",
                  *         "message": "请先软删除该应用下的全部消费者",
-                 *         "request_id": "bf00e17c-2c96-4c8b-96c7-00878163f220"
+                 *         "id": "bf00e17c-2c96-4c8b-96c7-00878163f220"
                  *       }
                  *     }
                  */
@@ -1394,7 +1504,7 @@ export interface components {
                  *       "error": {
                  *         "code": "member_already_exists",
                  *         "message": "此用户已是消费者成员",
-                 *         "request_id": "bf00e17c-2c96-4c8b-96c7-00878163f220"
+                 *         "id": "bf00e17c-2c96-4c8b-96c7-00878163f220"
                  *       }
                  *     }
                  */
@@ -1422,6 +1532,11 @@ export interface components {
         };
     };
     parameters: {
+        AuditRecordId: components["schemas"]["AuditId"];
+        /** @description 精确匹配飞书事件 ID。 */
+        FeishuEventId: string;
+        /** @description 精确匹配飞书请求 ID。 */
+        FeishuRequestId: components["schemas"]["RequestId"];
         AppId: components["schemas"]["AppId"];
         ConsumerId: components["schemas"]["ConsumerId"];
         UserId: components["schemas"]["UserId"];
@@ -1836,8 +1951,6 @@ export interface operations {
     listEventAudit: {
         parameters: {
             query?: {
-                /** @description 精确匹配消费者 UUID。 */
-                consumer_id?: components["parameters"]["AuditConsumerId"];
                 /** @description 筛选开始时间，含该时刻 */
                 from?: components["parameters"]["AuditFrom"];
                 /** @description 筛选结束时间，截止到该时刻之前 */
@@ -1848,6 +1961,8 @@ export interface operations {
                  */
                 page?: components["parameters"]["Page"];
                 page_size?: components["parameters"]["PageSize"];
+                /** @description 精确匹配飞书事件 ID。 */
+                event_id?: components["parameters"]["FeishuEventId"];
                 /** @description 飞书事件或回调类型 */
                 event_type?: components["schemas"]["EventType"];
                 /** @description 网关为一次飞书投递分配的关联 ID */
@@ -1858,6 +1973,7 @@ export interface operations {
             header?: never;
             path: {
                 appId: components["parameters"]["AppId"];
+                consumerId: components["parameters"]["ConsumerId"];
             };
             cookie?: never;
         };
@@ -1874,8 +1990,6 @@ export interface operations {
     listOpenApiAudit: {
         parameters: {
             query?: {
-                /** @description 精确匹配消费者 UUID。 */
-                consumer_id?: components["parameters"]["AuditConsumerId"];
                 /** @description 筛选开始时间，含该时刻 */
                 from?: components["parameters"]["AuditFrom"];
                 /** @description 筛选结束时间，截止到该时刻之前 */
@@ -1886,8 +2000,8 @@ export interface operations {
                  */
                 page?: components["parameters"]["Page"];
                 page_size?: components["parameters"]["PageSize"];
-                /** @description 网关生成的请求关联 ID */
-                request_id?: components["schemas"]["RequestId"];
+                /** @description 精确匹配飞书请求 ID。 */
+                request_id?: components["parameters"]["FeishuRequestId"];
                 /** @description HTTP 方法 */
                 method?: string;
                 /** @description 网关权限表的路由模板 */
@@ -1898,6 +2012,7 @@ export interface operations {
             header?: never;
             path: {
                 appId: components["parameters"]["AppId"];
+                consumerId: components["parameters"]["ConsumerId"];
             };
             cookie?: never;
         };
@@ -1908,6 +2023,56 @@ export interface operations {
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
             404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
+        };
+    };
+    getEventAudit: {
+        parameters: {
+            query?: {
+                /** @description 精确匹配飞书事件 ID。 */
+                event_id?: components["parameters"]["FeishuEventId"];
+                id?: components["parameters"]["AuditRecordId"];
+            };
+            header?: never;
+            path: {
+                appId: components["parameters"]["AppId"];
+                consumerId: components["parameters"]["ConsumerId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["EventAuditDetails"];
+            400: components["responses"]["GatewayBadRequest"];
+            401: components["responses"]["GatewayUnauthenticated"];
+            403: components["responses"]["GatewayForbidden"];
+            404: components["responses"]["GatewayNotFound"];
+            409: components["responses"]["AmbiguousAuditId"];
+            503: components["responses"]["GatewayUnavailable"];
+        };
+    };
+    getOpenApiAudit: {
+        parameters: {
+            query?: {
+                /** @description 精确匹配飞书请求 ID。 */
+                request_id?: components["parameters"]["FeishuRequestId"];
+                id?: components["parameters"]["AuditRecordId"];
+            };
+            header?: never;
+            path: {
+                appId: components["parameters"]["AppId"];
+                consumerId: components["parameters"]["ConsumerId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["OpenApiAuditDetails"];
+            400: components["responses"]["GatewayBadRequest"];
+            401: components["responses"]["GatewayUnauthenticated"];
+            403: components["responses"]["GatewayForbidden"];
+            404: components["responses"]["GatewayNotFound"];
+            409: components["responses"]["AmbiguousAuditId"];
             503: components["responses"]["GatewayUnavailable"];
         };
     };
@@ -2548,6 +2713,8 @@ export interface operations {
                  */
                 page?: components["parameters"]["Page"];
                 page_size?: components["parameters"]["PageSize"];
+                /** @description 精确匹配飞书事件 ID。 */
+                event_id?: components["parameters"]["FeishuEventId"];
                 /** @description 飞书事件或回调类型 */
                 event_type?: components["schemas"]["EventType"];
                 /** @description 网关为一次飞书投递分配的关联 ID */
@@ -2585,8 +2752,8 @@ export interface operations {
                  */
                 page?: components["parameters"]["Page"];
                 page_size?: components["parameters"]["PageSize"];
-                /** @description 网关生成的请求关联 ID */
-                request_id?: components["schemas"]["RequestId"];
+                /** @description 精确匹配飞书请求 ID。 */
+                request_id?: components["parameters"]["FeishuRequestId"];
                 /** @description HTTP 方法 */
                 method?: string;
                 /** @description 网关权限表的路由模板 */
@@ -2604,6 +2771,50 @@ export interface operations {
             400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];
+            503: components["responses"]["GatewayUnavailable"];
+        };
+    };
+    adminGetEventAudit: {
+        parameters: {
+            query?: {
+                /** @description 精确匹配飞书事件 ID。 */
+                event_id?: components["parameters"]["FeishuEventId"];
+                id?: components["parameters"]["AuditRecordId"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["EventAuditDetails"];
+            400: components["responses"]["GatewayBadRequest"];
+            401: components["responses"]["GatewayUnauthenticated"];
+            403: components["responses"]["GatewayForbidden"];
+            404: components["responses"]["GatewayNotFound"];
+            409: components["responses"]["AmbiguousAuditId"];
+            503: components["responses"]["GatewayUnavailable"];
+        };
+    };
+    adminGetOpenApiAudit: {
+        parameters: {
+            query?: {
+                /** @description 精确匹配飞书请求 ID。 */
+                request_id?: components["parameters"]["FeishuRequestId"];
+                id?: components["parameters"]["AuditRecordId"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["OpenApiAuditDetails"];
+            400: components["responses"]["GatewayBadRequest"];
+            401: components["responses"]["GatewayUnauthenticated"];
+            403: components["responses"]["GatewayForbidden"];
+            404: components["responses"]["GatewayNotFound"];
+            409: components["responses"]["AmbiguousAuditId"];
             503: components["responses"]["GatewayUnavailable"];
         };
     };
@@ -2625,8 +2836,10 @@ export const operationsById = {
   addConsumerMember: ["post", "/lark-gateway/v1/apps/{appId}/consumers/{consumerId}/members"],
   updateConsumerMember: ["patch", "/lark-gateway/v1/apps/{appId}/consumers/{consumerId}/members/{userId}"],
   deleteConsumerMember: ["delete", "/lark-gateway/v1/apps/{appId}/consumers/{consumerId}/members/{userId}"],
-  listEventAudit: ["get", "/lark-gateway/v1/apps/{appId}/events"],
-  listOpenApiAudit: ["get", "/lark-gateway/v1/apps/{appId}/requests"],
+  listEventAudit: ["get", "/lark-gateway/v1/apps/{appId}/consumers/{consumerId}/events"],
+  listOpenApiAudit: ["get", "/lark-gateway/v1/apps/{appId}/consumers/{consumerId}/requests"],
+  getEventAudit: ["get", "/lark-gateway/v1/apps/{appId}/consumers/{consumerId}/events/detail"],
+  getOpenApiAudit: ["get", "/lark-gateway/v1/apps/{appId}/consumers/{consumerId}/requests/detail"],
   adminListUsers: ["get", "/lark-gateway/v1/admin/users"],
   adminGetUser: ["get", "/lark-gateway/v1/admin/users/{userId}"],
   adminListApps: ["get", "/lark-gateway/v1/admin/apps"],
@@ -2648,4 +2861,6 @@ export const operationsById = {
   adminListConsumerWebSockets: ["get", "/lark-gateway/v1/admin/websockets"],
   adminListEventAudit: ["get", "/lark-gateway/v1/admin/events"],
   adminListOpenApiAudit: ["get", "/lark-gateway/v1/admin/requests"],
+  adminGetEventAudit: ["get", "/lark-gateway/v1/admin/events/detail"],
+  adminGetOpenApiAudit: ["get", "/lark-gateway/v1/admin/requests/detail"],
 } as const

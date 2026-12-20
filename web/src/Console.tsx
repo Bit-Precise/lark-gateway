@@ -12,7 +12,6 @@ import {
   Cable,
   ChevronLeft,
   ChevronRight,
-  ChevronsUpDown,
   CircleAlert,
   ClipboardList,
   Layers,
@@ -21,12 +20,15 @@ import {
   Plus,
   RefreshCw,
   ScrollText,
+  Server,
   Shield,
+  Sun,
   UserRound,
   Users,
   Workflow,
 } from "lucide-react"
-import { Link, useNavigate } from "react-router-dom"
+import { Link, Navigate, useLocation, useNavigate } from "react-router-dom"
+import { DateTimeFilter } from "@/components/date-time-filter"
 import { useTheme } from "@/components/theme-provider"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
@@ -51,9 +53,9 @@ import {
 } from "@/components/ui/dialog"
 import {
   DropdownMenu,
-  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
@@ -99,14 +101,12 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import type { operations } from "@/lib/openapi.generated"
 import {
   consolePath,
-  type AppSection,
+  matchConsoleRoute,
   type ConsoleRoute,
-  type ConsoleTab,
 } from "@/lib/console-routes"
 import {
   list,
@@ -203,6 +203,18 @@ function Person({ person }: { person: Profile }) {
   )
 }
 
+function AppIdentity({ app, compact }: { app: App; compact?: boolean }) {
+  return (
+    <>
+      <Avatar size={compact ? "sm" : "default"}>
+        <AvatarImage src={app.avatar_url} referrerPolicy="no-referrer" />
+        <AvatarFallback aria-hidden="true">飞</AvatarFallback>
+      </Avatar>
+      <span className="truncate">{app.app_name ?? app.app_id}</span>
+    </>
+  )
+}
+
 type Column<T> = { title: string; render: (item: T) => ReactNode }
 type Pagination = { page: number; page_size: number }
 type Filters = Record<string, string | undefined>
@@ -212,6 +224,16 @@ type SearchPage<T> = (
   filters: Filters,
   signal: AbortSignal
 ) => Promise<Page<T>>
+
+async function loadChoices<T>(load: LoadPage<T>, signal: AbortSignal) {
+  const choices: T[] = []
+  for (let page = 1; ; page++) {
+    signal.throwIfAborted()
+    const result = await load({ page, page_size: 100 }, signal)
+    choices.push(...result.data)
+    if (page * result.page_size >= result.total) return choices
+  }
+}
 
 function Collection<T>({
   load,
@@ -663,9 +685,13 @@ function MaintainerChoices({ load }: { load: SearchPage<User> }) {
                     src={person.picture}
                     referrerPolicy="no-referrer"
                   />
-                  <AvatarFallback>{nickname?.slice(0, 1) || "U"}</AvatarFallback>
+                  <AvatarFallback>
+                    {nickname?.slice(0, 1) || "U"}
+                  </AvatarFallback>
                 </Avatar>
-                <span className="wrap-anywhere">{nickname || "未设置昵称"}</span>
+                <span className="wrap-anywhere">
+                  {nickname || "未设置昵称"}
+                </span>
               </>
             ),
           }
@@ -1074,7 +1100,7 @@ function CreateConsumerPage({
               <Link
                 to={consolePath({
                   admin: true,
-                  tab: "apps",
+                  tab: "consumers",
                   appId: app.app_id,
                   consumerId: issued.consumerId,
                 })}
@@ -1175,16 +1201,19 @@ function SearchTable<T>({
   load,
   revision,
   fields,
+  dateRange = false,
   columns,
   rowKey,
 }: {
   load: SearchPage<T>
   revision: number
   fields: [string, string][]
+  dateRange?: boolean
   columns: Column<T>[]
   rowKey: (row: T) => string
 }) {
   const [filters, setFilters] = useState<Filters>({})
+  const [filterError, setFilterError] = useState("")
   const request = useCallback(
     (query: Pagination, signal: AbortSignal) => load(query, filters, signal),
     [load, filters]
@@ -1200,9 +1229,25 @@ function SearchTable<T>({
             const text = String(value).trim()
             if (text) next[key] = text
           })
+          if (
+            dateRange &&
+            next.from &&
+            next.to &&
+            Date.parse(next.from) >= Date.parse(next.to)
+          ) {
+            setFilterError("截止时间须晚于起始时间。")
+            return
+          }
+          setFilterError("")
           setFilters(next)
         }}
       >
+        {dateRange && (
+          <>
+            <DateTimeFilter name="from" label="起始时间" />
+            <DateTimeFilter name="to" label="截止时间" />
+          </>
+        )}
         {fields.map(([field, label]) => (
           <div className="w-44" key={field}>
             <TextField name={field} label={label} />
@@ -1212,6 +1257,7 @@ function SearchTable<T>({
           筛选
         </Button>
       </form>
+      {filterError && <ErrorAlert message={filterError} />}
       <Collection
         key={JSON.stringify(filters)}
         load={request}
@@ -1225,33 +1271,25 @@ function SearchTable<T>({
 
 function Audits({
   load,
-  events,
+  route,
   revision,
-  crossApp,
-  appID,
 }: {
   load: SearchPage<Audit>
-  events: boolean
+  route: ConsoleRoute
   revision: number
-  crossApp: boolean
-  appID?: string
 }) {
-  const type = events ? "event" : "request"
-  const fields: [string, string][] = [
-    ...(crossApp && !appID ? [["app_id", "应用 ID"] as const] : []),
-    ["consumer_id", "消费者 ID"],
-    ["from", "起始时间 (RFC3339)"],
-    ["to", "截止时间 (RFC3339)"],
-  ].map(([a, b]) => [a, b])
+  const events = route.tab === "events"
+  const fields: [string, string][] = []
   if (events)
     fields.push(
+      ["event_id", "飞书事件 ID"],
       ["event_type", "事件类型"],
       ["delivery_id", "投递 ID"],
       ["stage", "处理环节"]
     )
   else
     fields.push(
-      ["request_id", "请求 ID"],
+      ["request_id", "飞书请求 ID"],
       ["method", "HTTP 方法"],
       ["path_template", "路径模板"],
       ["authorization", "鉴权结果"]
@@ -1261,8 +1299,37 @@ function Audits({
       load={load}
       revision={revision}
       fields={fields}
-      rowKey={(row) => ("audit_id" in row ? row.audit_id : row.request_id)}
+      dateRange
+      rowKey={(row) => row.id}
       columns={[
+        {
+          title: events ? "飞书事件 ID" : "飞书请求 ID",
+          render: (row) => {
+            const feishuId =
+              "occurred_at" in row ? row.event_id : row.request_id
+            const query = new URLSearchParams()
+            if (feishuId)
+              query.set(events ? "event_id" : "request_id", feishuId)
+            query.set("id", row.id)
+            return (
+              <Button
+                size="sm"
+                variant="link"
+                className="px-0 font-mono text-xs"
+                asChild
+              >
+                <Link
+                  to={
+                    consolePath({ ...route, auditDetail: true }) + "?" + query
+                  }
+                  state={{ auditList: consolePath(route) }}
+                >
+                  {feishuId ?? "未返回"}
+                </Link>
+              </Button>
+            )
+          },
+        },
         {
           title: "时间",
           render: (row) =>
@@ -1292,51 +1359,395 @@ function Audits({
             </div>
           ),
         },
+      ]}
+    />
+  )
+}
+
+const auditFieldLabels: Record<string, string> = {
+  id: "ID",
+  request_id: "飞书请求 ID",
+  app_id: "飞书 App ID",
+  consumer_id: "消费者 ID",
+  occurred_at: "事件时间",
+  started_at: "请求时间",
+  event_type: "事件类型",
+  event_id: "飞书事件 ID",
+  delivery_id: "投递 ID",
+  transport_message_id: "传输消息 ID",
+  trace_id: "Trace ID",
+  stage: "处理环节",
+  result: "结果",
+  ack_source: "回包来源",
+  ack_code: "回包状态码",
+  client_ip: "客户端 IP",
+  user_agent: "User-Agent",
+  method: "HTTP 方法",
+  path_template: "路径模板",
+  authorization: "鉴权结果",
+  status: "状态",
+  http_status: "HTTP 状态码",
+  upstream_http_status: "上游 HTTP 状态码",
+  duration_ms: "耗时（毫秒）",
+  reason_code: "原因码",
+}
+
+function AuditDetails({
+  api,
+  route,
+  revision,
+}: {
+  api: API
+  route: ConsoleRoute
+  revision: number
+}) {
+  const { admin, tab, appId, consumerId } = route
+  const events = tab === "events"
+  const { state, search } = useLocation()
+  const params = new URLSearchParams(search)
+  const id = params.get("id") || undefined
+  const feishuId = params.get(events ? "event_id" : "request_id") || undefined
+  const previous =
+    typeof state?.auditList === "string"
+      ? matchConsoleRoute(state.auditList)
+      : undefined
+  const listPath =
+    previous?.admin === admin && previous.tab === tab && !previous.auditDetail
+      ? consolePath(previous)
+      : consolePath({ ...route, auditDetail: false })
+  const load = useCallback(
+    (signal: AbortSignal): Promise<Audit> => {
+      if (admin) {
+        return events
+          ? api("adminGetEventAudit", {
+              query: { id, event_id: feishuId },
+              signal,
+            })
+          : api("adminGetOpenApiAudit", {
+              query: { id, request_id: feishuId },
+              signal,
+            })
+      }
+      const path = { appId: appId!, consumerId: consumerId! }
+      return events
+        ? api("getEventAudit", {
+            path,
+            query: { id, event_id: feishuId },
+            signal,
+          })
+        : api("getOpenApiAudit", {
+            path,
+            query: { id, request_id: feishuId },
+            signal,
+          })
+    },
+    [api, admin, appId, consumerId, id, feishuId, events]
+  )
+  const result = useData(load, revision)
+  return (
+    <>
+      <Button variant="ghost" size="sm" asChild>
+        <Link to={listPath}>
+          <ArrowLeft /> {events ? "事件日志" : "请求日志"}
+        </Link>
+      </Button>
+      <h1 className="text-xl font-semibold">
+        {events ? "事件日志详情" : "请求日志详情"}
+      </h1>
+      {!result && <Skeleton className="h-24 w-full" />}
+      {result?.error && <ErrorAlert message={result.error} />}
+      {result?.value && (
+        <Card>
+          <CardContent>
+            <dl className="grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-3">
+              {Object.entries(result.value).map(([field, value]) => (
+                <div key={field}>
+                  <dt className="text-muted-foreground">
+                    {auditFieldLabels[field] ?? field}
+                  </dt>
+                  <dd className="wrap-anywhere">
+                    {field === "occurred_at" || field === "started_at"
+                      ? date(value)
+                      : String(value ?? "—")}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </CardContent>
+        </Card>
+      )}
+    </>
+  )
+}
+
+function ResourceSection({
+  route,
+  revision,
+  loadApps,
+  loadConsumers,
+  loadAudit,
+}: {
+  route: ConsoleRoute
+  revision: number
+  loadApps: LoadPage<App>
+  loadConsumers: LoadPage<Consumer>
+  loadAudit: SearchPage<Audit>
+}) {
+  const { admin, tab, appId, consumerId } = route
+  const navigate = useNavigate()
+  const isAudit = tab === "events" || tab === "requests"
+  const globalAudit = admin && isAudit
+  const title =
+    tab === "events" ? "事件日志" : tab === "requests" ? "请求日志" : "消费者"
+  const loadAppChoices = useCallback(
+    (signal: AbortSignal) => loadChoices(loadApps, signal),
+    [loadApps]
+  )
+  const loadConsumerChoices = useCallback(
+    (signal: AbortSignal) => loadChoices(loadConsumers, signal),
+    [loadConsumers]
+  )
+  const apps = useData(loadAppChoices, revision)
+  const appList = apps?.value
+  const selectedApp = appList?.find((app) => app.app_id === appId)
+  const consumers = useData(
+    isAudit && selectedApp ? loadConsumerChoices : undefined,
+    revision
+  )
+  const consumerList = consumers?.value
+  const selectedConsumer = consumerList?.find(
+    (consumer) => consumer.consumer_id === consumerId
+  )
+
+  if (!globalAudit && !appId && appList?.[0]) {
+    return (
+      <Navigate
+        replace
+        to={consolePath({ ...route, appId: appList[0].app_id })}
+      />
+    )
+  }
+  if (!admin && selectedApp && isAudit && !consumerId && consumerList?.[0]) {
+    return (
+      <Navigate
+        replace
+        to={consolePath({ ...route, consumerId: consumerList[0].consumer_id })}
+      />
+    )
+  }
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-xl font-semibold">{title}</h1>
+        {admin && !isAudit && (
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" asChild>
+              <Link to={consolePath({ admin, tab: "websockets" })}>
+                <Workflow /> WebSocket 连接
+              </Link>
+            </Button>
+            {selectedApp && (
+              <Button asChild>
+                <Link to={consolePath({ ...route, createConsumer: true })}>
+                  <Plus /> 创建消费者
+                </Link>
+              </Button>
+            )}
+          </div>
+        )}
+      </div>
+      <div className="flex flex-wrap gap-4">
+        <Field className="w-full gap-1.5 sm:w-64">
+          <FieldLabel htmlFor="console-app-filter">飞书应用</FieldLabel>
+          <Select
+            value={globalAudit ? (appId ?? "all") : (selectedApp?.app_id ?? "")}
+            disabled={!globalAudit && !appList?.length}
+            onValueChange={(value) =>
+              void navigate(
+                consolePath({
+                  ...route,
+                  appId: value === "all" ? undefined : value,
+                  consumerId: undefined,
+                })
+              )
+            }
+          >
+            <SelectTrigger id="console-app-filter" className="w-full min-w-0">
+              <SelectValue placeholder={apps ? "选择应用" : "加载应用…"} />
+            </SelectTrigger>
+            <SelectContent position="popper" align="start">
+              {globalAudit && <SelectItem value="all">全部应用</SelectItem>}
+              {globalAudit && appId && !selectedApp && (
+                <SelectItem value={appId}>{appId}</SelectItem>
+              )}
+              {appList?.map((app) => (
+                <SelectItem
+                  value={app.app_id}
+                  textValue={app.app_name ?? app.app_id}
+                  key={app.app_id}
+                >
+                  <AppIdentity app={app} compact />
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
+        {isAudit && (
+          <Field className="w-full gap-1.5 sm:w-64">
+            <FieldLabel htmlFor="console-consumer-filter">消费者</FieldLabel>
+            <Select
+              value={
+                globalAudit
+                  ? (consumerId ?? "all")
+                  : (selectedConsumer?.consumer_id ?? "")
+              }
+              disabled={globalAudit ? !appId : !consumerList?.length}
+              onValueChange={(value) =>
+                void navigate(
+                  consolePath({
+                    ...route,
+                    consumerId: value === "all" ? undefined : value,
+                  })
+                )
+              }
+            >
+              <SelectTrigger
+                id="console-consumer-filter"
+                className="w-full min-w-0"
+              >
+                <SelectValue placeholder="选择消费者" />
+              </SelectTrigger>
+              <SelectContent position="popper" align="start">
+                {globalAudit && <SelectItem value="all">全部消费者</SelectItem>}
+                {globalAudit && consumerId && !selectedConsumer && (
+                  <SelectItem value={consumerId}>{consumerId}</SelectItem>
+                )}
+                {consumerList?.map((consumer) => (
+                  <SelectItem
+                    value={consumer.consumer_id}
+                    key={consumer.consumer_id}
+                  >
+                    {consumer.consumer_name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
+        )}
+      </div>
+      {(apps?.error || consumers?.error) && (
+        <ErrorAlert message={apps?.error ?? consumers?.error ?? ""} />
+      )}
+      {(!apps || (isAudit && selectedApp && !consumers)) && (
+        <Skeleton className="h-24 w-full" />
+      )}
+      {!globalAudit && appList?.length === 0 && (
+        <p className="text-sm text-muted-foreground">暂无可访问的飞书应用。</p>
+      )}
+      {!globalAudit && appId && appList && !selectedApp && (
+        <ErrorAlert message="无法访问此应用，请选择其他应用。" />
+      )}
+      {selectedApp && !isAudit && (
+        <ConsumerCollection
+          route={route}
+          load={loadConsumers}
+          revision={revision}
+        />
+      )}
+      {!admin && isAudit && selectedApp && consumerList?.length === 0 && (
+        <p className="text-sm text-muted-foreground">
+          此应用暂无可访问的消费者。
+        </p>
+      )}
+      {!admin &&
+        isAudit &&
+        selectedApp &&
+        consumerId &&
+        consumerList &&
+        !selectedConsumer && (
+          <ErrorAlert message="无法访问此消费者，请选择其他消费者。" />
+        )}
+      {isAudit && (globalAudit || (selectedApp && selectedConsumer)) && (
+        <Audits load={loadAudit} route={route} revision={revision} />
+      )}
+    </>
+  )
+}
+
+function ConsumerCollection({
+  route,
+  load,
+  revision,
+}: {
+  route: ConsoleRoute
+  load: LoadPage<Consumer>
+  revision: number
+}) {
+  return (
+    <Collection<Consumer>
+      load={load}
+      revision={revision}
+      rowKey={(consumer) => consumer.consumer_id}
+      columns={[
         {
-          title: "详情",
-          render: (row) => (
-            <details>
-              <summary className="cursor-pointer text-sm underline underline-offset-4">
-                查看
-              </summary>
-              <pre className="max-w-96 overflow-auto text-xs whitespace-pre-wrap">
-                {JSON.stringify({ type, ...row }, null, 2)}
-              </pre>
-            </details>
+          title: "消费者",
+          render: (consumer) => (
+            <Button variant="link" className="px-0" asChild>
+              <Link
+                to={consolePath({ ...route, consumerId: consumer.consumer_id })}
+              >
+                {consumer.consumer_name}
+              </Link>
+            </Button>
           ),
+        },
+        {
+          title: "状态",
+          render: (consumer) => <Status value={consumer.status} />,
+        },
+        {
+          title: "WebSocket 回包",
+          render: (consumer) =>
+            consumer.allow_websocket_response ? "允许" : "关闭",
+        },
+        {
+          title: "消费者 UUID",
+          render: (consumer) => <code>{consumer.consumer_id}</code>,
         },
       ]}
     />
   )
 }
 
-const sections = [
+const userSections = [
   { id: "apps", label: "飞书应用", icon: Layers },
-  { id: "websockets", label: "连接", icon: Workflow },
-  { id: "events", label: "事件审计", icon: ScrollText },
-  { id: "requests", label: "请求审计", icon: ClipboardList },
+  { id: "consumers", label: "消费者", icon: Server },
+  { id: "events", label: "事件日志", icon: ScrollText },
+  { id: "requests", label: "请求日志", icon: ClipboardList },
+] as const
+
+const adminSections = [
+  ...userSections,
   { id: "users", label: "用户", icon: Users },
 ] as const
 
 function ConsoleSidebar({
-  admin,
+  route,
   profile,
-  tab,
   onAdminModeChange,
   onLogout,
 }: {
-  admin: boolean
+  route: ConsoleRoute
   profile: User
-  tab: ConsoleTab
   onAdminModeChange: (admin: boolean) => void
   onLogout: () => void
 }) {
+  const { admin, tab, appId, consumerId } = route
   const { setOpenMobile } = useSidebar()
-  const { theme, setTheme } = useTheme()
-  const dark =
-    theme === "dark" ||
-    (theme === "system" &&
-      window.matchMedia("(prefers-color-scheme: dark)").matches)
+  const { resolvedTheme, setTheme } = useTheme()
+  const dark = resolvedTheme === "dark"
+  const keepAuditFilters = !admin || tab === "events" || tab === "requests"
   return (
     <Sidebar>
       <SidebarHeader>
@@ -1349,21 +1760,35 @@ function ConsoleSidebar({
           <SidebarGroupContent>
             <nav aria-label={admin ? "全局管理" : "普通用户"}>
               <SidebarMenu>
-                {sections
-                  .filter(({ id }) => admin || id === "apps")
-                  .map(({ id, label, icon: Icon }) => (
-                    <SidebarMenuItem key={id}>
-                      <SidebarMenuButton asChild isActive={tab === id}>
-                        <Link
-                          to={consolePath({ admin, tab: id })}
-                          aria-current={tab === id ? "page" : undefined}
-                          onClick={() => setOpenMobile(false)}
-                        >
-                          <Icon /> <span>{label}</span>
-                        </Link>
-                      </SidebarMenuButton>
-                    </SidebarMenuItem>
-                  ))}
+                {(admin ? adminSections : userSections).map(
+                  ({ id, label, icon: Icon }) => {
+                    const active =
+                      tab === id || (tab === "websockets" && id === "consumers")
+                    const auditLink =
+                      keepAuditFilters && (id === "events" || id === "requests")
+                    return (
+                      <SidebarMenuItem key={id}>
+                        <SidebarMenuButton asChild isActive={active}>
+                          <Link
+                            to={consolePath({
+                              admin,
+                              tab: id,
+                              appId:
+                                id === "consumers" || auditLink
+                                  ? appId
+                                  : undefined,
+                              consumerId: auditLink ? consumerId : undefined,
+                            })}
+                            aria-current={active ? "page" : undefined}
+                            onClick={() => setOpenMobile(false)}
+                          >
+                            <Icon /> <span>{label}</span>
+                          </Link>
+                        </SidebarMenuButton>
+                      </SidebarMenuItem>
+                    )
+                  }
+                )}
               </SidebarMenu>
             </nav>
           </SidebarGroupContent>
@@ -1388,15 +1813,9 @@ function ConsoleSidebar({
                       {(profile.nickname ?? profile.email ?? "U").slice(0, 1)}
                     </AvatarFallback>
                   </Avatar>
-                  <div className="min-w-0 flex-1 text-sm">
-                    <p className="font-medium break-words">
-                      {profile.nickname ?? "未设置昵称"}
-                    </p>
-                    <p className="text-xs break-all text-muted-foreground">
-                      {profile.email ?? "未提供邮箱"}
-                    </p>
-                  </div>
-                  <ChevronsUpDown className="ml-auto" />
+                  <span className="min-w-0 flex-1 truncate text-sm font-medium">
+                    {profile.nickname ?? "未设置昵称"}
+                  </span>
                 </SidebarMenuButton>
               </DropdownMenuTrigger>
               <DropdownMenuContent
@@ -1404,20 +1823,22 @@ function ConsoleSidebar({
                 side="top"
                 className="w-(--radix-dropdown-menu-trigger-width)"
               >
+                <DropdownMenuLabel className="break-all text-muted-foreground">
+                  {profile.email ?? "未提供邮箱"}
+                </DropdownMenuLabel>
+                <DropdownMenuSeparator />
                 {profile.is_global_admin && (
                   <DropdownMenuItem onSelect={() => onAdminModeChange(!admin)}>
                     {admin ? <UserRound /> : <Shield />}
-                    {admin ? "切换到普通用户模式" : "进入管理员模式"}
+                    {admin ? "退出管理员模式" : "进入管理员模式"}
                   </DropdownMenuItem>
                 )}
-                <DropdownMenuCheckboxItem
-                  checked={dark}
-                  onCheckedChange={(checked) =>
-                    setTheme(checked ? "dark" : "light")
-                  }
+                <DropdownMenuItem
+                  onSelect={() => setTheme(dark ? "light" : "dark")}
                 >
-                  <Moon className="mr-2 size-4" /> 深色模式
-                </DropdownMenuCheckboxItem>
+                  {dark ? <Sun /> : <Moon />}
+                  {dark ? "浅色模式" : "深色模式"}
+                </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem onSelect={onLogout}>
                   <LogOut /> 退出登录
@@ -1444,17 +1865,15 @@ export default function Console({
   onAdminModeChange: (admin: boolean) => void
   onLogout: () => void
 }) {
-  const {
-    admin,
-    tab,
-    appId,
-    consumerId,
-    createConsumer,
-    section = "consumers",
-  } = route
+  const { admin, tab, appId, consumerId, auditDetail, createConsumer } = route
   const navigate = useNavigate()
-  const appsPath = consolePath({ admin, tab: "apps" })
-  const appPath = consolePath({ admin, tab: "apps", appId })
+  const resourceSection =
+    !auditDetail &&
+    (tab === "events" ||
+      tab === "requests" ||
+      (tab === "consumers" && !consumerId && !createConsumer))
+  const consumerDetailPage = tab === "consumers" && !!consumerId
+  const appPath = consolePath({ admin, tab: "consumers", appId })
   const [revision, setRevision] = useState(0)
   const [editor, setEditor] = useState<Editor>()
   const refresh = () => setRevision((value) => value + 1)
@@ -1490,14 +1909,14 @@ export default function Console({
     },
     [api, admin, appId, consumerId]
   )
-  const appDetail = useData(appId ? loadApp : undefined, revision)
+  const appDetail = useData(createConsumer ? loadApp : undefined, revision)
   const consumerDetail = useData(
-    consumerId ? loadConsumer : undefined,
+    consumerDetailPage ? loadConsumer : undefined,
     revision
   )
   const currentApp = appDetail?.value
   const currentConsumer = consumerDetail?.value
-  const socket = useData(consumerId ? loadSocket : undefined, revision)
+  const socket = useData(consumerDetailPage ? loadSocket : undefined, revision)
 
   const loadApps = useCallback<LoadPage<App>>(
     (query, signal) =>
@@ -1552,7 +1971,7 @@ export default function Console({
   )
   const loadEvents = useCallback<SearchPage<Audit>>(
     (query, filters, signal) => {
-      const { stage, event_type, delivery_id, consumer_id, from, to } = filters
+      const { stage, event_type, event_id, delivery_id, from, to } = filters
       if (
         stage !== undefined &&
         stage !== "received" &&
@@ -1567,35 +1986,28 @@ export default function Console({
         ...query,
         stage,
         event_type,
+        event_id,
         delivery_id,
-        consumer_id,
         from,
         to,
       }
       return admin
         ? api("adminListEventAudit", {
-            query: { ...params, app_id: appId ?? filters.app_id },
+            query: { ...params, app_id: appId, consumer_id: consumerId },
             signal,
           })
         : api("listEventAudit", {
-            path: { appId: appId! },
+            path: { appId: appId!, consumerId: consumerId! },
             query: params,
             signal,
           })
     },
-    [api, admin, appId]
+    [api, admin, appId, consumerId]
   )
   const loadRequests = useCallback<SearchPage<Audit>>(
     (query, filters, signal) => {
-      const {
-        authorization,
-        request_id,
-        method,
-        path_template,
-        consumer_id,
-        from,
-        to,
-      } = filters
+      const { authorization, request_id, method, path_template, from, to } =
+        filters
       if (
         authorization !== undefined &&
         authorization !== "unauthenticated" &&
@@ -1610,22 +2022,21 @@ export default function Console({
         request_id,
         method,
         path_template,
-        consumer_id,
         from,
         to,
       }
       return admin
         ? api("adminListOpenApiAudit", {
-            query: { ...params, app_id: appId ?? filters.app_id },
+            query: { ...params, app_id: appId, consumer_id: consumerId },
             signal,
           })
         : api("listOpenApiAudit", {
-            path: { appId: appId! },
+            path: { appId: appId!, consumerId: consumerId! },
             query: params,
             signal,
           })
     },
-    [api, admin, appId]
+    [api, admin, appId, consumerId]
   )
   const [membership, setMembership] = useState<{
     path: string
@@ -1633,7 +2044,7 @@ export default function Console({
     role?: Member["role"]
   }>()
   useEffect(() => {
-    if (!consumerId || admin) return
+    if (!consumerId || admin || !consumerDetailPage) return
     const controller = new AbortController()
     const id = consumerId
     async function ownRole() {
@@ -1656,7 +2067,14 @@ export default function Console({
       /* The members table reports request errors. */
     })
     return () => controller.abort()
-  }, [admin, consumerId, loadMembers, profile.user_id, revision])
+  }, [
+    admin,
+    consumerId,
+    loadMembers,
+    profile.user_id,
+    revision,
+    consumerDetailPage,
+  ])
   const canManageMembers =
     admin ||
     (membership?.path === consumerId &&
@@ -1777,9 +2195,8 @@ export default function Console({
   return (
     <>
       <ConsoleSidebar
-        admin={admin}
+        route={route}
         profile={profile}
-        tab={tab}
         onAdminModeChange={onAdminModeChange}
         onLogout={onLogout}
       />
@@ -1806,8 +2223,21 @@ export default function Console({
               message={(consumerId ? consumerDetail : appDetail)?.error ?? ""}
             />
           )}
-          {appId && !(consumerId ? consumerDetail : appDetail) && (
-            <Skeleton className="h-12 w-full" />
+          {(createConsumer || consumerDetailPage) &&
+            !(consumerId ? consumerDetail : appDetail) && (
+              <Skeleton className="h-12 w-full" />
+            )}
+          {resourceSection && (
+            <ResourceSection
+              route={route}
+              revision={revision}
+              loadApps={loadApps}
+              loadConsumers={loadConsumers}
+              loadAudit={tab === "events" ? loadEvents : loadRequests}
+            />
+          )}
+          {auditDetail && (
+            <AuditDetails api={api} route={route} revision={revision} />
           )}
           {tab === "apps" && !appId && (
             <>
@@ -1831,18 +2261,11 @@ export default function Console({
                         <Link
                           to={consolePath({
                             admin,
-                            tab: "apps",
+                            tab: "consumers",
                             appId: a.app_id,
                           })}
                         >
-                          <Avatar>
-                            <AvatarImage
-                              src={a.avatar_url}
-                              referrerPolicy="no-referrer"
-                            />
-                              <AvatarFallback aria-hidden="true">飞</AvatarFallback>
-                          </Avatar>
-                          {a.app_name ?? a.app_id}
+                          <AppIdentity app={a} />
                         </Link>
                       </Button>
                     ),
@@ -1856,6 +2279,43 @@ export default function Console({
                     title: "上游连接",
                     render: (a) => <Status value={a.upstream_state} />,
                   },
+                  ...(admin
+                    ? [
+                        {
+                          title: "操作",
+                          render: (app: App) =>
+                            actions(
+                              <>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => appEditor(app)}
+                                >
+                                  修改应用
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() =>
+                                    confirm(
+                                      "软删除应用",
+                                      "应用下的消费者需要先软删除。",
+                                      async () => {
+                                        await api("deleteApp", {
+                                          path: { appId: app.app_id },
+                                        })
+                                        return undefined
+                                      }
+                                    )
+                                  }
+                                >
+                                  删除应用
+                                </Button>
+                              </>
+                            ),
+                        },
+                      ]
+                    : []),
                 ]}
               />
             </>
@@ -1882,154 +2342,6 @@ export default function Console({
               )}
             </>
           )}
-          {appId && !consumerId && !createConsumer && currentApp && (
-            <>
-              <Button variant="ghost" size="sm" asChild>
-                <Link to={appsPath}>
-                  <ArrowLeft /> 飞书应用
-                </Link>
-              </Button>
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h1 className="text-xl font-semibold">
-                    {currentApp.app_name ?? currentApp.app_id}
-                  </h1>
-                  <p className="text-sm text-muted-foreground">
-                    {currentApp.app_id}
-                  </p>
-                </div>
-                {actions(
-                  <>
-                    <Status value={currentApp.upstream_state} />
-                    {admin && (
-                      <>
-                        <Button
-                          variant="outline"
-                          onClick={() => appEditor(currentApp)}
-                        >
-                          修改应用
-                        </Button>
-                        <Button
-                          variant="destructive"
-                          onClick={() =>
-                            confirm(
-                              "软删除应用",
-                              "应用下的消费者需要先软删除。",
-                              async () => {
-                                await api("deleteApp", {
-                                  path: { appId: currentApp.app_id },
-                                })
-                                void navigate(appsPath, { replace: true })
-                                return undefined
-                              }
-                            )
-                          }
-                        >
-                          删除应用
-                        </Button>
-                      </>
-                    )}
-                  </>
-                )}
-              </div>
-              <Tabs
-                value={section}
-                onValueChange={(value) =>
-                  void navigate(
-                    consolePath({
-                      admin,
-                      tab,
-                      appId,
-                      section: value as AppSection,
-                    })
-                  )
-                }
-              >
-                <TabsList>
-                  <TabsTrigger value="consumers">消费者</TabsTrigger>
-                  <TabsTrigger value="events">事件审计</TabsTrigger>
-                  <TabsTrigger value="requests">请求审计</TabsTrigger>
-                </TabsList>
-              </Tabs>
-              {section === "consumers" && (
-                <>
-                  {admin && (
-                    <Button asChild>
-                      <Link
-                        to={consolePath({
-                          admin,
-                          tab,
-                          appId,
-                          createConsumer: true,
-                        })}
-                      >
-                        <Plus /> 创建消费者
-                      </Link>
-                    </Button>
-                  )}
-                  <Collection<Consumer>
-                    key={appId}
-                    load={loadConsumers}
-                    revision={revision}
-                    rowKey={(c) => c.consumer_id}
-                    columns={[
-                      {
-                        title: "消费者",
-                        render: (c) => (
-                          <Button variant="link" className="px-0" asChild>
-                            <Link
-                              to={consolePath({
-                                admin,
-                                tab,
-                                appId,
-                                consumerId: c.consumer_id,
-                              })}
-                            >
-                              {c.consumer_name}
-                            </Link>
-                          </Button>
-                        ),
-                      },
-                      {
-                        title: "状态",
-                        render: (c) => <Status value={c.status} />,
-                      },
-                      {
-                        title: "WebSocket 回包",
-                        render: (c) =>
-                          c.allow_websocket_response ? "允许" : "关闭",
-                      },
-                      {
-                        title: "消费者 UUID",
-                        render: (c) => <code>{c.consumer_id}</code>,
-                      },
-                    ]}
-                  />
-                </>
-              )}
-              {section === "events" && (
-                <Audits
-                  key={appId + "events"}
-                  load={loadEvents}
-                  events
-                  revision={revision}
-                  crossApp={admin}
-                  appID={appId}
-                />
-              )}
-              {section === "requests" && (
-                <Audits
-                  key={appId + "requests"}
-                  load={loadRequests}
-                  events={false}
-                  revision={revision}
-                  crossApp={admin}
-                  appID={appId}
-                />
-              )}
-            </>
-          )}
-
           {appId && consumerId && currentConsumer && (
             <>
               <Button variant="ghost" size="sm" asChild>
@@ -2243,24 +2555,6 @@ export default function Console({
                   render: (row) => date(row.connection?.last_ping_at),
                 },
               ]}
-            />
-          )}
-          {tab === "events" && admin && (
-            <Audits
-              key="admin-events"
-              load={loadEvents}
-              events
-              revision={revision}
-              crossApp
-            />
-          )}
-          {tab === "requests" && admin && (
-            <Audits
-              key="admin-requests"
-              load={loadRequests}
-              events={false}
-              revision={revision}
-              crossApp
             />
           )}
           {tab === "users" && admin && (

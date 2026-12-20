@@ -30,7 +30,7 @@ func TestGetConsumerOptions(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}), "")
+	}))
 	register(t, g, "disabled")
 	maintainer := call(t, g, "GET", api+"/me", "maintainer", "", 200)["user_id"].(string)
 	addConsumer(t, g, `{"consumer_name":"bot","event_types":[],"scopes":[],"maintainer_user_ids":["`+maintainer+`"]}`, 201)
@@ -68,7 +68,7 @@ func TestConsumerOptionsFallback(t *testing.T) {
 		default:
 			http.Error(w, "permission denied", 403)
 		}
-	}), "")
+	}))
 	register(t, g, "disabled")
 	got := call(t, g, "GET", api+"/admin/apps/"+testApp+"/options", "admin", "", 200)
 	wantScopes := []any{map[string]any{"value": "docx:document:readonly"}}

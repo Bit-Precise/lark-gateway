@@ -18,10 +18,11 @@ configuration:
 encryption:
   existingSecret: lark-gateway-encryption
   key: encryption-key
-storage:
-  size: 10Gi
-  className: ""
-  existingClaim: ""
+database:
+  existingSecret: lark-gateway-postgres
+  key: uri
+  # Optional CA for PostgreSQL URLs using sslmode=verify-full.
+  caSecret: ""
 service:
   port: 8080
 ingress:

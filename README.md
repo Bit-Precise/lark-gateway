@@ -19,6 +19,8 @@ kubectl -n lark-gateway create secret generic lark-gateway-encryption \
   --from-literal=encryption-key="$(openssl rand -base64 32)"
 ```
 
+准备一个 PostgreSQL 数据库和能在其中创建表的应用用户。将连接 URL 存入 `lark-gateway-postgres` Secret 的 `uri` 键。使用私有 CA 或 CloudNativePG 的集群 CA 时，设置 `database.caSecret` 可挂载 `ca.crt` 并启用主机名验证。
+
 以下是 `values.production.yaml` 示例。将 issuer、audience、client ID、管理员的 OIDC subject、Ingress 和镜像地址改为部署值。
 
 ```yaml
@@ -36,8 +38,9 @@ ingress:
   className: nginx
   host: gateway.example.org
   tlsSecret: gateway-tls
-storage:
-  size: 10Gi
+database:
+  existingSecret: lark-gateway-postgres
+  key: uri
 ```
 
 从源码目录部署。
@@ -55,7 +58,18 @@ helm upgrade --install lark-gateway oci://ghcr.io/<组织>/charts/lark-gateway \
   --version <版本> -n lark-gateway -f values.production.yaml
 ```
 
-Chart 使用单副本、`Recreate` 和持久卷。网关将内部应用 UUID、消费凭据、成员关系和审计保存在 SQLite 中。升级会重建连接。备份数据库和对应的加密密钥。入口代理应支持 WebSocket 升级和流式响应，保留根域名下的 `/callback/ws/endpoint`、`/ws/v2` 和 `/open-apis/`，并在访问日志中省略握手票据。配置 `trustedProxies` 后，网关仅信任由这些代理传入的客户端地址链。
+Chart 使用单副本和 `Recreate` 策略。网关在 PostgreSQL 中保存应用、消费者凭据、成员关系和审计。启动时自动建表，并通过 PostgreSQL 会话锁确保同一 schema 同时由一个实例使用。升级会重建 WebSocket 连接。备份数据库时保留对应的加密密钥。入口代理应支持 WebSocket 升级和流式响应，保留根域名下的 `/callback/ws/endpoint`、`/ws/v2` 和 `/open-apis/`，并在访问日志中省略握手票据。配置 `trustedProxies` 后，网关仅信任由这些代理传入的客户端地址链。
+
+### 从 SQLite 切换
+
+准备空的 PostgreSQL 数据库，停止旧网关写入后取得 SQLite 一致快照。有 WAL 文件时使用 SQLite 的 `.backup` 命令。沿用原来的网关加密密钥。
+
+```bash
+lark-gateway init-db
+python3 scripts/import-sqlite.py /path/to/gateway-backup.db
+```
+
+两条命令从 `LARK_GATEWAY_DATABASE_URL` 读取目标地址。导入需要本机有 `psql`，会在同一个 PostgreSQL 事务中复制数据并校验各表的记录数。成功后再启动新版本。
 
 ## 接入
 
@@ -79,13 +93,13 @@ WebSocket 按事件类型、消费者订阅和载荷字段权限授权投递。�
 ```bash
 npm ci --prefix web
 npm run build --prefix web
-go test -race ./...
+LARK_GATEWAY_TEST_DATABASE_URL='postgres://postgres:gateway-test@localhost:5432/postgres?sslmode=disable' go test -race ./...
 go run ./cmd/lark-gateway
 ```
 
 前端的 API 路径、请求和响应类型由 `openapi.yaml` 生成。更新规范后运行 `npm --prefix web run generate:api`。CI 和发布流程会检查生成文件与规范是否一致。
 
-启动时配置 `LARK_GATEWAY_OIDC_ISSUER`、`LARK_GATEWAY_OIDC_AUDIENCE`、`LARK_GATEWAY_OIDC_CLIENT_ID`、`LARK_GATEWAY_ADMINS` 和 `LARK_GATEWAY_ENCRYPTION_KEY`。本地默认入口为 `http://localhost:8080/lark-gateway/`。其余环境变量见 [配置定义](internal/gateway/config.go)。
+启动时配置 `LARK_GATEWAY_DATABASE_URL`、`LARK_GATEWAY_OIDC_ISSUER`、`LARK_GATEWAY_OIDC_AUDIENCE`、`LARK_GATEWAY_OIDC_CLIENT_ID`、`LARK_GATEWAY_ADMINS` 和 `LARK_GATEWAY_ENCRYPTION_KEY`。本地默认入口为 `http://localhost:8080/lark-gateway/`。其余环境变量见 [配置定义](internal/gateway/config.go)。集成测试在 `LARK_GATEWAY_TEST_DATABASE_URL` 指定的测试库中使用独立 schema。
 
 可以单独运行飞书 Go SDK 兼容性测试。它用官方 SDK 调用取 token、发现连接地址和 WebSocket 三个端点，并用本地模拟的飞书服务验证自动取 token、心跳、消息投递和卡片回调响应。
 

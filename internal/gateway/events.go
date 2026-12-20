@@ -143,7 +143,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 	// newly revoked connection cannot be queued a frame with its old policy.
 	u.s.policyMu.Lock()
 	defer u.s.policyMu.Unlock()
-	consumers, err := records(c.ctx, u.s.db, "SELECT "+consumerColumns+consumerJoin+"WHERE c.app_uuid=? AND c.status<>'deleted'", []any{c.owner.a.ID}, scanConsumer)
+	consumers, err := records(c.ctx, u.s.db, "SELECT "+consumerColumns+consumerJoin+"WHERE c.app_uuid=$1 AND c.status<>'deleted'", []any{c.owner.a.ID}, scanConsumer)
 	if err != nil {
 		c.localACK(u, d, 500, "policy_unavailable")
 		return

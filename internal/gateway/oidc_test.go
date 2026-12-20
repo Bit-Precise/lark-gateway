@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -40,7 +39,7 @@ func TestOIDCAccessTokenAudienceAndProfile(t *testing.T) {
 	defer oidc.Close()
 	issuer = oidc.URL
 	origin, _ := url.Parse(issuer)
-	s, err := New(context.Background(), Config{Database: filepath.Join(t.TempDir(), "oidc.db"), EncryptionKey: make([]byte, 32),
+	s, err := New(context.Background(), Config{Database: testDatabase(t), EncryptionKey: make([]byte, 32),
 		OIDCIssuer: issuer, OIDCAudience: "gateway", PublicURL: origin, FeishuURL: origin, Admins: []AdminIdentity{{issuer, "admin"}}})
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +136,7 @@ func TestOIDCClientBindingAndCodeExchange(t *testing.T) {
 	origin, _ := url.Parse(audience)
 	upstream, _ := url.Parse(issuer)
 	s, err := New(t.Context(), Config{
-		Database: filepath.Join(t.TempDir(), "hydra.db"), EncryptionKey: make([]byte, 32),
+		Database: testDatabase(t), EncryptionKey: make([]byte, 32),
 		OIDCIssuer: issuer, OIDCAudience: audience, OIDCClientID: clientID, OIDCAudienceParameter: "audience", OIDCProxyTokenEndpoint: true, OIDCRequireClientID: true,
 		PublicURL: origin, FeishuURL: upstream, Admins: []AdminIdentity{{issuer, "admin"}},
 	})

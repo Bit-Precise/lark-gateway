@@ -55,8 +55,8 @@ func (u *upstreams) dropLocked(a *appRuntime, d *downstream) {
 	u.wg.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		u.s.db.ExecContext(ctx, `INSERT INTO downstream_disconnects(consumer_id,disconnected_at) VALUES(?,?)
-		ON CONFLICT(consumer_id) DO UPDATE SET disconnected_at=max(disconnected_at,excluded.disconnected_at)`, d.consumer.ID, endedAt)
+		u.s.db.ExecContext(ctx, `INSERT INTO downstream_disconnects(consumer_id,disconnected_at) VALUES($1,$2)
+		ON CONFLICT(consumer_id) DO UPDATE SET disconnected_at=GREATEST(downstream_disconnects.disconnected_at,excluded.disconnected_at)`, d.consumer.ID, endedAt)
 	})
 }
 
@@ -252,7 +252,7 @@ func (u *upstreams) socketStatus(c consumerView) socketView {
 }
 
 func (s *Server) addLastDisconnect(ctx context.Context, v *socketView) error {
-	err := s.db.QueryRowContext(ctx, "SELECT disconnected_at FROM downstream_disconnects WHERE consumer_id=?", v.Consumer).Scan(&v.LastDisconnected)
+	err := s.db.QueryRowContext(ctx, "SELECT disconnected_at FROM downstream_disconnects WHERE consumer_id=$1", v.Consumer).Scan(&v.LastDisconnected)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -294,14 +294,14 @@ func (s *Server) listWebSockets(w http.ResponseWriter, r *http.Request, _ user) 
 		if !appIDPattern.MatchString(app) {
 			return errInvalid
 		}
-		from += " AND a.app_id=?"
+		from += " AND a.app_id=" + bind(len(args)+1)
 		args = append(args, app)
 	}
 	if consumer := q.Get("consumer_id"); consumer != "" {
 		if !validUUID(consumer) {
 			return errInvalid
 		}
-		from += " AND c.id=lower(?)"
+		from += " AND c.id=lower(" + bind(len(args)+1) + ")"
 		args = append(args, consumer)
 	}
 	s.policyMu.Lock()

@@ -47,7 +47,7 @@ func TestCatalogRoutesThroughProxy(t *testing.T) {
 			t.Errorf("unexpected upstream method/path: %s %s", r.Method, r.URL)
 			http.NotFound(w, r)
 		}
-	}), "")
+	}))
 	register(t, g, "enabled")
 	newToken := func(name string, scopes ...string) string {
 		t.Helper()
@@ -130,7 +130,7 @@ func TestCLICatalogProxyScopes(t *testing.T) {
 			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL)
 			http.NotFound(w, r)
 		}
-	}), "")
+	}))
 	register(t, g, "enabled")
 
 	for _, tc := range []struct {

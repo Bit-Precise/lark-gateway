@@ -24,8 +24,6 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
-        fsGroup: 65532
-        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -36,8 +34,15 @@ spec:
             - name: http
               containerPort: 8080
           env:
-            - name: LARK_GATEWAY_DB
-              value: /data/gateway.db
+            - name: LARK_GATEWAY_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "database.existingSecret is required" .Values.database.existingSecret | quote }}
+                  key: {{ .Values.database.key | quote }}
+            {{- if .Values.database.caSecret }}
+            - name: LARK_GATEWAY_DATABASE_CA
+              value: /etc/lark-gateway/postgres/ca.crt
+            {{- end }}
             - name: LARK_GATEWAY_PUBLIC_URL
               value: {{ .Values.configuration.publicURL | quote }}
             - name: LARK_GATEWAY_FEISHU_URL
@@ -85,10 +90,18 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          {{- if .Values.database.caSecret }}
           volumeMounts:
-            - name: database
-              mountPath: /data
+            - name: postgres-ca
+              mountPath: /etc/lark-gateway/postgres
+              readOnly: true
+          {{- end }}
+      {{- with .Values.database.caSecret }}
       volumes:
-        - name: database
-          persistentVolumeClaim:
-            claimName: {{ default (include "lark-gateway.name" .) .Values.storage.existingClaim | quote }}
+        - name: postgres-ca
+          secret:
+            secretName: {{ . | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+      {{- end }}

@@ -81,7 +81,9 @@ func New(ctx context.Context, c Config) (*Server, error) {
 }
 
 func newServer(parent context.Context, c Config, client *http.Client, transport *http.Transport) (*Server, error) {
-	db, err := openStore(c.Database, c.EncryptionKey)
+	startup, cancelStartup := context.WithTimeout(parent, 15*time.Second)
+	defer cancelStartup()
+	db, err := openStore(startup, c.Database, c.EncryptionKey)
 	if err != nil {
 		return nil, err
 	}
@@ -138,11 +140,13 @@ func (s *Server) Close() error {
 
 type requestKey struct{}
 
-func requestID(r *http.Request) string { return r.Context().Value(requestKey{}).(string) }
+const gatewayIDHeader = "X-Lark-Gateway-Id"
+
+func gatewayID(r *http.Request) string { return r.Context().Value(requestKey{}).(string) }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id := newID()
-	w.Header().Set("X-Request-Id", id)
+	w.Header().Set(gatewayIDHeader, id)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	r = r.WithContext(context.WithValue(r.Context(), requestKey{}, id))
 	if strings.HasPrefix(r.URL.Path, "/open-apis/") {
@@ -222,10 +226,10 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, sql.ErrNoRows):
 		e = errNotFound
 	default:
-		slog.Error("gateway request failed", "request_id", requestID(r), "error_type", fmt.Sprintf("%T", err))
+		slog.Error("gateway request failed", "id", gatewayID(r), "error_type", fmt.Sprintf("%T", err))
 		e = errUnavailable
 	}
-	writeJSON(w, e.status, map[string]any{"error": map[string]string{"code": e.code, "message": e.message, "request_id": requestID(r)}})
+	writeJSON(w, e.status, map[string]any{"error": map[string]string{"code": e.code, "message": e.message, "id": gatewayID(r)}})
 }
 
 func decode(w http.ResponseWriter, r *http.Request, out any) error {

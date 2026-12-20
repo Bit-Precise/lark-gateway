@@ -76,7 +76,7 @@ func (s *Server) credentialLimit(w http.ResponseWriter, r *http.Request) bool {
 
 func machineConsumer(ctx context.Context, q queryer, app, secret string) (consumerView, error) {
 	return scanConsumer(q.QueryRowContext(ctx, "SELECT "+consumerColumns+consumerJoin+
-		"WHERE a.app_id=? AND c.secret_hash=? AND c.status<>'deleted' AND a.status<>'deleted'", app, digest(secret)))
+		"WHERE a.app_id=$1 AND c.secret_hash=$2 AND c.status<>'deleted' AND a.status<>'deleted'", app, digest(secret)))
 }
 
 const tokenTTL = 2 * time.Hour
@@ -112,7 +112,7 @@ func (s *Server) tenantToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := "t-gw-" + newSecret()
-	if _, err := tx.ExecContext(ctx, "INSERT INTO tenant_tokens(hash,consumer_id,version,expires) VALUES(?,?,?,?)", digest(token), c.ID, c.Version, time.Now().Add(tokenTTL).Unix()); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO tenant_tokens(hash,consumer_id,version,expires) VALUES($1,$2,$3,$4)", digest(token), c.ID, c.Version, time.Now().Add(tokenTTL).Unix()); err != nil {
 		writeError(w, r, err)
 		return
 	}

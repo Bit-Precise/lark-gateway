@@ -91,10 +91,10 @@ func (s *Server) listConsumers(w http.ResponseWriter, r *http.Request, u user) e
 	if err := requireApp(ctx, s.db, a, u, false); err != nil {
 		return err
 	}
-	from := consumerJoin + " WHERE c.app_uuid=? AND c.status<>'deleted' AND a.status<>'deleted'"
+	from := consumerJoin + " WHERE c.app_uuid=$1 AND c.status<>'deleted' AND a.status<>'deleted'"
 	args := []any{a.ID}
 	if !u.Admin {
-		from += ` AND EXISTS(SELECT 1 FROM members WHERE consumer_id=c.id AND user_id=? AND deleted_at IS NULL)`
+		from += ` AND EXISTS(SELECT 1 FROM members WHERE consumer_id=c.id AND user_id=$2 AND deleted_at IS NULL)`
 		args = append(args, u.ID)
 	}
 	out, err := queryPage(ctx, s.db, consumerColumns, from, "c.id", args, p, scanConsumer)
@@ -166,7 +166,7 @@ func (s *Server) createConsumer(w http.ResponseWriter, r *http.Request, u user) 
 	c.AppUUID, c.AppID, c.AppStatus = a.ID, a.AppID, a.Status
 	secret := newSecret()
 	_, err = tx.ExecContext(ctx, `INSERT INTO consumers(id,app_uuid,name,status,secret_hash,allow_response,event_types,scopes,chat_ids)
-	VALUES(?,?,?,?,?,?,?,?,?)`, c.ID, a.ID, c.Name, c.Status, digest(secret), c.AllowResponse, jsonText(c.EventTypes), jsonText(c.Scopes), nullableJSON(c.ChatIDs))
+	VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, c.ID, a.ID, c.Name, c.Status, digest(secret), c.AllowResponse, jsonText(c.EventTypes), jsonText(c.Scopes), nullableJSON(c.ChatIDs))
 	if isUnique(err) {
 		return errUplink
 	}
@@ -207,7 +207,7 @@ func (s *Server) updateConsumer(w http.ResponseWriter, r *http.Request, u user) 
 	if err := input.apply(&c, false); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE consumers SET name=?,status=?,allow_response=?,event_types=?,scopes=?,chat_ids=? WHERE id=?`,
+	_, err = tx.ExecContext(ctx, `UPDATE consumers SET name=$1,status=$2,allow_response=$3,event_types=$4,scopes=$5,chat_ids=$6 WHERE id=$7`,
 		c.Name, c.Status, c.AllowResponse, jsonText(c.EventTypes), jsonText(c.Scopes), nullableJSON(c.ChatIDs), c.ID)
 	if isUnique(err) {
 		return errUplink
@@ -232,7 +232,7 @@ func (s *Server) updateConsumer(w http.ResponseWriter, r *http.Request, u user) 
 }
 
 func revokeTokens(ctx context.Context, tx *sql.Tx, id string) error {
-	_, err := tx.ExecContext(ctx, "DELETE FROM tenant_tokens WHERE consumer_id=?", id)
+	_, err := tx.ExecContext(ctx, "DELETE FROM tenant_tokens WHERE consumer_id=$1", id)
 	return err
 }
 
@@ -255,9 +255,9 @@ func (s *Server) changeConsumerSecret(w http.ResponseWriter, r *http.Request, u 
 	}
 	secret := newSecret()
 	if remove {
-		_, err = tx.ExecContext(ctx, "UPDATE consumers SET status='deleted',deleted_at=?,version=version+1 WHERE id=?", timestamp(), c.ID)
+		_, err = tx.ExecContext(ctx, "UPDATE consumers SET status='deleted',deleted_at=$1,version=version+1 WHERE id=$2", timestamp(), c.ID)
 	} else {
-		_, err = tx.ExecContext(ctx, "UPDATE consumers SET secret_hash=?,version=version+1 WHERE id=?", digest(secret), c.ID)
+		_, err = tx.ExecContext(ctx, "UPDATE consumers SET secret_hash=$1,version=version+1 WHERE id=$2", digest(secret), c.ID)
 	}
 	if err != nil {
 		return err
@@ -311,7 +311,7 @@ func (s *Server) listMembers(w http.ResponseWriter, r *http.Request, u user) err
 		return err
 	}
 	out, err := queryPage(r.Context(), s.db,
-		"u.id,u.nickname,u.picture,u.email,m.role", "FROM members m JOIN users u ON u.id=m.user_id WHERE m.consumer_id=? AND m.deleted_at IS NULL",
+		"u.id,u.nickname,u.picture,u.email,m.role", "FROM members m JOIN users u ON u.id=m.user_id WHERE m.consumer_id=$1 AND m.deleted_at IS NULL",
 		"u.id", []any{c.ID}, p, scanMember)
 	if err != nil {
 		return err
@@ -324,7 +324,7 @@ func (s *Server) listMembers(w http.ResponseWriter, r *http.Request, u user) err
 func memberRole(role string) bool { return role == "maintainer" || role == "developer" }
 
 func insertMember(ctx context.Context, tx *sql.Tx, consumer, id, role string) error {
-	result, err := tx.ExecContext(ctx, "INSERT INTO members(id,consumer_id,user_id,role) SELECT ?,?,id,? FROM users WHERE id=?", newID(), consumer, role, id)
+	result, err := tx.ExecContext(ctx, "INSERT INTO members(id,consumer_id,user_id,role) SELECT $1,$2,id,$3 FROM users WHERE id=$4", newID(), consumer, role, id)
 	if isUnique(err) {
 		return problem(409, "member_already_exists", "this user is already a consumer member")
 	}
@@ -384,7 +384,7 @@ func (s *Server) changeMember(w http.ResponseWriter, r *http.Request, u user, ro
 			return err
 		}
 	case http.MethodPatch:
-		result, err := tx.ExecContext(ctx, "UPDATE members SET role=? WHERE consumer_id=? AND user_id=? AND deleted_at IS NULL", role, c.ID, id)
+		result, err := tx.ExecContext(ctx, "UPDATE members SET role=$1 WHERE consumer_id=$2 AND user_id=$3 AND deleted_at IS NULL", role, c.ID, id)
 		if err != nil {
 			return err
 		}
@@ -397,13 +397,13 @@ func (s *Server) changeMember(w http.ResponseWriter, r *http.Request, u user, ro
 		}
 	case http.MethodDelete:
 		var exists bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM members WHERE consumer_id=? AND user_id=?)", c.ID, id).Scan(&exists); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM members WHERE consumer_id=$1 AND user_id=$2)", c.ID, id).Scan(&exists); err != nil {
 			return err
 		}
 		if !exists {
 			return errNotFound
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE members SET deleted_at=? WHERE consumer_id=? AND user_id=? AND deleted_at IS NULL", timestamp(), c.ID, id); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE members SET deleted_at=$1 WHERE consumer_id=$2 AND user_id=$3 AND deleted_at IS NULL", timestamp(), c.ID, id); err != nil {
 			return err
 		}
 		if err := tx.Commit(); err != nil {
@@ -412,7 +412,7 @@ func (s *Server) changeMember(w http.ResponseWriter, r *http.Request, u user, ro
 		writeJSON(w, 204, nil)
 		return nil
 	}
-	m, err := scanMember(tx.QueryRowContext(ctx, "SELECT id,nickname,picture,email,? FROM users WHERE id=?", role, id))
+	m, err := scanMember(tx.QueryRowContext(ctx, "SELECT id,nickname,picture,email,$1 FROM users WHERE id=$2", role, id))
 	if err != nil {
 		return err
 	}

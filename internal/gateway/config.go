@@ -31,12 +31,16 @@ type Config struct {
 
 func ConfigFromEnv() (Config, error) {
 	c := Config{
-		Listen: env("LARK_GATEWAY_LISTEN", ":8080"), Database: env("LARK_GATEWAY_DB", "data/gateway.db"),
+		Listen: env("LARK_GATEWAY_LISTEN", ":8080"),
 		WebDir: env("LARK_GATEWAY_WEB_DIR", "web/dist"), OIDCIssuer: os.Getenv("LARK_GATEWAY_OIDC_ISSUER"),
 		OIDCAudience: os.Getenv("LARK_GATEWAY_OIDC_AUDIENCE"), OIDCClientID: os.Getenv("LARK_GATEWAY_OIDC_CLIENT_ID"),
 		OIDCAudienceParameter: env("LARK_GATEWAY_OIDC_AUDIENCE_PARAMETER", "resource"),
 	}
 	var err error
+	c.Database, err = databaseURLFromEnv()
+	if err != nil {
+		return c, err
+	}
 	c.PublicURL, err = baseURL(env("LARK_GATEWAY_PUBLIC_URL", "http://localhost:8080"))
 	if err != nil {
 		return c, fmt.Errorf("public URL: %w", err)
@@ -94,6 +98,20 @@ func ConfigFromEnv() (Config, error) {
 	}
 	c.AuditRetention = time.Duration(days) * 24 * time.Hour
 	return c, nil
+}
+
+func databaseURLFromEnv() (string, error) {
+	address, err := url.Parse(os.Getenv("LARK_GATEWAY_DATABASE_URL"))
+	if err != nil || (address.Scheme != "postgres" && address.Scheme != "postgresql") || address.Hostname() == "" {
+		return "", errors.New("configure LARK_GATEWAY_DATABASE_URL with a PostgreSQL URL")
+	}
+	if ca := os.Getenv("LARK_GATEWAY_DATABASE_CA"); ca != "" {
+		params := address.Query()
+		params.Set("sslmode", "verify-full")
+		params.Set("sslrootcert", ca)
+		address.RawQuery = params.Encode()
+	}
+	return address.String(), nil
 }
 
 func env(key, fallback string) string {
