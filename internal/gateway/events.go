@@ -270,7 +270,7 @@ func (c *upstreamConnection) reply(u *upstreams, down *downstream, f frame, wire
 	if err != nil || decodeJSON(f.payload, &result) != nil || !amongst(strconv.Itoa(result.Code), "200", "400", "403", "500") {
 		return
 	}
-	if d.responder != down || !sameResponseFrame(d.frame, f) || len(result.Data) > 0 && !json.Valid(result.Data) {
+	if d.responder != down || !matchesResponseFrame(d.frame, f) || len(result.Data) > 0 && !json.Valid(result.Data) {
 		u.s.queueEvent(d.event, down.consumer.ID, "consumer_reply", "rejected", "unexpected_response", "", result.Code)
 		return
 	}
@@ -290,7 +290,7 @@ func (c *upstreamConnection) reply(u *upstreams, down *downstream, f frame, wire
 		return
 	}
 	u.s.queueEvent(d.event, down.consumer.ID, "consumer_reply", "accepted", "", "", result.Code)
-	if err := c.write(wire, d.deadline); err != nil {
+	if err := c.write(restoreResponseIDs(wire, d.frame, f), d.deadline); err != nil {
 		u.s.queueEvent(d.event, down.consumer.ID, "upstream_ack", "failed", "upstream_write", "consumer", result.Code)
 		return
 	}
@@ -316,8 +316,9 @@ func (c *upstreamConnection) reply(u *upstreams, down *downstream, f frame, wire
 	}
 }
 
-func sameResponseFrame(a, b frame) bool {
-	if a.seq != b.seq || a.log != b.log || a.logNew != b.logNew || a.service != b.service || a.method != b.method ||
+func matchesResponseFrame(a, b frame) bool {
+	if !matchesResponseID(a.seq, b.seq) || !matchesResponseID(a.log, b.log) ||
+		a.logNew != b.logNew || a.service != b.service || a.method != b.method ||
 		a.encoding != b.encoding || a.payloadType != b.payloadType || len(a.headers)+1 != len(b.headers) {
 		return false
 	}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 const testApp = "cli_0123456789abcdef"
@@ -421,6 +423,52 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 	if !bytes.Equal(read(observer), ack.bytes()) {
 		t.Fatal("ACK copy changed")
 	}
+
+	for _, tc := range []struct {
+		name                 string
+		seq, log             uint64
+		echoedSeq, echoedLog uint64
+	}{
+		{"node_sdk_precision", 1<<53 + 3, 1<<53 + 1, 1<<53 + 4, 1 << 53},
+		{"node_sdk_uint64_boundary", 42, math.MaxUint64, 42, 0},
+	} {
+		large := event
+		large.headers = append([]header(nil), event.headers...)
+		large.headers[1].value = tc.name
+		large.seq, large.log = tc.seq, tc.log
+		write(peer, large.bytes())
+		if !bytes.Equal(read(responder), large.bytes()) || !bytes.Equal(read(observer), large.bytes()) {
+			t.Fatalf("%s: downlink changed", tc.name)
+		}
+
+		response := large
+		response.headers = append(response.headers, header{"biz_rt", "-1"})
+		response.payload = []byte(`{"code":200}`)
+		echo := response
+		echo.seq, echo.log = tc.echoedSeq, tc.echoedLog
+		invalid := echo
+		invalid.log = echo.log + 7
+		invalid.payload = []byte(`{"code":400}`)
+		write(responder, invalid.bytes())
+
+		// The gateway can preserve protocol extensions it does not interpret.
+		extension := protowire.AppendBytes(protowire.AppendTag(nil, 10, protowire.BytesType), []byte("extra"))
+		clientWire := append(echo.bytes(), extension...)
+		write(responder, clientWire)
+		select {
+		case wire := <-upstreamFrames:
+			if want := append(response.bytes(), extension...); !bytes.Equal(wire, want) {
+				f, err := decodeFrame(wire)
+				t.Fatalf("%s: expected restored ACK, got seq=%d log=%d payload=%s (%v)", tc.name, f.seq, f.log, f.payload, err)
+			}
+		case <-ctx.Done():
+			t.Fatalf("%s: rounded ACK did not reach upstream", tc.name)
+		}
+		if !bytes.Equal(read(observer), clientWire) {
+			t.Fatalf("%s: observer's ACK copy changed", tc.name)
+		}
+	}
+
 	callback := event
 	callback.headers = append([]header(nil), event.headers...)
 	callback.headers[1].value = "wire_callback"

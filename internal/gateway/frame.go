@@ -139,6 +139,41 @@ func decodeHeader(data []byte) (header, error) {
 	return h, nil
 }
 
+func matchesResponseID(sent, received uint64) bool {
+	if sent == received {
+		return true
+	}
+	// The Node SDK can decode uint64 into a JavaScript number and lose
+	// precision. protobufjs encodes 2^64 as two zero 32-bit words.
+	rounded := float64(sent)
+	if rounded == 1<<64 {
+		return received == 0
+	}
+	return received == uint64(rounded)
+}
+
+// Restore the original IDs in a validated ACK while preserving the other wire fields.
+func restoreResponseIDs(wire []byte, original, response frame) []byte {
+	if original.seq == response.seq && original.log == response.log {
+		return wire
+	}
+	restored := make([]byte, 0, len(wire))
+	for len(wire) > 0 {
+		field, kind, tagSize := protowire.ConsumeTag(wire)
+		size := tagSize + protowire.ConsumeFieldValue(field, kind, wire[tagSize:])
+		switch {
+		case field == 1 && original.seq != response.seq:
+			restored = protowire.AppendVarint(append(restored, wire[:tagSize]...), original.seq)
+		case field == 2 && original.log != response.log:
+			restored = protowire.AppendVarint(append(restored, wire[:tagSize]...), original.log)
+		default:
+			restored = append(restored, wire[:size]...)
+		}
+		wire = wire[size:]
+	}
+	return restored
+}
+
 func (f frame) bytes() []byte {
 	var data []byte
 	for i, value := range []uint64{f.seq, f.log, uint64(int64(f.service)), uint64(int64(f.method))} {
