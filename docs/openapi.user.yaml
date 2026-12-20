@@ -95,7 +95,7 @@ x-audit:
     详情查询至少提供一个标识。同时提供两个标识时须匹配同一记录。
     事件审计按应用和飞书 event_id 聚合。详情按 delivery_id 展示每次投递的时间线。
     网关接收时按投递保存分片组装后的原始事件 JSON。原文与审计记录同时到期。
-    全局管理员可在事件详情查看已保存的原文。普通用户只能查看曾成功投递给所属消费者、且按当前策略允许的原文。
+    全局管理员可在事件详情查看已保存的原文。普通用户只能查看曾完整投递给所属消费者、且按当前策略允许的原文。
     管理端遇到跨应用的同名 event_id 时，可用 app_id 消除歧义。请求审计遇到重复的飞书 request_id 时可用 id 定位记录。
     记录客户端 IP、User-Agent、鉴权结论、匹配的路由、上下游 HTTP 状态及耗时。
     默认使用请求的直接对端 IP。仅当直接对端是部署侧配置的受信代理时，才使用转发头，
@@ -651,7 +651,7 @@ paths:
         查询至少包含飞书 event_id 或该消费者可见的审计记录 id。
         返回该消费者的处理环节，以及它可见的投递对应的网关接收和网关自行回包记录。
         每次投递按时间升序展示，其他消费者的记录由管理员查询。
-        消费者曾成功收到该次投递，且当前策略允许接收时，详情包含已保存的原始事件 JSON。
+        消费者曾完整收到该次投递，且当前策略允许接收全部字段时，详情包含已保存的原始事件 JSON。
       security:
       - userOidc:
         - openid
@@ -1256,9 +1256,20 @@ components:
         ack_code:
           type: integer
           description: 回包的 SDK 状态码，例如 200 或 500。
+        trimmed_keys:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          description: down_tx 投递时裁剪的字段路径，按路径排序。数组元素以 [] 表示，相同路径仅列一次。
+          items:
+            type: string
+          example:
+          - $.event.message.user_agent
+          - $.event.sender.sender_id.user_id
         reason_code:
           type: string
-          description: 由网关生成的原因码，例如 scope_denied、consumer_offline 或 ack_timeout。
+          description: 由网关生成的原因码。投递成功但省略了字段时为 fields_redacted，跳过或失败时可能为 scope_denied、consumer_offline
+            或 ack_timeout。
     EventAuditResult:
       type: string
       enum:

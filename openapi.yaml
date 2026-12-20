@@ -147,11 +147,11 @@ x-authorization:
     飞书继续用真实应用身份执行自己的原生权限。网关的 chat_ids 只限制 WebSocket。
 
     WebSocket 使用飞书官方文档和 CLI 事件目录中的 event_type 和订阅身份，
-    根据原始帧的订阅 scope、字段权限以及消费者的 event_types、scopes 和 chat_ids 授权。
+    根据订阅 scope 以及消费者的 event_types、scopes 和 chat_ids 授权。
     支持飞书事件 1.0 的 event.type 与 2.0 的 header.event_type。
     im.message.receive_v1 按飞书的私聊、群聊 @、群聊全量及发送者类型规则分发。
-    敏感字段需要对应权限。业务类型、会话范围或完整字段可见性无法核验时，
-    对该消费者拒绝投递。订阅只表达消费者想接收的事件。
+    网关按消费者的 scopes 省略无权读取的字段，例如 user_id 和 user_agent。
+    事件类型、会话范围或事件本身的必需权限不符时，拒绝投递。
     仅支持用户身份订阅的事件不在第一期投递范围内。需要对具体资源订阅时，
     例如云文档和审批定义，需先按飞书要求完成资源订阅。
   references:
@@ -191,7 +191,7 @@ x-upstream-proxy:
 
     网关优先处理自身的凭据端点。其他签发或交换上游凭据的路由、以及变更上游应用
     凭据和授权的管理路由由网关保留。应用详情响应会移除上游凭据字段。
-    消费者的事件流包含获授权的 WebSocket 下行原始帧和其他消费者的合法回包副本。
+    消费者的事件流包含按权限过滤字段后的 WebSocket 事件和其他消费者的合法回包副本。
 
 x-audit:
   description: |
@@ -213,7 +213,7 @@ x-audit:
     详情查询至少提供一个标识。同时提供两个标识时须匹配同一记录。
     事件审计按应用和飞书 event_id 聚合。详情按 delivery_id 展示每次投递的时间线。
     网关接收时按投递保存分片组装后的原始事件 JSON。原文与审计记录同时到期。
-    全局管理员可在事件详情查看已保存的原文。普通用户只能查看曾成功投递给所属消费者、且按当前策略允许的原文。
+    全局管理员可在事件详情查看已保存的原文。普通用户只能查看曾完整投递给所属消费者、且按当前策略允许的原文。
     管理端遇到跨应用的同名 event_id 时，可用 app_id 消除歧义。请求审计遇到重复的飞书 request_id 时可用 id 定位记录。
     记录客户端 IP、User-Agent、鉴权结论、匹配的路由、上下游 HTTP 状态及耗时。
     默认使用请求的直接对端 IP。仅当直接对端是部署侧配置的受信代理时，才使用转发头，
@@ -348,7 +348,7 @@ paths:
         上游连接代次和 URL 中的 device_id、service_id。service_id 沿用上游连接的值。
         每个消费者同一时间只有一条有效连接，新连接成功升级后替换旧连接。
         网关将本次 HTTP 升级请求的客户端 IP 和 User-Agent 记录在新连接上。
-        消费者收到授权的原始事件帧及其他消费者的合法回包副本。
+        消费者收到授权的事件帧及其他消费者的合法回包副本。事件字段按消费者 scopes 过滤。
         事件流只包含在线期间的数据。x-websocket 中提供解码结构及 Base64 样本。
 
         **按消费者订阅分发。** 在消费者的 event_types 列出需要处理的事件。
@@ -418,8 +418,9 @@ paths:
             WebSocket 协议层的 Ping、Pong 和 Close 也在各自连接处理。
             这些帧只用于连接控制。
         gatewayToConsumer: |
-          网关收齐分片后读取事件类型和授权范围，再按原到达顺序投递原始二进制分片。
-          获授权的订阅者均收到事件。网关将已接纳的合法回包复制给已收到该事件的
+          网关收齐分片后读取事件类型和授权范围，再按原到达顺序投递二进制分片。
+          字段全部获授权时原样投递，否则只替换分片中的 JSON 内容，保留传输标识和分片编号。
+          网关将已接纳的合法回包复制给已收到该事件的
           其他订阅者，并核查回包自身的敏感数据权限。副本保留原始 pbbp2 字节，
           在该消费者连接的事件分片之后发送。客户端用传输标识关联上下行。
         consumerToGateway: |
@@ -1046,7 +1047,7 @@ paths:
         查询至少包含飞书 event_id 或该消费者可见的审计记录 id。
         返回该消费者的处理环节，以及它可见的投递对应的网关接收和网关自行回包记录。
         每次投递按时间升序展示，其他消费者的记录由管理员查询。
-        消费者曾成功收到该次投递，且当前策略允许接收时，详情包含已保存的原始事件 JSON。
+        消费者曾完整收到该次投递，且当前策略允许接收全部字段时，详情包含已保存的原始事件 JSON。
       security:
         - userOidc: [openid]
       x-rbac: consumerAudit
@@ -2586,9 +2587,17 @@ components:
         ack_code:
           type: integer
           description: 回包的 SDK 状态码，例如 200 或 500。
+        trimmed_keys:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          description: down_tx 投递时裁剪的字段路径，按路径排序。数组元素以 [] 表示，相同路径仅列一次。
+          items:
+            type: string
+          example: ['$.event.message.user_agent', '$.event.sender.sender_id.user_id']
         reason_code:
           type: string
-          description: 由网关生成的原因码，例如 scope_denied、consumer_offline 或 ack_timeout。
+          description: 由网关生成的原因码。投递成功但省略了字段时为 fields_redacted，跳过或失败时可能为 scope_denied、consumer_offline 或 ack_timeout。
     OpenApiAuthorization:
       type: string
       enum: [unauthenticated, denied, allowed]

@@ -189,6 +189,7 @@ type eventAuditEntry struct {
 	code                                    int
 	raw                                     []byte
 	botID                                   string
+	trimmedKeys                             []string
 }
 
 // Use a byte budget so a burst of large events cannot fill the metadata queue
@@ -244,6 +245,9 @@ func (s *Server) eventRecord(entry eventAuditEntry) {
 	}
 	if entry.code != 0 {
 		data["ack_code"] = entry.code
+	}
+	if len(entry.trimmedKeys) > 0 {
+		data["trimmed_keys"] = entry.trimmedKeys
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

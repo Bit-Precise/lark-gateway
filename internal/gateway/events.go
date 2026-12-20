@@ -9,13 +9,17 @@ import (
 	"time"
 )
 
-const ackWindow = 3 * time.Second
+const (
+	ackWindow            = 3 * time.Second
+	reasonFieldsRedacted = "fields_redacted"
+)
 
 type fragments struct {
 	first       time.Time
 	total       int
 	parts       [][]byte
 	wire        [][]byte
+	wireOrder   []int
 	count, size int
 }
 
@@ -84,6 +88,7 @@ func (c *upstreamConnection) join(f frame, wire []byte) (*fragments, bool) {
 	c.fragmentBytes += len(wire)
 	group.parts[seq] = f.payload
 	group.wire = append(group.wire, wire)
+	group.wireOrder = append(group.wireOrder, seq)
 	group.count++
 	if group.count != sum {
 		return nil, false
@@ -91,6 +96,25 @@ func (c *upstreamConnection) join(f frame, wire []byte) (*fragments, bool) {
 	delete(c.groups, id)
 	c.fragmentBytes -= group.size
 	return group, true
+}
+
+func (group *fragments) withPayload(payload []byte) [][]byte {
+	if group.total == 1 {
+		return [][]byte{replaceFramePayload(group.wire[0], payload)}
+	}
+	// Keep each original fragment and its arrival order so the SDK echoes
+	// the same transport headers in its ACK. Whitespace keeps short payloads
+	// splittable into nonempty fragments.
+	if len(payload) < group.total {
+		payload = append(bytes.Clone(payload), bytes.Repeat([]byte{' '}, group.total-len(payload))...)
+	}
+	wire := make([][]byte, group.total)
+	for index, seq := range group.wireOrder {
+		start := len(payload) * seq / group.total
+		end := len(payload) * (seq + 1) / group.total
+		wire[index] = replaceFramePayload(group.wire[index], payload[start:end])
+	}
+	return wire
 }
 
 func subscribed(c consumerView, event string) bool {
@@ -109,8 +133,8 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 	if f.encoding != "" && f.encoding != "identity" {
 		return
 	}
-	var envelope map[string]any
-	if decodeJSON(payload, &envelope) != nil {
+	envelope, err := decodeEventEnvelope(payload)
+	if err != nil {
 		return
 	}
 	event := objectField(envelope, "event")
@@ -161,6 +185,12 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 	}
 	var registeredResponder bool
 	u.s.queueReceivedEvent(audit, payload, c.owner.botID)
+	type filteredDelivery struct {
+		frames      [][]byte
+		trimmedKeys []string
+	}
+	filteredByConsumer := make(map[*downstream]filteredDelivery)
+	framesByPayload := make(map[string][][]byte)
 	for _, consumer := range consumers {
 		if !subscribed(consumer, kind) {
 			continue
@@ -176,12 +206,26 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 			reason = "consumer_offline"
 		} else if !supported {
 			reason = "unsupported_event_type"
-		} else if !eventAllowed(consumer, rule, envelope, event, c.owner.botID) {
+		} else if !eventAllowed(consumer, rule, event, c.owner.botID) {
 			reason = "scope_denied"
 		}
 		if reason != "" {
 			u.s.queueEvent(audit, consumer.ID, auditDownTX, "skipped", reason, "", 0)
 			continue
+		}
+		filtered, trimmedKeys, err := filterEventPayload(consumer.Scopes, rule, envelope)
+		if err != nil {
+			u.s.queueEvent(audit, consumer.ID, auditDownTX, "failed", "event_encoding", "", 0)
+			continue
+		}
+		if filtered != nil {
+			payloadKey := string(filtered)
+			frames := framesByPayload[payloadKey]
+			if frames == nil {
+				frames = group.withPayload(filtered)
+				framesByPayload[payloadKey] = frames
+			}
+			filteredByConsumer[down] = filteredDelivery{frames: frames, trimmedKeys: trimmedKeys}
 		}
 		d.recipients = append(d.recipients, down)
 		if consumer.AllowResponse {
@@ -201,17 +245,24 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 	for _, down := range d.recipients {
 		isResponder := down == d.responder
 		consumer := down.consumer.ID
+		filtered, trimmed := filteredByConsumer[down]
+		frames := group.wire
+		entry := eventAuditEntry{event: audit, consumer: consumer, stage: auditDownTX, result: "written"}
+		if trimmed {
+			frames = filtered.frames
+			entry.reason = reasonFieldsRedacted
+			entry.trimmedKeys = filtered.trimmedKeys
+		}
 		result := func(err error) {
 			if err != nil {
-				u.s.queueEvent(audit, consumer, auditDownTX, "failed", "downstream_write", "", 0)
-			} else {
-				u.s.queueEvent(audit, consumer, auditDownTX, "written", "", "", 0)
+				entry.result, entry.reason = "failed", "downstream_write"
 			}
+			u.s.enqueueEventAudit(entry)
 			if isResponder && err == nil {
 				close(d.delivered)
 			}
 		}
-		if !down.queue(outbound{frames: group.wire, completed: result, deadline: d.deadline}) {
+		if !down.queue(outbound{frames: frames, completed: result, deadline: d.deadline}) {
 			result(errUnavailable)
 		}
 	}

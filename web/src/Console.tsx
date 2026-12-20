@@ -1424,6 +1424,7 @@ const auditFieldLabels: Record<string, string> = {
   result: "结果",
   ack_source: "回包来源",
   ack_code: "回包状态码",
+  trimmed_keys: "已裁剪字段",
   client_ip: "客户端 IP",
   user_agent: "User-Agent",
   method: "HTTP 方法",
@@ -1519,14 +1520,27 @@ function AuditFields({ record }: { record: object }) {
   return (
     <dl className="grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-3">
       {Object.entries(record).map(([field, value]) => (
-        <div key={field}>
+        <div
+          key={field}
+          className={field === "trimmed_keys" ? "col-span-full" : undefined}
+        >
           <dt className="text-muted-foreground">
             {auditFieldLabels[field] ?? field}
           </dt>
           <dd className="wrap-anywhere">
-            {field === "occurred_at" || field === "started_at"
-              ? date(value)
-              : String(value ?? "—")}
+            {field === "trimmed_keys" && Array.isArray(value) ? (
+              <ul>
+                {value.map((path: string) => (
+                  <li key={path}>
+                    <code>{path}</code>
+                  </li>
+                ))}
+              </ul>
+            ) : field === "occurred_at" || field === "started_at" ? (
+              date(value)
+            ) : (
+              String(value ?? "—")
+            )}
           </dd>
         </div>
       ))}

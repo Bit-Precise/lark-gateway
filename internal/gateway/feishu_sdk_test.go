@@ -216,6 +216,9 @@ func TestFeishuGoSDKCompatibility(t *testing.T) {
 		approvals := make(chan string, 1)
 		handler := dispatcher.NewEventDispatcher("", "").
 			OnP2MessageReceiveV1(func(_ context.Context, event *larkim.P2MessageReceiveV1) error {
+				if event.Event.Message.UserAgent != nil {
+					t.Error("SDK received the protected user_agent without its scope")
+				}
 				select {
 				case messages <- larkcore.StringValue(event.Event.Message.MessageId):
 				default:
@@ -315,7 +318,7 @@ func TestFeishuGoSDKCompatibility(t *testing.T) {
 		}
 
 		messageBody := `{"sender":{"sender_type":"user"},"message":{"message_id":"` + messageID +
-			`","chat_id":"oc_sdk_test","chat_type":"p2p","message_type":"text","content":"{}"}}`
+			`","chat_id":"oc_sdk_test","chat_type":"p2p","message_type":"text","content":"{}","user_agent":"restricted"}}`
 		if response := exchange("im.message.receive_v1", version2("im.message.receive_v1", messageBody), 1); len(response.Data) != 0 {
 			t.Fatal("ordinary SDK acknowledgement unexpectedly contains callback data")
 		}

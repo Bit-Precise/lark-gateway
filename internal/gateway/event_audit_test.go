@@ -162,31 +162,30 @@ func TestEventAuditRawEventAccess(t *testing.T) {
 	)
 	written := auditEvent{app: app, id: newID(), eventID: eventID, eventType: messageReceiveEvent}
 	failed := auditEvent{app: app, id: newID(), eventID: eventID, eventType: messageReceiveEvent}
-	for _, event := range []auditEvent{written, failed} {
+	redacted := auditEvent{app: app, id: newID(), eventID: eventID, eventType: messageReceiveEvent}
+	for _, event := range []auditEvent{written, failed, redacted} {
 		g.eventRecord(eventAuditEntry{event: event, stage: auditUpRX, result: "received", raw: []byte(payload), botID: botID})
 	}
 	g.eventRecord(eventAuditEntry{event: written, consumer: consumer, stage: auditDownTX, result: "written"})
 	g.eventRecord(eventAuditEntry{event: failed, consumer: consumer, stage: auditDownTX, result: "failed", reason: "downstream_write"})
 	g.eventRecord(eventAuditEntry{event: failed, consumer: consumer, stage: auditDownTX, result: "written", code: 200})
+	g.eventRecord(eventAuditEntry{event: redacted, consumer: consumer, stage: auditDownTX, result: "written", reason: reasonFieldsRedacted})
 	var stored string
 	var hasInlinePayload bool
 	if err := g.db.QueryRowContext(t.Context(), `SELECT p.payload,t.data ? 'raw_event' FROM event_audit t
 	 JOIN event_audit_payloads p ON p.audit_id=t.id WHERE t.data->>'delivery_id'=$1`, written.id).Scan(&stored, &hasInlinePayload); err != nil || stored != payload || hasInlinePayload {
 		t.Fatalf("raw payload was not persisted verbatim: %v", err)
 	}
-	assertRaw := func(detail map[string]any, wantWritten, wantFailed any) {
+	assertRaw := func(detail map[string]any, wantByDelivery map[string]string) {
 		t.Helper()
 		rows := detail["deliveries"].([]any)
-		if len(rows) != 2 {
-			t.Fatal("expected two deliveries", rows)
+		if len(rows) != 3 {
+			t.Fatal("expected three deliveries", rows)
 		}
 		for _, record := range rows {
 			delivery := record.(map[string]any)
-			want := wantWritten
-			if delivery["delivery_id"] == failed.id {
-				want = wantFailed
-			}
-			if got, exists := delivery["raw_event"]; got != want || exists != (want != nil) {
+			want, wantVisible := wantByDelivery[delivery["delivery_id"].(string)]
+			if got, exists := delivery["raw_event"]; exists != wantVisible || (exists && got != want) {
 				t.Fatalf("unexpected raw payload for delivery %v", delivery["delivery_id"])
 			}
 			for _, row := range delivery["steps"].([]any) {
@@ -200,12 +199,13 @@ func TestEventAuditRawEventAccess(t *testing.T) {
 	query := "/events/detail?event_id=" + eventID
 	userPath := api + "/apps/" + testApp + "/consumers/" + consumer + query
 	adminPath := api + "/admin" + query
-	assertRaw(call(t, g, "GET", adminPath, "admin", "", 200), payload, payload)
-	assertRaw(call(t, g, "GET", userPath, "maintainer", "", 200), payload, nil)
+	adminRaw := map[string]string{written.id: payload, failed.id: payload, redacted.id: payload}
+	assertRaw(call(t, g, "GET", adminPath, "admin", "", 200), adminRaw)
+	assertRaw(call(t, g, "GET", userPath, "maintainer", "", 200), map[string]string{written.id: payload})
 	call(t, g, "GET", userPath, "other", "", 403)
 	call(t, g, "PATCH", api+"/admin/apps/"+testApp+"/consumers/"+consumer, "admin", `{"scopes":["im:message.group_at_msg:readonly"]}`, 200)
-	assertRaw(call(t, g, "GET", userPath, "maintainer", "", 200), nil, nil)
-	assertRaw(call(t, g, "GET", adminPath, "admin", "", 200), payload, payload)
+	assertRaw(call(t, g, "GET", userPath, "maintainer", "", 200), nil)
+	assertRaw(call(t, g, "GET", adminPath, "admin", "", 200), adminRaw)
 	if _, err := g.db.ExecContext(t.Context(), `DELETE FROM event_audit WHERE data->>'event_id'=$1`, eventID); err != nil {
 		t.Fatal(err)
 	}

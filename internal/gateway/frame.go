@@ -174,6 +174,23 @@ func restoreResponseIDs(wire []byte, original, response frame) []byte {
 	return restored
 }
 
+// Replace the protobuf payload in an already validated event frame without
+// changing its transport headers, IDs, or protobuf extensions.
+func replaceFramePayload(wire, payload []byte) []byte {
+	for start := 0; start < len(wire); {
+		field, kind, tagSize := protowire.ConsumeTag(wire[start:])
+		value := start + tagSize
+		end := value + protowire.ConsumeFieldValue(field, kind, wire[value:])
+		if field == 8 {
+			out := make([]byte, 0, len(wire)-(end-value)+protowire.SizeBytes(len(payload)))
+			out = protowire.AppendBytes(append(out, wire[:value]...), payload)
+			return append(out, wire[end:]...)
+		}
+		start = end
+	}
+	return nil
+}
+
 func (f frame) bytes() []byte {
 	var data []byte
 	for i, value := range []uint64{f.seq, f.log, uint64(int64(f.service)), uint64(int64(f.method))} {

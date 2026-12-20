@@ -24,6 +24,8 @@ EVENT_OUTPUT = OUTPUT.with_name("feishu_events.json")
 EVENT_ID = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
 FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 FIELD_PERMISSIONS = re.compile(r"字段权限要求|开通以下权限才能获取|权限后才会返回|仅在接收事件的机器人具备")
+JSON_EXAMPLE = re.compile(r"^\x60{3}[ \t]*(?:json|jsonc|javascript|js)?[ \t]*\r?\n(.*?)^\x60{3}[ \t]*\r?$", re.M | re.S)
+JSON_EXAMPLE_TRIVIA = re.compile(r'"(?:[^"\\]|\\.)*"|//[^\r\n]*|/\*.*?\*/|,(?=\s*[}\]])', re.S)
 LINK = r"https://open\.feishu\.cn/[^\s<>]+?\.{ext}(?=[)#\s]|$)"
 PATH = re.compile(r"/open-apis/(?:[a-zA-Z0-9_.~-]+|:\w+|{\w+})(?:/(?:[a-zA-Z0-9_.~-]+|:\w+|{\w+}))*/?")
 SCOPE_CODE = r"[a-z][a-zA-Z0-9_.-]*(?::[a-zA-Z0-9_.-]+)+"
@@ -191,6 +193,41 @@ def read_cli_events(read):
     return events
 
 
+def event_example_field_paths(kind, content, field_groups):
+    paths = {}
+
+    def collect(value, path):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if not FIELD_NAME.fullmatch(key):
+                    continue
+                name = key.lower()
+                child_path = f"{path}.{name}"
+                # A user_id object can contain open_id and union_id alongside
+                # the protected user_id string.
+                if name in field_groups and (name != "user_id" or not isinstance(child, (dict, list))):
+                    paths[child_path] = name
+                collect(child, child_path)
+        elif isinstance(value, list):
+            for child in value:
+                collect(child, path + "[]")
+
+    for block in JSON_EXAMPLE.finditer(content):
+        # Feishu examples often include inline comments and trailing commas.
+        sample = JSON_EXAMPLE_TRIVIA.sub(lambda token: token[0] if token[0].startswith('"') else "", block[1])
+        try:
+            envelope = json.loads(sample)
+        except ValueError:
+            continue
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("event"), dict):
+            continue
+        header = envelope.get("header")
+        if isinstance(header, dict) and header.get("event_type") not in (None, kind):
+            continue
+        collect(envelope, "$")
+    return dict(sorted(paths.items()))
+
+
 def event_from_doc(url, content, cli_events):
     if not re.search(r"(?m)^\s*\|?\s*(?:事件类型|回调类型)\s*\|", content):
         return None
@@ -252,6 +289,9 @@ def event_from_doc(url, content, cli_events):
         documented.remove(scope)
     if field_groups:
         rule["fields"] = {key: sorted(groups) for key, groups in sorted(field_groups.items())}
+        paths = event_example_field_paths(kind, content, field_groups)
+        if paths:
+            rule["field_paths"] = paths
     if documented:
         rule["required_fields"] = sorted(documented)
     return rule
@@ -413,8 +453,10 @@ def main():
             if event:
                 key = event["type"]
                 existing = events.setdefault(key, event)
-                if {k: v for k, v in existing.items() if k not in ("label", "source")} != {
-                    k: v for k, v in event.items() if k not in ("label", "source")
+                # Keep the selected document's paths with its source. Alternate
+                # versions of a document can show different optional fields.
+                if {k: v for k, v in existing.items() if k not in ("label", "source", "field_paths")} != {
+                    k: v for k, v in event.items() if k not in ("label", "source", "field_paths")
                 }:
                     raise RuntimeError(f"Conflicting event policy: {existing} / {event}")
             route = route_from_doc(doc, content, cli_routes)

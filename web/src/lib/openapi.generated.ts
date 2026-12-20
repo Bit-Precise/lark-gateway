@@ -331,7 +331,7 @@ export interface paths {
          * @description 查询至少包含飞书 event_id 或该消费者可见的审计记录 id。
          *     返回该消费者的处理环节，以及它可见的投递对应的网关接收和网关自行回包记录。
          *     每次投递按时间升序展示，其他消费者的记录由管理员查询。
-         *     消费者曾成功收到该次投递，且当前策略允许接收时，详情包含已保存的原始事件 JSON。
+         *     消费者曾完整收到该次投递，且当前策略允许接收全部字段时，详情包含已保存的原始事件 JSON。
          */
         get: operations["getEventAudit"];
         put?: never;
@@ -885,7 +885,15 @@ export interface components {
             ack_source?: "gateway" | "consumer";
             /** @description 回包的 SDK 状态码，例如 200 或 500。 */
             ack_code?: number;
-            /** @description 由网关生成的原因码，例如 scope_denied、consumer_offline 或 ack_timeout。 */
+            /**
+             * @description down_tx 投递时裁剪的字段路径，按路径排序。数组元素以 [] 表示，相同路径仅列一次。
+             * @example [
+             *       "$.event.message.user_agent",
+             *       "$.event.sender.sender_id.user_id"
+             *     ]
+             */
+            trimmed_keys?: string[];
+            /** @description 由网关生成的原因码。投递成功但省略了字段时为 fields_redacted，跳过或失败时可能为 scope_denied、consumer_offline 或 ack_timeout。 */
             reason_code?: string;
         };
         /** @enum {string} */

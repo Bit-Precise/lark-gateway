@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -384,9 +385,9 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("upstream not connected")
 	}
-	config := `{"consumer_name":"target","event_types":["im.message.receive_v1","card.action.trigger"],"scopes":["im:message.p2p_msg:readonly"],"allow_websocket_response":true}`
+	config := `{"consumer_name":"target","event_types":["im.message.receive_v1","card.action.trigger"],"scopes":["im:message.p2p_msg:readonly","im:message.group_msg"],"allow_websocket_response":true}`
 	id, secret := addConsumer(t, g, config, 201)
-	_, observerSecret := addConsumer(t, g, strings.Replace(config, "true", "false", 1), 201)
+	_, observerSecret := addConsumer(t, g, `{"consumer_name":"observer","event_types":["im.message.receive_v1","card.action.trigger"],"scopes":["im:message.p2p_msg:readonly","im:message.group_msg","contact:user.employee_id:readonly","im:user_agent:read"]}`, 201)
 	connect := func(secret string) (*websocket.Conn, string) {
 		t.Helper()
 		var endpoint string
@@ -474,6 +475,94 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 	}
 	if !bytes.Equal(read(observer), ack.bytes()) {
 		t.Fatal("ACK copy changed")
+	}
+
+	// Feishu can deliver fragments out of order. The limited responder still
+	// needs to ACK using the transport metadata of the completing fragment.
+	group := event
+	group.payload = []byte(`{"schema":"2.0","header":{"event_type":"im.message.receive_v1","event_id":"evt_filtered"},"event":{"sender":{"sender_type":"user","sender_id":{"user_id":"private-sender","open_id":"ou_sender"}},"message":{"chat_type":"group","user_agent":"private-client","mentions":[{"id":{"user_id":"private-mention","open_id":"ou_person"}},{"id":{"user_id":"another-private-mention","open_id":"ou_other"}}],"content":"test","counter":18446744073709551615}}}`)
+	var fragments [2]frame
+	midpoint := len(group.payload) / 2
+	wireExtension := protowire.AppendBytes(protowire.AppendTag(nil, 10, protowire.BytesType), []byte("opaque"))
+	for seq := range fragments {
+		part := group
+		part.seq += uint64(seq)
+		part.headers = []header{{"type", "event"}, {"message_id", "wire_filtered"}, {"sum", "2"}, {"seq", fmt.Sprint(seq)}}
+		part.payload = group.payload[seq*midpoint:]
+		if seq == 0 {
+			part.payload = part.payload[:midpoint]
+		}
+		fragments[seq] = part
+	}
+	for _, seq := range []int{1, 0} {
+		write(peer, append(fragments[seq].bytes(), wireExtension...))
+	}
+	var filtered [2][]byte
+	for _, seq := range []int{1, 0} {
+		part := fragments[seq]
+		downlink := read(responder)
+		decoded, err := decodeFrame(downlink)
+		if err != nil || decoded.seq != part.seq || decoded.log != part.log || !slices.Equal(decoded.headers, part.headers) ||
+			!bytes.HasSuffix(downlink, wireExtension) {
+			t.Fatalf("filtered fragment %d changed transport metadata: %v", seq, err)
+		}
+		filtered[seq] = decoded.payload
+		if want := append(part.bytes(), wireExtension...); !bytes.Equal(read(observer), want) {
+			t.Fatalf("fully authorized consumer did not get the original fragment %d", seq)
+		}
+	}
+	wantPayload := `{"event":{"message":{"chat_type":"group","content":"test","counter":18446744073709551615,"mentions":[{"id":{"open_id":"ou_person"}},{"id":{"open_id":"ou_other"}}]},"sender":{"sender_id":{"open_id":"ou_sender"},"sender_type":"user"}},"header":{"event_id":"evt_filtered","event_type":"im.message.receive_v1"},"schema":"2.0"}`
+	if got := string(bytes.Join(filtered[:], nil)); got != wantPayload {
+		t.Fatalf("filtered payload = %s", got)
+	}
+	filteredACK := fragments[0]
+	filteredACK.payload = []byte(`{"code":200}`)
+	filteredACK.headers = append(filteredACK.headers, header{"biz_rt", "1"})
+	write(responder, filteredACK.bytes())
+	select {
+	case wire := <-upstreamFrames:
+		if !bytes.Equal(wire, filteredACK.bytes()) {
+			t.Fatal("filtered delivery changed the upstream ACK")
+		}
+	case <-ctx.Done():
+		t.Fatal("filtered delivery was not acknowledged upstream")
+	}
+	if !bytes.Equal(read(observer), filteredACK.bytes()) {
+		t.Fatal("filtered delivery changed the ACK copy")
+	}
+	// WebSocket writes complete before the audit writer persists their records.
+	for {
+		var count int
+		if err := g.db.QueryRowContext(ctx, "SELECT count(*) FROM event_audit WHERE data->>'event_id'=$1", "evt_filtered").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count == 6 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("missing completed audit for filtered event")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	filteredAudit := call(t, g, "GET", api+"/admin/events/detail?event_id=evt_filtered", "admin", "", 200)
+	steps := filteredAudit["deliveries"].([]any)[0].(map[string]any)["steps"].([]any)
+	var found bool
+	for _, row := range steps {
+		step := row.(map[string]any)
+		trimmedKeys, present := step["trimmed_keys"]
+		if step["stage"] == "down_tx" && step["consumer_id"] == id {
+			found = true
+			want := `["$.event.message.mentions[].id.user_id","$.event.message.user_agent","$.event.sender.sender_id.user_id"]`
+			if !present || jsonText(trimmedKeys) != want || step["reason_code"] != "fields_redacted" {
+				t.Fatalf("unexpected trimmed field audit: %v", step)
+			}
+		} else if present {
+			t.Fatalf("trimmed field paths leaked into an unrelated audit step: %v", step)
+		}
+	}
+	if !found {
+		t.Fatal("missing filtered delivery audit")
 	}
 
 	for _, tc := range []struct {

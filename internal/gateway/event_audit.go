@@ -23,9 +23,10 @@ const eventAuditStage = `(CASE t.data->>'stage'
  WHEN 'reply_copy' THEN '` + auditDownTX + `'
  ELSE t.data->>'stage' END)`
 
-// A successful ACK copy does not establish that the original event was delivered.
-const eventAuditDelivered = `COALESCE((t.data->>'stage' IN ('delivery','` + auditDownTX + `'))
- AND NOT (t.data ? 'ack_code') AND t.data->>'result'='written',false)`
+// Member access to the original payload requires a successful unredacted event write.
+const eventAuditOriginalDelivered = `COALESCE((t.data->>'stage' IN ('delivery','` + auditDownTX + `'))
+ AND NOT (t.data ? 'ack_code') AND t.data->>'result'='written'
+ AND COALESCE(t.data->>'reason_code','') <> '` + reasonFieldsRedacted + `',false)`
 
 type eventAuditSummary struct {
 	ID            string    `json:"id"`
@@ -122,7 +123,7 @@ type eventAuditStep struct {
 	json.RawMessage
 	ID, DeliveryID, AppID, EventID, EventType string
 	BotID, RawEvent                           string
-	Delivered                                 bool
+	OriginalDelivered                         bool
 }
 
 type eventAuditDelivery struct {
@@ -177,14 +178,14 @@ func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q audi
  jsonb_strip_nulls(jsonb_build_object('consumer_name',c.name,'stage',` + eventAuditStage + `)),
  t.id,COALESCE(t.data->>'delivery_id',''),a.app_id,COALESCE(t.data->>'event_id',''),COALESCE(t.data->>'event_type',''),
  COALESCE(p.bot_open_id,''),COALESCE(p.payload,''),
- ` + eventAuditDelivered
+ ` + eventAuditOriginalDelivered
 	const joins = " LEFT JOIN consumers c ON c.id=t.consumer_id AND c.app_uuid=t.app_uuid" +
 		" LEFT JOIN event_audit_payloads p ON p.audit_id=t.id AND t.consumer_id IS NULL AND " + eventAuditStage + "='" + auditUpRX + "'"
 	steps, err := records(ctx, tx, "SELECT "+fields+eventAuditSource+joins+filter+" ORDER BY t.ts,t.id", args,
 		func(row scanner) (eventAuditStep, error) {
 			var step eventAuditStep
 			err := row.Scan(&step.RawMessage, &step.ID, &step.DeliveryID, &step.AppID, &step.EventID, &step.EventType,
-				&step.BotID, &step.RawEvent, &step.Delivered)
+				&step.BotID, &step.RawEvent, &step.OriginalDelivered)
 			return step, err
 		})
 	if err != nil {
@@ -201,7 +202,7 @@ func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q audi
 	delivered := map[string]bool{}
 	if consumer != nil {
 		for _, step := range steps {
-			if step.Delivered && step.DeliveryID != "" {
+			if step.OriginalDelivered && step.DeliveryID != "" {
 				delivered[step.DeliveryID] = true
 			}
 		}
@@ -236,7 +237,10 @@ func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q audi
 
 func auditPayloadAllowed(consumer consumerView, step eventAuditStep) bool {
 	rule, supported := eventScopeRules[step.EventType]
-	var envelope map[string]any
-	return supported && subscribed(consumer, step.EventType) && decodeJSON([]byte(step.RawEvent), &envelope) == nil &&
-		eventAllowed(consumer, rule, envelope, objectField(envelope, "event"), step.BotID)
+	if !supported || !subscribed(consumer, step.EventType) {
+		return false
+	}
+	envelope, err := decodeEventEnvelope([]byte(step.RawEvent))
+	return err == nil && eventAllowed(consumer, rule, objectField(envelope, "event"), step.BotID) &&
+		allowFields(consumer.Scopes, envelope, rule, "$", 0)
 }
