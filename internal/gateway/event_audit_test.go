@@ -113,8 +113,12 @@ func TestEventAuditGroupsAndScopesTimeline(t *testing.T) {
 		t.Fatal("missing delivery metadata", userDeliveries)
 	}
 	assertStages(steps(userDetail, 0), "up_rx", "down_tx", "down_rx", "up_tx")
-	if steps(userDetail, 0)[1].(map[string]any)["id"] != firstRow {
+	firstDelivery := steps(userDetail, 0)[1].(map[string]any)
+	if firstDelivery["id"] != firstRow {
 		t.Fatal("consumer timeline has a different consumer's audit", userDetail)
+	}
+	if firstDelivery["result"] != "transmitted" {
+		t.Fatal("consumer timeline did not normalize the legacy write result", firstDelivery)
 	}
 	assertStages(steps(userDetail, 1), "up_rx", "down_tx", "up_tx")
 	assertStages(steps(call(t, g, "GET", path+"/detail?id="+unnamedRow, "maintainer", "", 200), 0), "up_rx", "down_tx")
@@ -136,8 +140,9 @@ func TestEventAuditGroupsAndScopesTimeline(t *testing.T) {
 	if rows[1].(map[string]any)["consumer_name"] != "first" || rows[2].(map[string]any)["consumer_name"] != "second" {
 		t.Fatal("admin timeline should identify consumers", adminDetail)
 	}
-	if rows[5].(map[string]any)["ack_code"] != float64(200) {
-		t.Fatal("legacy ACK copies should keep the code", rows[5])
+	ackCopy := rows[5].(map[string]any)
+	if ackCopy["ack_code"] != float64(200) || ackCopy["result"] != "transmitted" {
+		t.Fatal("legacy ACK copy should keep the code and expose the current result", ackCopy)
 	}
 	page = call(t, g, "GET", adminPath+"?delivery_id="+delivery+"&stage=down_tx&from="+url.QueryEscape(copyTime), "admin", "", 200)
 	if page["total"] != float64(1) || page["data"].([]any)[0].(map[string]any)["id"] != copyID {
@@ -160,27 +165,29 @@ func TestEventAuditRawEventAccess(t *testing.T) {
 		payload = `{"event": {"sender":{"sender_type":"user","sender_id":{"user_id":"u_test"}},
  "message":{"chat_type":"group","mentions":[{"id":{"open_id":"ou_gateway_bot"}}]},"large_integer":9007199254740993}}`
 	)
-	written := auditEvent{app: app, id: newID(), eventID: eventID, eventType: messageReceiveEvent}
+	sent := auditEvent{app: app, id: newID(), eventID: eventID, eventType: messageReceiveEvent}
+	legacySent := auditEvent{app: app, id: newID(), eventID: eventID, eventType: messageReceiveEvent}
 	failed := auditEvent{app: app, id: newID(), eventID: eventID, eventType: messageReceiveEvent}
 	redacted := auditEvent{app: app, id: newID(), eventID: eventID, eventType: messageReceiveEvent}
-	for _, event := range []auditEvent{written, failed, redacted} {
+	for _, event := range []auditEvent{sent, legacySent, failed, redacted} {
 		g.eventRecord(eventAuditEntry{event: event, stage: auditUpRX, result: "received", raw: []byte(payload), botID: botID})
 	}
-	g.eventRecord(eventAuditEntry{event: written, consumer: consumer, stage: auditDownTX, result: "written"})
+	g.eventRecord(eventAuditEntry{event: sent, consumer: consumer, stage: auditDownTX, result: "transmitted"})
+	g.eventRecord(eventAuditEntry{event: legacySent, consumer: consumer, stage: auditDownTX, result: "written"})
 	g.eventRecord(eventAuditEntry{event: failed, consumer: consumer, stage: auditDownTX, result: "failed", reason: "downstream_write"})
-	g.eventRecord(eventAuditEntry{event: failed, consumer: consumer, stage: auditDownTX, result: "written", code: 200})
-	g.eventRecord(eventAuditEntry{event: redacted, consumer: consumer, stage: auditDownTX, result: "written", reason: reasonFieldsRedacted})
+	g.eventRecord(eventAuditEntry{event: failed, consumer: consumer, stage: auditDownTX, result: "transmitted", code: 200})
+	g.eventRecord(eventAuditEntry{event: redacted, consumer: consumer, stage: auditDownTX, result: "transmitted", reason: reasonFieldsRedacted})
 	var stored string
 	var hasInlinePayload bool
 	if err := g.db.QueryRowContext(t.Context(), `SELECT p.payload,t.data ? 'raw_event' FROM event_audit t
-	 JOIN event_audit_payloads p ON p.audit_id=t.id WHERE t.data->>'delivery_id'=$1`, written.id).Scan(&stored, &hasInlinePayload); err != nil || stored != payload || hasInlinePayload {
+	 JOIN event_audit_payloads p ON p.audit_id=t.id WHERE t.data->>'delivery_id'=$1`, sent.id).Scan(&stored, &hasInlinePayload); err != nil || stored != payload || hasInlinePayload {
 		t.Fatalf("raw payload was not persisted verbatim: %v", err)
 	}
 	assertRaw := func(detail map[string]any, wantByDelivery map[string]string) {
 		t.Helper()
 		rows := detail["deliveries"].([]any)
-		if len(rows) != 3 {
-			t.Fatal("expected three deliveries", rows)
+		if len(rows) != 4 {
+			t.Fatal("expected four deliveries", rows)
 		}
 		for _, record := range rows {
 			delivery := record.(map[string]any)
@@ -199,9 +206,9 @@ func TestEventAuditRawEventAccess(t *testing.T) {
 	query := "/events/detail?event_id=" + eventID
 	userPath := api + "/apps/" + testApp + "/consumers/" + consumer + query
 	adminPath := api + "/admin" + query
-	adminRaw := map[string]string{written.id: payload, failed.id: payload, redacted.id: payload}
+	adminRaw := map[string]string{sent.id: payload, legacySent.id: payload, failed.id: payload, redacted.id: payload}
 	assertRaw(call(t, g, "GET", adminPath, "admin", "", 200), adminRaw)
-	assertRaw(call(t, g, "GET", userPath, "maintainer", "", 200), map[string]string{written.id: payload})
+	assertRaw(call(t, g, "GET", userPath, "maintainer", "", 200), map[string]string{sent.id: payload, legacySent.id: payload})
 	call(t, g, "GET", userPath, "other", "", 403)
 	call(t, g, "PATCH", api+"/admin/apps/"+testApp+"/consumers/"+consumer, "admin", `{"scopes":["im:message.group_at_msg:readonly"]}`, 200)
 	assertRaw(call(t, g, "GET", userPath, "maintainer", "", 200), nil)

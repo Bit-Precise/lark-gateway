@@ -1540,7 +1540,7 @@ components:
       type: string
       enum:
       - received
-      - written
+      - transmitted
       - accepted
       - skipped
       - rejected
@@ -1548,7 +1548,7 @@ components:
       - failed
       description: |
         received 用于接收，accepted 用于接纳消费者回包，
-        written 表示向目标 WebSocket 写出。其余值描述网关的处理结果。
+        transmitted 表示网关成功发出 WebSocket 帧。其余值描述网关的处理结果。
     EventAuditStage:
       type: string
       enum:

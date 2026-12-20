@@ -183,6 +183,8 @@ const (
 	auditUpTX   = "up_tx"
 )
 
+const auditTransmitted = "transmitted"
+
 type eventAuditEntry struct {
 	event                                   auditEvent
 	consumer, stage, result, reason, source string

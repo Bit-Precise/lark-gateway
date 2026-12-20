@@ -2496,10 +2496,10 @@ components:
         down_tx 记录含 ack_code 时表示回包副本。
     EventAuditResult:
       type: string
-      enum: [received, written, accepted, skipped, rejected, timeout, failed]
+      enum: [received, transmitted, accepted, skipped, rejected, timeout, failed]
       description: |
         received 用于接收，accepted 用于接纳消费者回包，
-        written 表示向目标 WebSocket 写出。其余值描述网关的处理结果。
+        transmitted 表示网关成功发出 WebSocket 帧。其余值描述网关的处理结果。
     AuditId:
       type: string
       format: uuid

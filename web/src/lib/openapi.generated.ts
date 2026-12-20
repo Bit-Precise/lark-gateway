@@ -829,10 +829,10 @@ export interface components {
         EventAuditStage: "up_rx" | "down_tx" | "down_rx" | "up_tx";
         /**
          * @description received 用于接收，accepted 用于接纳消费者回包，
-         *     written 表示向目标 WebSocket 写出。其余值描述网关的处理结果。
+         *     transmitted 表示网关成功发出 WebSocket 帧。其余值描述网关的处理结果。
          * @enum {string}
          */
-        EventAuditResult: "received" | "written" | "accepted" | "skipped" | "rejected" | "timeout" | "failed";
+        EventAuditResult: "received" | "transmitted" | "accepted" | "skipped" | "rejected" | "timeout" | "failed";
         /**
          * Format: uuid
          * @description 网关生成的审计记录主键。

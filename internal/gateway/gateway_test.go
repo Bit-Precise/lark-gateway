@@ -554,7 +554,7 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 		if step["stage"] == "down_tx" && step["consumer_id"] == id {
 			found = true
 			want := `["$.event.message.mentions[].id.user_id","$.event.message.user_agent","$.event.sender.sender_id.user_id"]`
-			if !present || jsonText(trimmedKeys) != want || step["reason_code"] != "fields_redacted" {
+			if !present || jsonText(trimmedKeys) != want || step["reason_code"] != "fields_redacted" || step["result"] != "transmitted" {
 				t.Fatalf("unexpected trimmed field audit: %v", step)
 			}
 		} else if present {
@@ -563,6 +563,11 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("missing filtered delivery audit")
+	}
+	var sentSteps int
+	if err := g.db.QueryRowContext(ctx, `SELECT count(*) FROM event_audit
+		WHERE data->>'event_id'=$1 AND data->>'stage' IN ('down_tx','up_tx') AND data->>'result'='transmitted'`, "evt_filtered").Scan(&sentSteps); err != nil || sentSteps != 4 {
+		t.Fatalf("expected four transmitted steps in storage, got %d: %v", sentSteps, err)
 	}
 
 	for _, tc := range []struct {

@@ -247,7 +247,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 		consumer := down.consumer.ID
 		filtered, trimmed := filteredByConsumer[down]
 		frames := group.wire
-		entry := eventAuditEntry{event: audit, consumer: consumer, stage: auditDownTX, result: "written"}
+		entry := eventAuditEntry{event: audit, consumer: consumer, stage: auditDownTX, result: auditTransmitted}
 		if trimmed {
 			frames = filtered.frames
 			entry.reason = reasonFieldsRedacted
@@ -294,7 +294,7 @@ func (c *upstreamConnection) localACK(u *upstreams, d *delivery, code int, reaso
 	f := d.frame
 	f.headers = append(append([]header{}, f.headers...), header{"biz_rt", strconv.FormatInt(time.Since(d.deadline.Add(-ackWindow+70*time.Millisecond)).Milliseconds(), 10)})
 	f.payload = []byte(jsonText(map[string]int{"code": code}))
-	result := "written"
+	result := auditTransmitted
 	if err := c.write(f.bytes(), d.deadline); err != nil {
 		result = "failed"
 		reason = "upstream_write"
@@ -345,7 +345,7 @@ func (c *upstreamConnection) reply(u *upstreams, down *downstream, f frame, wire
 		u.s.queueEvent(d.event, down.consumer.ID, auditUpTX, "failed", "upstream_write", "consumer", result.Code)
 		return
 	}
-	u.s.queueEvent(d.event, down.consumer.ID, auditUpTX, "written", "", "consumer", result.Code)
+	u.s.queueEvent(d.event, down.consumer.ID, auditUpTX, auditTransmitted, "", "consumer", result.Code)
 	for _, other := range d.recipients {
 		if other == down {
 			continue
@@ -355,7 +355,7 @@ func (c *upstreamConnection) reply(u *upstreams, down *downstream, f frame, wire
 			continue
 		}
 		complete := func(err error) {
-			state := "written"
+			state := auditTransmitted
 			if err != nil {
 				state = "failed"
 			}

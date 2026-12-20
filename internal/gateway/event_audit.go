@@ -23,9 +23,12 @@ const eventAuditStage = `(CASE t.data->>'stage'
  WHEN 'reply_copy' THEN '` + auditDownTX + `'
  ELSE t.data->>'stage' END)`
 
+const eventAuditResult = `(CASE t.data->>'result' WHEN 'written' THEN '` + auditTransmitted + `'
+ ELSE t.data->>'result' END)`
+
 // Member access to the original payload requires a successful unredacted event write.
 const eventAuditOriginalDelivered = `COALESCE((t.data->>'stage' IN ('delivery','` + auditDownTX + `'))
- AND NOT (t.data ? 'ack_code') AND t.data->>'result'='written'
+ AND NOT (t.data ? 'ack_code') AND ` + eventAuditResult + `='` + auditTransmitted + `'
  AND COALESCE(t.data->>'reason_code','') <> '` + reasonFieldsRedacted + `',false)`
 
 type eventAuditSummary struct {
@@ -175,7 +178,7 @@ func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q audi
 		args = append(args, consumer.ID)
 	}
 	fields := "((" + eventAuditData + `) - ARRAY['app_id','delivery_id','event_id','event_type']) ||
- jsonb_strip_nulls(jsonb_build_object('consumer_name',c.name,'stage',` + eventAuditStage + `)),
+ jsonb_strip_nulls(jsonb_build_object('consumer_name',c.name,'stage',` + eventAuditStage + `,'result',` + eventAuditResult + `)),
  t.id,COALESCE(t.data->>'delivery_id',''),a.app_id,COALESCE(t.data->>'event_id',''),COALESCE(t.data->>'event_type',''),
  COALESCE(p.bot_open_id,''),COALESCE(p.payload,''),
  ` + eventAuditOriginalDelivered

@@ -1561,7 +1561,7 @@ function isEventAuditStage(value: string): value is EventAuditRecord["stage"] {
 
 const eventResultLabels: Record<EventAuditRecord["result"], string> = {
   received: "已接收",
-  written: "已写出",
+  transmitted: "已发送",
   accepted: "回包已接受",
   skipped: "已跳过",
   rejected: "已拒绝",
