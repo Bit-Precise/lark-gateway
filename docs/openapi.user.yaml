@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: lark-gateway · 普通用户 API
   version: 0.5.25-draft
-  description: 通过 GET /lark-gateway/api/v1/me 查看本人资料。其他接口按成员权限提供应用查询、消费者管理和审计。
+  description: 通过 GET /lark-gateway/api/v1/me 查看本人资料。其他接口按成员权限提供应用和消费者查询、凭据轮换、成员管理和审计。
 servers:
 - url: https://lark-gateway.example.com
   description: 部署时替换为网关域名
@@ -10,7 +10,7 @@ tags:
 - name: Identity
   description: 当前 OIDC 用户身份
 - name: Apps
-  description: 按成员权限查询应用、管理消费者和查看审计
+  description: 按成员权限查询应用和消费者、轮换凭据、管理成员及查看审计
 x-rbac:
   description: |
     用户以可信 OIDC 发行方的 issuer 和 subject 标识。网关为该组合分配稳定的 user_id。
@@ -28,8 +28,9 @@ x-rbac:
 
     - 全局 admin 可通过管理端接口管理所有应用和消费者，无需消费者成员身份。
       可创建、修改及软删除消费者、轮换其 App Secret，并管理消费者成员。
-    - maintainer 可管理所属消费者的配置、凭据、软删除和成员，并查看审计。
-    - developer 可管理所属消费者的配置、凭据和软删除，并查看审计及成员列表。
+      更新与软删除消费者在两套路由上均要求全局 admin。
+    - maintainer 可查看所属消费者的配置、连接状态和审计，轮换其 App Secret，并管理成员。
+    - developer 可查看所属消费者的配置、连接状态、审计和成员列表，并轮换其 App Secret。
       成员的添加、角色修改和移除由 maintainer 或全局 admin 执行。
     - 成员可读取所属应用的信息。应用列表和消费者列表只返回调用方可访问的记录。
     - /lark-gateway/api/v1/admin 下的接口均要求全局 admin。
@@ -396,7 +397,7 @@ paths:
       security:
       - userOidc:
         - openid
-      x-rbac: consumerMember
+      x-rbac: globalAdmin
       parameters:
       - $ref: '#/components/parameters/ConsoleWriteOrigin'
       - $ref: '#/components/parameters/ConsoleWriteRequest'
@@ -438,7 +439,7 @@ paths:
       security:
       - userOidc:
         - openid
-      x-rbac: consumerMember
+      x-rbac: globalAdmin
       parameters:
       - $ref: '#/components/parameters/ConsoleWriteOrigin'
       - $ref: '#/components/parameters/ConsoleWriteRequest'

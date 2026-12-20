@@ -4,6 +4,8 @@ lark-gateway 为每个飞书自建应用维护一条上游 WebSocket。消费者
 
 网关管理 API 的前缀为 `/lark-gateway/api/v1`，例如 `GET /lark-gateway/api/v1/me`。
 
+更新消费者配置和软删除消费者均要求全局管理员权限。消费者成员按角色查看配置和审计、轮换 App Secret 或管理成员。
+
 - [完整 OpenAPI](openapi.yaml) · [普通用户 API](docs/openapi.user.yaml) · [管理员 API](docs/openapi.admin.yaml)
 - [代理路由与授权规则](internal/gateway/permissions.go) · [WebSocket 事件规则](internal/gateway/events.go)
 

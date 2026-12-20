@@ -550,23 +550,21 @@ function PermissionChoices({
 
 function ConsumerPermissions({
   api,
-  admin,
   appId,
   consumer,
 }: {
   api: API
-  admin: boolean
   appId: string
   consumer?: Consumer
 }) {
   const [revision, setRevision] = useState(0)
   const load = useCallback(
     (signal: AbortSignal) =>
-      api(admin ? "adminGetConsumerOptions" : "getConsumerOptions", {
+      api("adminGetConsumerOptions", {
         path: { appId },
         signal,
       }),
-    [api, admin, appId]
+    [api, appId]
   )
   const result = useData(load, revision)
   const options = result?.value
@@ -1108,7 +1106,7 @@ function CreateConsumerPage({
               <CardTitle>权限与订阅</CardTitle>
             </CardHeader>
             <CardContent>
-              <ConsumerPermissions api={api} admin appId={app.app_id} />
+              <ConsumerPermissions api={api} appId={app.app_id} />
             </CardContent>
           </Card>
           <div className="grid items-start gap-4 lg:grid-cols-2">
@@ -2226,7 +2224,6 @@ export default function Console({
           <ConsumerBasics consumer={consumer} />
           <ConsumerPermissions
             api={api}
-            admin={admin}
             appId={consumer.app_id}
             consumer={consumer}
           />
@@ -2234,7 +2231,7 @@ export default function Console({
         </>
       ),
       run: async (data) => {
-        await api(admin ? "adminUpdateConsumer" : "updateConsumer", {
+        await api("adminUpdateConsumer", {
           path: { appId: consumer.app_id, consumerId: consumer.consumer_id },
           body: consumerPolicy(data),
         })
@@ -2448,12 +2445,14 @@ export default function Console({
                 {actions(
                   <>
                     <Status value={currentConsumer.status} />
-                    <Button
-                      variant="outline"
-                      onClick={() => consumerEditor(currentConsumer)}
-                    >
-                      修改配置
-                    </Button>
+                    {admin && (
+                      <Button
+                        variant="outline"
+                        onClick={() => consumerEditor(currentConsumer)}
+                      >
+                        修改配置
+                      </Button>
+                    )}
                     <Button
                       variant="outline"
                       onClick={() =>
@@ -2477,30 +2476,29 @@ export default function Console({
                     >
                       轮换 Secret
                     </Button>
-                    <Button
-                      variant="destructive"
-                      onClick={() =>
-                        confirm(
-                          "软删除消费者",
-                          "删除会撤销该消费者的凭据并关闭连接。",
-                          async () => {
-                            await api(
-                              admin ? "adminDeleteConsumer" : "deleteConsumer",
-                              {
+                    {admin && (
+                      <Button
+                        variant="destructive"
+                        onClick={() =>
+                          confirm(
+                            "软删除消费者",
+                            "删除会撤销该消费者的凭据并关闭连接。",
+                            async () => {
+                              await api("adminDeleteConsumer", {
                                 path: {
                                   appId: appId!,
                                   consumerId,
                                 },
-                              }
-                            )
-                            void navigate(appPath, { replace: true })
-                            return undefined
-                          }
-                        )
-                      }
-                    >
-                      删除消费者
-                    </Button>
+                              })
+                              void navigate(appPath, { replace: true })
+                              return undefined
+                            }
+                          )
+                        }
+                      >
+                        删除消费者
+                      </Button>
+                    )}
                   </>
                 )}
               </div>

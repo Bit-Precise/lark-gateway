@@ -178,8 +178,46 @@ func TestManagementLifecycle(t *testing.T) {
 	call(t, g, "POST", ordinary+"/members", "developer", `{"user_id":"`+developer+`","role":"maintainer"}`, 403)
 	call(t, g, "GET", ordinary+"/websockets", "developer", "", 200)
 	call(t, g, "GET", admin+"/websockets", "developer", "", 403)
-	call(t, g, "PATCH", ordinary, "developer", `{"consumer_name":"new name","chat_ids":null}`, 400)
-	call(t, g, "PATCH", ordinary, "developer", `{"consumer_name":"new name"}`, 200)
+	const changes = `{"consumer_name":"new name","event_types":["im.message.receive_v1"],"scopes":["im:message.group_msg"]}`
+	checkWrite := func(method, path, role, mode, body string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+role)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("X-Lark-Gateway-Mode", mode)
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatalf("%s %s as %s in %q mode: got %d, want %d", method, path, role, mode, w.Code, want)
+		}
+	}
+	for _, operation := range []struct{ method, body string }{
+		{http.MethodPatch, changes},
+		{http.MethodDelete, ""},
+	} {
+		for _, path := range []string{ordinary, admin} {
+			call(t, g, operation.method, path, "", operation.body, http.StatusUnauthorized)
+			for _, role := range []string{"maintainer", "developer"} {
+				checkWrite(operation.method, path, role, "admin", operation.body, http.StatusForbidden)
+			}
+			checkWrite(operation.method, path, "admin", "user", operation.body, http.StatusForbidden)
+		}
+	}
+	unchanged := call(t, g, "GET", ordinary, "developer", "", 200)
+	if unchanged["status"] != "enabled" || unchanged["consumer_name"] != "responder" ||
+		jsonText(unchanged["event_types"]) != "[]" || jsonText(unchanged["scopes"]) != "[]" {
+		t.Fatal("rejected writes changed the consumer", unchanged)
+	}
+	call(t, g, "PATCH", admin, "admin", `{"consumer_name":"new name","chat_ids":null}`, 400)
+	updated := call(t, g, "PATCH", admin, "admin", changes, 200)
+	if updated["consumer_name"] != "new name" || jsonText(updated["event_types"]) != `["im.message.receive_v1"]` ||
+		jsonText(updated["scopes"]) != `["im:message.group_msg"]` {
+		t.Fatal("admin did not update consumer configuration", updated)
+	}
+	call(t, g, "PATCH", ordinary, "admin", changes, 200)
+	call(t, g, "POST", ordinary+"/rotate-secret", "developer", "", 200)
 	secret := call(t, g, "POST", admin+"/rotate-secret", "admin", "", 200)
 	if len(secret) != 1 || len(secret["app_secret"].(string)) < 32 {
 		t.Fatal("rotation response did not contain exactly one secret")
@@ -189,6 +227,7 @@ func TestManagementLifecycle(t *testing.T) {
 	call(t, g, "DELETE", admin+"/members/"+developer, "admin", "", 204)
 	call(t, g, "GET", ordinary, "developer", "", 403)
 	call(t, g, "DELETE", admin, "admin", "", 204)
+	call(t, g, "DELETE", ordinary, "admin", "", 204)
 	call(t, g, "GET", admin+"/websockets", "admin", "", 404)
 	call(t, g, "DELETE", api+"/admin/apps/"+testApp, "admin", "", 204)
 	call(t, g, "DELETE", api+"/admin/apps/"+testApp, "admin", "", 204)

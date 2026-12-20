@@ -84,8 +84,8 @@ def main():
         filename="openapi.user.yaml",
         title="lark-gateway · 普通用户 API",
         description=(
-            "通过 GET /lark-gateway/api/v1/me 查看本人资料。其他接口按成员权限提供应用查询、"
-            "消费者管理和审计。"
+            "通过 GET /lark-gateway/api/v1/me 查看本人资料。其他接口按成员权限提供应用和消费者查询、"
+            "凭据轮换、成员管理和审计。"
         ),
         path_pattern=r"^/lark-gateway/(?:auth/(?:login(?:/callback)?|logout)$|api/v1/(?:me$|apps(?:/|$)))",
         tags={"Identity", "Apps"},

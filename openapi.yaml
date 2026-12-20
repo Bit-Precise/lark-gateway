@@ -9,12 +9,12 @@ info:
     管理员通过 HTTPS 提交真实飞书 App Secret 注册应用，网关加密持久化凭据。
 
     网关管理 API 使用 /lark-gateway/api/v1 前缀。用户通过 /lark-gateway/api/v1/apps
-    查看自己可访问的应用、管理所属消费者和查询审计。
+    查看自己可访问的应用和消费者、轮换消费者凭据及查询审计。
     /lark-gateway/api/v1/admin 提供全局 admin 的管理与审计入口。
     普通用户和全局管理员的独立 OpenAPI 文档位于 docs/openapi.user.yaml
     和 docs/openapi.admin.yaml，由 python3 docs/build-openapi-views.py 从本文件生成。
-    真人通过 OIDC 认证。全局 admin 管理应用和创建消费者。消费者成员分为
-    maintainer 和 developer，两者都能管理所属消费者。maintainer 和全局 admin 可管理成员。
+    真人通过 OIDC 认证。全局 admin 管理应用，并创建、更新和软删除消费者。
+    消费者成员分为 maintainer 和 developer。maintainer 和全局 admin 可管理成员。
     所有消费者使用同一套 SDK 握手及 pbbp2 二进制协议。event_types 决定订阅哪些事件，
     allow_websocket_response 决定消费者能否为实际收到的事件向飞书回 ACK 或同步回调结果。
     飞书业务 OpenAPI 根据 HTTP 方法和路径查权限，通过后原样流式转发。
@@ -34,7 +34,7 @@ tags:
   - name: Identity
     description: 当前 OIDC 用户身份
   - name: Apps
-    description: 按成员权限查询应用、管理消费者和查看审计
+    description: 按成员权限查询应用和消费者、轮换凭据、管理成员及查看审计
   - name: Admin
     description: 全局 admin 管理应用、消费者及其成员，查询用户、连接状态和应用审计
 
@@ -55,8 +55,9 @@ x-rbac:
 
     - 全局 admin 可通过管理端接口管理所有应用和消费者，无需消费者成员身份。
       可创建、修改及软删除消费者、轮换其 App Secret，并管理消费者成员。
-    - maintainer 可管理所属消费者的配置、凭据、软删除和成员，并查看审计。
-    - developer 可管理所属消费者的配置、凭据和软删除，并查看审计及成员列表。
+      更新与软删除消费者在两套路由上均要求全局 admin。
+    - maintainer 可查看所属消费者的配置、连接状态和审计，轮换其 App Secret，并管理成员。
+    - developer 可查看所属消费者的配置、连接状态、审计和成员列表，并轮换其 App Secret。
       成员的添加、角色修改和移除由 maintainer 或全局 admin 执行。
     - 成员可读取所属应用的信息。应用列表和消费者列表只返回调用方可访问的记录。
     - /lark-gateway/api/v1/admin 下的接口均要求全局 admin。
@@ -806,7 +807,7 @@ paths:
         已经提交给飞书的请求可能继续执行。
       security:
         - userOidc: [openid]
-      x-rbac: consumerMember
+      x-rbac: globalAdmin
       parameters:
         - $ref: '#/components/parameters/ConsoleWriteOrigin'
         - $ref: '#/components/parameters/ConsoleWriteRequest'
@@ -846,7 +847,7 @@ paths:
         该消费者从上行权限的唯一性检查中移除。重复操作保留首次删除时间。
       security:
         - userOidc: [openid]
-      x-rbac: consumerMember
+      x-rbac: globalAdmin
       parameters:
         - $ref: '#/components/parameters/ConsoleWriteOrigin'
         - $ref: '#/components/parameters/ConsoleWriteRequest'
