@@ -30,6 +30,14 @@ func (q *auditQuery) match(condition string, value any) {
 	q.filters = append(q.filters, condition+bind(len(q.args)))
 }
 
+func (q *auditQuery) filterChats(ids []string) {
+	if ids == nil {
+		return
+	}
+	q.args = append(q.args, ids)
+	q.filters = append(q.filters, "(NULLIF(t.data->>'chat_id','') IS NULL OR t.data->>'chat_id' = ANY("+bind(len(q.args))+"::text[]))")
+}
+
 func (q auditQuery) where() string {
 	if len(q.filters) == 0 {
 		return ""
@@ -120,6 +128,7 @@ func (s *Server) requestAudit(admin, detail bool) action {
 			}
 			q.match("t.app_uuid=", consumer.AppUUID)
 			q.match("t.consumer_id=", consumer.ID)
+			q.filterChats(consumer.AllowedChats)
 		}
 		if detail {
 			record, err := scanAudit(s.db.QueryRowContext(ctx, "SELECT t.data"+requestAuditSource+q.where(), q.args...))
@@ -173,6 +182,7 @@ func amongst(s string, values ...string) bool {
 type auditEvent struct {
 	app                                        appRow
 	id, eventType, eventID, messageID, traceID string
+	chatID                                     string
 }
 
 const (
@@ -239,6 +249,7 @@ func (s *Server) eventRecord(entry eventAuditEntry) {
 	for key, value := range map[string]string{
 		"consumer_id": entry.consumer, "delivery_id": ev.id, "event_type": ev.eventType, "event_id": ev.eventID,
 		"transport_message_id": ev.messageID, "trace_id": ev.traceID, "reason_code": entry.reason, "ack_source": entry.source,
+		"chat_id": ev.chatID,
 	} {
 		if value != "" {
 			data[key] = value

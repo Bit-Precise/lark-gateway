@@ -49,6 +49,7 @@ func (s *Server) eventAuditHandler(admin, detail bool) action {
 			}
 			q.match("t.app_uuid=", current.AppUUID)
 			q.match("t.consumer_id=", current.ID)
+			q.filterChats(current.AllowedChats)
 			consumer = &current
 		}
 		if detail {
@@ -115,7 +116,7 @@ type eventAuditGroup struct {
 type eventAuditStep struct {
 	json.RawMessage
 	ID, DeliveryID, AppID, EventID, EventType string
-	BotID, RawEvent                           string
+	ChatID, BotID, RawEvent                   string
 	OriginalDelivered                         bool
 }
 
@@ -148,29 +149,32 @@ func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q audi
 		return problem(409, "ambiguous_audit_id", "multiple applications match the Feishu event ID")
 	}
 	group := groups[0]
-	args := []any{group.appUUID, group.key}
-	filter := " WHERE t.app_uuid=$1 AND " + eventAuditKey + "=$2"
+	stepsQuery := auditQuery{
+		args:    []any{group.appUUID, group.key},
+		filters: []string{"t.app_uuid=$1", eventAuditKey + "=$2"},
+	}
 	if consumer != nil {
 		// App-level records are visible only for a delivery already visible
 		// to this consumer. Other consumers' rows stay outside its scope.
-		filter += ` AND (t.consumer_id=$3 OR (t.consumer_id IS NULL
- AND t.data->>'stage' IN ('` + auditUpRX + `','` + auditUpTX + `')
+		stepsQuery.filters = append(stepsQuery.filters, `(t.consumer_id=$3 OR (t.consumer_id IS NULL
+ AND t.data->>'stage' IN ('`+auditUpRX+`','`+auditUpTX+`')
  AND EXISTS (SELECT 1 FROM event_audit t_consumer WHERE t_consumer.app_uuid=t.app_uuid
-  AND t_consumer.consumer_id=$3 AND t_consumer.data->>'delivery_id'=NULLIF(t.data->>'delivery_id',''))))`
-		args = append(args, consumer.ID)
+  AND t_consumer.consumer_id=$3 AND t_consumer.data->>'delivery_id'=NULLIF(t.data->>'delivery_id',''))))`)
+		stepsQuery.args = append(stepsQuery.args, consumer.ID)
+		stepsQuery.filterChats(consumer.AllowedChats)
 	}
 	fields := `(t.data - ARRAY['app_id','delivery_id','event_id','event_type']) ||
  jsonb_strip_nulls(jsonb_build_object('consumer_name',c.name)),
  t.id,COALESCE(t.data->>'delivery_id',''),a.app_id,COALESCE(t.data->>'event_id',''),COALESCE(t.data->>'event_type',''),
- COALESCE(p.bot_open_id,''),COALESCE(p.payload,''),
+ COALESCE(t.data->>'chat_id',''),COALESCE(p.bot_open_id,''),COALESCE(p.payload,''),
  ` + eventAuditOriginalDelivered
 	const joins = " LEFT JOIN consumers c ON c.id=t.consumer_id AND c.app_uuid=t.app_uuid" +
 		" LEFT JOIN event_audit_payloads p ON p.audit_id=t.id AND t.consumer_id IS NULL AND t.data->>'stage'='" + auditUpRX + "'"
-	steps, err := records(ctx, tx, "SELECT "+fields+eventAuditSource+joins+filter+" ORDER BY t.ts,t.id", args,
+	steps, err := records(ctx, tx, "SELECT "+fields+eventAuditSource+joins+stepsQuery.where()+" ORDER BY t.ts,t.id", stepsQuery.args,
 		func(row scanner) (eventAuditStep, error) {
 			var step eventAuditStep
 			err := row.Scan(&step.RawMessage, &step.ID, &step.DeliveryID, &step.AppID, &step.EventID, &step.EventType,
-				&step.BotID, &step.RawEvent, &step.OriginalDelivered)
+				&step.ChatID, &step.BotID, &step.RawEvent, &step.OriginalDelivered)
 			return step, err
 		})
 	if err != nil {
@@ -224,8 +228,17 @@ func auditPayloadAllowed(consumer consumerView, step eventAuditStep) bool {
 	if !subscribed(consumer, step.EventType) {
 		return false
 	}
+	if step.ChatID != "" && !consumer.allowsChat(step.ChatID) {
+		return false
+	}
 	rule := eventScopeRules[step.EventType]
 	envelope, err := decodeEventEnvelope([]byte(step.RawEvent))
-	return err == nil && eventAllowed(consumer, rule, objectField(envelope, "event"), step.BotID) &&
-		allowFields(consumer.Scopes, envelope, rule, "$", 0)
+	if err != nil {
+		return false
+	}
+	event := objectField(envelope, "event")
+	if !resolveEventChatScope(step.EventType, event).allowedFor(consumer) {
+		return false
+	}
+	return eventAllowed(consumer, rule, event, step.BotID) && allowFields(consumer.Scopes, envelope, rule, "$", 0)
 }

@@ -123,6 +123,7 @@ import {
 import {
   type API,
   type App,
+  type AppChat,
   type Consumer,
   type ConsumerOption,
   type EventAuditDetails,
@@ -977,16 +978,202 @@ function ConsumerBasics({ consumer }: { consumer?: Consumer }) {
   )
 }
 
-function ConsumerResponseField({ consumer }: { consumer?: Consumer }) {
+function ChatChoices({
+  api,
+  appId,
+  selected,
+  onChange,
+}: {
+  api: API
+  appId: string
+  selected: string[]
+  onChange: (id: string, checked: boolean) => void
+}) {
+  const [query, setQuery] = useState("")
+  const [search, setSearch] = useState("")
+  const [page, setPage] = useState(1)
+  const [revision, setRevision] = useState(0)
+  const [known, setKnown] = useState<Record<string, AppChat>>({})
+  useEffect(() => {
+    const next = query.trim()
+    if (search === next) return
+    const timer = window.setTimeout(() => {
+      setSearch(next)
+      setPage(1)
+    }, 250)
+    return () => window.clearTimeout(timer)
+  }, [query, search])
+  const request = useCallback(
+    (signal: AbortSignal) =>
+      api("adminListAppChats", {
+        path: { appId },
+        query: {
+          query: search || undefined,
+          page,
+          page_size: 20,
+        },
+        signal,
+      }),
+    [api, appId, page, search]
+  )
+  const state = useData(request, revision)
+  const result = query.trim() === search ? state : undefined
+  const value = result?.value
+  const chats = value?.data ?? []
+  const pageCount = value
+    ? Math.max(1, Math.ceil(value.total / value.page_size))
+    : 1
+  const visible = new Map(chats.map((chat) => [chat.chat_id, chat]))
+  const choices = [
+    ...Array.from(new Set(selected))
+      .filter((id) => !visible.has(id))
+      .map((id) => known[id] ?? { chat_id: id, name: "" }),
+    ...chats,
+  ]
   return (
-    <Field orientation="horizontal">
-      <Switch
-        name="respond"
-        defaultChecked={consumer?.allow_websocket_response}
-        id="respond"
+    <FieldSet className="gap-2">
+      <FieldLegend variant="label">允许的群聊</FieldLegend>
+      <SearchInput label="按群名或群 ID 搜索" query={query} onChange={setQuery} />
+      {!result && <Skeleton aria-label="正在读取群聊" className="h-9 w-full" />}
+      {result?.error && (
+        <div className="space-y-2">
+          <ErrorAlert message={result.error} />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setRevision((value) => value + 1)}
+          >
+            重试群聊查询
+          </Button>
+        </div>
+      )}
+      {result?.value && chats.length === 0 && (
+        <FieldDescription>没有匹配的群聊</FieldDescription>
+      )}
+      <ChoiceList
+        className="h-56"
+        selected={selected}
+        options={choices.map((chat) => ({
+          value: chat.chat_id,
+          label: (
+            <>
+              <Avatar size="sm">
+                <AvatarImage
+                  src={chat.avatar_url}
+                  referrerPolicy="no-referrer"
+                />
+                <AvatarFallback>
+                  {Array.from(chat.name)[0] || "群"}
+                </AvatarFallback>
+              </Avatar>
+              <span className="wrap-anywhere">{chat.name || chat.chat_id}</span>
+            </>
+          ),
+          description: chat.description ? (
+            <>
+              <span
+                className="line-clamp-2 whitespace-pre-line"
+                title={chat.description}
+              >
+                {chat.description}
+              </span>
+              {chat.name && <span className="block">{chat.chat_id}</span>}
+            </>
+          ) : chat.name ? (
+            chat.chat_id
+          ) : undefined,
+        }))}
+        onChange={(id, checked) => {
+          const chat = visible.get(id)
+          if (checked && chat) setKnown((value) => ({ ...value, [id]: chat }))
+          onChange(id, checked)
+        }}
       />
-      <FieldLabel htmlFor="respond">允许 WebSocket 回包</FieldLabel>
-    </Field>
+      <div className="flex items-center justify-between gap-2">
+        <FieldDescription>已选择 {new Set(selected).size} 个群</FieldDescription>
+        {(page > 1 || pageCount > 1) && (
+          <div className="flex items-center gap-2">
+            <FieldDescription>第 {page} / {pageCount} 页</FieldDescription>
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-sm"
+              aria-label="群聊上一页"
+              disabled={page === 1}
+              onClick={() => setPage(page - 1)}
+            >
+              <ChevronLeft />
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-sm"
+              aria-label="群聊下一页"
+              disabled={page >= pageCount}
+              onClick={() => setPage(page + 1)}
+            >
+              <ChevronRight />
+            </Button>
+          </div>
+        )}
+      </div>
+    </FieldSet>
+  )
+}
+
+function ConsumerChatAccess({
+  api,
+  appId,
+  consumer,
+}: {
+  api: API
+  appId: string
+  consumer?: Consumer
+}) {
+  const [restricted, setRestricted] = useState(
+    consumer?.allowed_chat_ids != null
+  )
+  const [chatIds, setChatIds] = useState<string[]>(
+    consumer?.allowed_chat_ids ?? []
+  )
+  return (
+    <FieldGroup className="gap-4">
+      <Field orientation="horizontal">
+        <Switch
+          name="restrict_chats"
+          checked={restricted}
+          onCheckedChange={setRestricted}
+          id="restrict-chats"
+        />
+        <FieldLabel htmlFor="restrict-chats">限制可访问的指定群聊</FieldLabel>
+      </Field>
+      {restricted && (
+        <>
+          <ChatChoices
+            api={api}
+            appId={appId}
+            selected={chatIds}
+            onChange={(id, checked) =>
+              setChatIds((selected) =>
+                checked ? [...selected, id] : selected.filter((chat) => chat !== id)
+              )
+            }
+          />
+          {chatIds.map((id) => (
+            <input key={id} type="hidden" name="allowed_chat_ids" value={id} />
+          ))}
+        </>
+      )}
+      <Field orientation="horizontal" hidden={restricted}>
+        <Switch
+          name="respond"
+          defaultChecked={consumer?.allow_websocket_response}
+          id="respond"
+        />
+        <FieldLabel htmlFor="respond">允许 WebSocket 回包</FieldLabel>
+      </Field>
+    </FieldGroup>
   )
 }
 
@@ -995,12 +1182,16 @@ function consumerPolicy(data: FormData) {
   if (!name.trim() || Array.from(name).length > 128) {
     throw new Error("消费者名称须包含非空白字符，且最多 128 个字符。")
   }
+  const restricted = data.get("restrict_chats") === "on"
   return {
     consumer_name: name,
     status: selectedStatus(data),
     scopes: data.getAll("scopes").map(String),
     event_types: data.getAll("events").map(String),
-    allow_websocket_response: data.get("respond") === "on",
+    allow_websocket_response: !restricted && data.get("respond") === "on",
+    allowed_chat_ids: restricted
+      ? data.getAll("allowed_chat_ids").map(String)
+      : null,
   }
 }
 
@@ -1112,12 +1303,10 @@ function CreateConsumerPage({
           <div className="grid items-start gap-4 lg:grid-cols-2">
             <Card>
               <CardHeader>
-                <CardTitle>WebSocket 投递</CardTitle>
+                <CardTitle>群聊与 WebSocket</CardTitle>
               </CardHeader>
               <CardContent>
-                <FieldGroup className="gap-4">
-                  <ConsumerResponseField />
-                </FieldGroup>
+                <ConsumerChatAccess api={api} appId={app.app_id} />
               </CardContent>
             </Card>
             <Card>
@@ -1371,6 +1560,7 @@ const auditFieldLabels: Record<string, string> = {
   app_id: "飞书 App ID",
   consumer_id: "消费者 ID",
   consumer_name: "消费者",
+  chat_id: "群聊 ID",
   occurred_at: "事件时间",
   started_at: "请求时间",
   event_type: "事件类型",
@@ -2227,7 +2417,11 @@ export default function Console({
             appId={consumer.app_id}
             consumer={consumer}
           />
-          <ConsumerResponseField consumer={consumer} />
+          <ConsumerChatAccess
+            api={api}
+            appId={consumer.app_id}
+            consumer={consumer}
+          />
         </>
       ),
       run: async (data) => {
@@ -2527,6 +2721,15 @@ export default function Console({
                       {currentConsumer.allow_websocket_response
                         ? "允许"
                         : "关闭"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">群聊访问范围</div>
+                    <div className="wrap-anywhere">
+                      {currentConsumer.allowed_chat_ids == null
+                        ? "按飞书 scopes 授权"
+                        : currentConsumer.allowed_chat_ids.join("、") ||
+                          "允许访问零个群"}
                     </div>
                   </div>
                 </CardContent>

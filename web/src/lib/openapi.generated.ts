@@ -542,6 +542,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/lark-gateway/api/v1/admin/apps/{appId}/chats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 全局管理员查询应用机器人已加入的群聊
+         * @description 网关使用 `appId` 对应飞书应用的 `tenant_access_token`，逐页调用飞书
+         *     [`GET /open-apis/im/v1/chats`](https://open.feishu.cn/document/server-docs/group/chat/list)，获取该机器人已加入的群。
+         *     按群名或 chat_id 做不区分大小写的子串搜索，返回群 ID、群名、群描述和头像 URL。
+         *     先搜索再计算 total 和分页。页码超出结果范围时返回空 data 和当前 total。
+         */
+        get: operations["adminListAppChats"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/lark-gateway/api/v1/admin/apps/{appId}/consumers": {
         parameters: {
             query?: never;
@@ -925,6 +948,8 @@ export interface components {
             consumer_id?: components["schemas"]["ConsumerId"];
             /** @description 消费者当前的显示名称。 */
             consumer_name?: string;
+            /** @description 从受支持的群聊消息事件中识别的群 ID。 */
+            chat_id?: components["schemas"]["ChatId"];
             /** @description pbbp2 传输头中的 message_id。 */
             transport_message_id?: string;
             /** @description pbbp2 传输头中的 trace_id。飞书提供时返回。 */
@@ -946,7 +971,7 @@ export interface components {
              *     ]
              */
             redacted_fields?: string[];
-            /** @description 由网关生成的原因码。投递成功但省略了字段时为 fields_redacted，跳过或失败时可能为 scope_denied、consumer_offline 或 ack_timeout。 */
+            /** @description 由网关生成的原因码。投递成功但省略了字段时为 fields_redacted，跳过或失败时可能为 scope_denied、chat_scope_denied、consumer_offline 或 ack_timeout。 */
             reason_code?: string;
         };
         /**
@@ -971,6 +996,8 @@ export interface components {
             started_at: string;
             app_id: components["schemas"]["AppId"];
             consumer_id?: components["schemas"]["ConsumerId"];
+            /** @description 启用群白名单的消费者请求中，可确定的单一目标群 ID。 */
+            chat_id?: components["schemas"]["ChatId"];
             client_ip: components["schemas"]["ClientIp"];
             user_agent: components["schemas"]["UserAgent"];
             method: string;
@@ -992,7 +1019,7 @@ export interface components {
             upstream_http_status?: number;
             /** @description 从网关接收请求到该次请求结束的耗时，单位为毫秒。 */
             duration?: number;
-            /** @description 由网关生成的原因码，例如 route_denied、scope_denied 或 upstream_timeout。 */
+            /** @description 由网关生成的原因码，例如 route_denied、scope_denied 或 chat_scope_denied。 */
             reason_code?: string;
         };
         /**
@@ -1120,10 +1147,25 @@ export interface components {
              */
             upstream_state: "connecting" | "connected" | "disconnected" | "disabled";
         };
+        ChatId: string;
+        AppChat: {
+            chat_id: components["schemas"]["ChatId"];
+            name: string;
+            /** Format: uri */
+            avatar_url?: string;
+            /** @description 飞书返回的群描述。为空时省略。 */
+            description?: string;
+        };
+        /**
+         * @description null 表示沿用 scope 授权。数组启用群聊白名单限制，空数组表示允许访问零个群（非 IM 路由与单聊仍按 scope 授权）。
+         *     启用时 allow_websocket_response 须为 false。更新时数组整组替换，省略字段保留原值。
+         */
+        AllowedChatIds: components["schemas"]["ChatId"][] | null;
         ConsumerPolicy: {
             /** @default false */
             allow_websocket_response?: components["schemas"]["AllowWebSocketResponse"];
             scopes: components["schemas"]["Scopes"];
+            allowed_chat_ids?: components["schemas"]["AllowedChatIds"];
         };
         CreateConsumer: components["schemas"]["ConsumerPolicy"] & {
             consumer_name: components["schemas"]["ConsumerName"];
@@ -1139,6 +1181,7 @@ export interface components {
             event_types?: components["schemas"]["EventTypes"];
             allow_websocket_response?: components["schemas"]["AllowWebSocketResponse"];
             scopes?: components["schemas"]["Scopes"];
+            allowed_chat_ids?: components["schemas"]["AllowedChatIds"];
         };
         Consumer: components["schemas"]["ConsumerPolicy"] & {
             app_id: components["schemas"]["AppId"];
@@ -1281,6 +1324,36 @@ export interface components {
                 "application/json": components["schemas"]["ConsumerOptions"];
             };
         };
+        /** @description 机器人已加入的群聊列表 */
+        AppChatList: {
+            headers: {
+                "Cache-Control": components["headers"]["NoStore"];
+                [name: string]: unknown;
+            };
+            content: {
+                /**
+                 * @example {
+                 *       "data": [
+                 *         {
+                 *           "chat_id": "oc_a0553eda9014c201e6969b478895c230",
+                 *           "name": "网关值班群",
+                 *           "avatar_url": "https://example.com/avatars/chat.png",
+                 *           "description": "网关告警和值班交接"
+                 *         }
+                 *       ],
+                 *       "total": 1,
+                 *       "page": 1,
+                 *       "page_size": 50
+                 *     }
+                 */
+                "application/json": {
+                    data: components["schemas"]["AppChat"][];
+                    total: components["schemas"]["TotalCount"];
+                    page: components["schemas"]["Page"];
+                    page_size: components["schemas"]["PageSize"];
+                };
+            };
+        };
         /** @description 消费者列表 */
         ConsumerList: {
             headers: {
@@ -1302,7 +1375,10 @@ export interface components {
                  *           "scopes": [
                  *             "im:message.group_at_msg:readonly"
                  *           ],
-                 *           "allow_websocket_response": false
+                 *           "allow_websocket_response": false,
+                 *           "allowed_chat_ids": [
+                 *             "oc_a0553eda9014c201e6969b478895c230"
+                 *           ]
                  *         }
                  *       ],
                  *       "total": 1,
@@ -2525,6 +2601,34 @@ export interface operations {
             503: components["responses"]["GatewayUnavailable"];
         };
     };
+    adminListAppChats: {
+        parameters: {
+            query?: {
+                /**
+                 * @description 从 1 开始，可直接指定页码。超出结果范围时返回空 data 和当前 total。
+                 *     无效分页参数返回 HTTP 400。
+                 */
+                page?: components["parameters"]["Page"];
+                page_size?: components["parameters"]["PageSize"];
+                /** @description 群名或 chat_id 关键词。 */
+                query?: string;
+            };
+            header?: never;
+            path: {
+                appId: components["parameters"]["AppId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["AppChatList"];
+            400: components["responses"]["GatewayBadRequest"];
+            401: components["responses"]["GatewayUnauthenticated"];
+            403: components["responses"]["GatewayForbidden"];
+            404: components["responses"]["GatewayNotFound"];
+            503: components["responses"]["GatewayUnavailable"];
+        };
+    };
     adminListConsumers: {
         parameters: {
             query?: {
@@ -2593,6 +2697,7 @@ export interface operations {
                      *           "card.action.trigger"
                      *         ],
                      *         "allow_websocket_response": true,
+                     *         "allowed_chat_ids": null,
                      *         "scopes": [
                      *           "im:message",
                      *           "im:message.group_at_msg:readonly",
@@ -3053,6 +3158,7 @@ export const operationsById = {
   updateApp: ["patch", "/lark-gateway/api/v1/admin/apps/{appId}"],
   deleteApp: ["delete", "/lark-gateway/api/v1/admin/apps/{appId}"],
   adminGetConsumerOptions: ["get", "/lark-gateway/api/v1/admin/apps/{appId}/options"],
+  adminListAppChats: ["get", "/lark-gateway/api/v1/admin/apps/{appId}/chats"],
   adminListConsumers: ["get", "/lark-gateway/api/v1/admin/apps/{appId}/consumers"],
   createConsumer: ["post", "/lark-gateway/api/v1/admin/apps/{appId}/consumers"],
   adminGetConsumer: ["get", "/lark-gateway/api/v1/admin/apps/{appId}/consumers/{consumerId}"],

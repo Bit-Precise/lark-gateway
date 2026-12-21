@@ -15,6 +15,7 @@ type consumerChanges struct {
 	EventTypes    optional[[]string] `json:"event_types"`
 	Scopes        optional[[]string] `json:"scopes"`
 	AllowResponse optional[*bool]    `json:"allow_websocket_response"`
+	AllowedChats  optional[[]string] `json:"allowed_chat_ids" nullable:"true"`
 }
 
 func uniqueValid(list []string, accept func(string) bool) bool {
@@ -29,7 +30,7 @@ func uniqueValid(list []string, accept func(string) bool) bool {
 }
 
 func (in consumerChanges) apply(c *consumerView, create bool) error {
-	if !in.Name.Set && !in.Status.Set && !in.EventTypes.Set && !in.Scopes.Set && !in.AllowResponse.Set {
+	if !in.Name.Set && !in.Status.Set && !in.EventTypes.Set && !in.Scopes.Set && !in.AllowResponse.Set && !in.AllowedChats.Set {
 		return errInvalid
 	}
 	if create && (!in.Name.Set || !in.EventTypes.Set || !in.Scopes.Set) {
@@ -64,6 +65,15 @@ func (in consumerChanges) apply(c *consumerView, create bool) error {
 			return errInvalid
 		}
 		c.AllowResponse = *in.AllowResponse.Value
+	}
+	if in.AllowedChats.Set {
+		if !uniqueValid(in.AllowedChats.Value, chatIDPattern.MatchString) {
+			return errInvalid
+		}
+		c.AllowedChats = in.AllowedChats.Value
+	}
+	if c.AllowedChats != nil && c.AllowResponse {
+		return problem(400, "chat_scope_response_conflict", "a chat-restricted consumer cannot respond over WebSocket")
 	}
 	return nil
 }
@@ -158,8 +168,9 @@ func (s *Server) createConsumer(w http.ResponseWriter, r *http.Request, u user) 
 	}
 	c.AppUUID, c.AppID, c.AppStatus = a.ID, a.AppID, a.Status
 	secret := newSecret()
-	_, err = tx.ExecContext(ctx, `INSERT INTO consumers(id,app_uuid,name,status,secret_hash,allow_response,event_types,scopes)
-	VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, c.ID, a.ID, c.Name, c.Status, digest(secret), c.AllowResponse, jsonText(c.EventTypes), jsonText(c.Scopes))
+	_, err = tx.ExecContext(ctx, `INSERT INTO consumers(id,app_uuid,name,status,secret_hash,allow_response,event_types,scopes,allowed_chat_ids)
+	VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, c.ID, a.ID, c.Name, c.Status, digest(secret), c.AllowResponse,
+		jsonText(c.EventTypes), jsonText(c.Scopes), jsonText(c.AllowedChats))
 	if isUnique(err) {
 		return errUplink
 	}
@@ -200,8 +211,8 @@ func (s *Server) updateConsumer(w http.ResponseWriter, r *http.Request, u user) 
 	if err := input.apply(&c, false); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE consumers SET name=$1,status=$2,allow_response=$3,event_types=$4,scopes=$5 WHERE id=$6`,
-		c.Name, c.Status, c.AllowResponse, jsonText(c.EventTypes), jsonText(c.Scopes), c.ID)
+	_, err = tx.ExecContext(ctx, `UPDATE consumers SET name=$1,status=$2,allow_response=$3,event_types=$4,scopes=$5,allowed_chat_ids=$6 WHERE id=$7`,
+		c.Name, c.Status, c.AllowResponse, jsonText(c.EventTypes), jsonText(c.Scopes), jsonText(c.AllowedChats), c.ID)
 	if isUnique(err) {
 		return errUplink
 	}
@@ -217,7 +228,8 @@ func (s *Server) updateConsumer(w http.ResponseWriter, r *http.Request, u user) 
 		return err
 	}
 	if previous.Status != c.Status || previous.AllowResponse != c.AllowResponse || !slices.Equal(previous.EventTypes, c.EventTypes) ||
-		!slices.Equal(previous.Scopes, c.Scopes) {
+		!slices.Equal(previous.Scopes, c.Scopes) || (previous.AllowedChats == nil) != (c.AllowedChats == nil) ||
+		!slices.Equal(previous.AllowedChats, c.AllowedChats) {
 		s.upstream.revokeConsumer(c.AppUUID, c.ID)
 	}
 	writeJSON(w, 200, c)

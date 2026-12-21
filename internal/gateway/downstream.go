@@ -257,6 +257,9 @@ func (d *downstream) writeLoop() {
 			ctx, cancel := context.WithDeadline(d.ctx, msg.deadline)
 			var err error
 			for _, data := range msg.frames {
+				if err = ctx.Err(); err != nil {
+					break
+				}
 				err = d.ws.Write(ctx, websocket.MessageBinary, data)
 				if err != nil {
 					break

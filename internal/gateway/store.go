@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS consumers (
 	allow_response BOOLEAN NOT NULL,
 	event_types TEXT NOT NULL, scopes TEXT NOT NULL, deleted_at TEXT
 );
+ALTER TABLE consumers ADD COLUMN IF NOT EXISTS allowed_chat_ids TEXT NOT NULL DEFAULT 'null';
 CREATE INDEX IF NOT EXISTS consumers_app ON consumers(app_uuid,id);
 CREATE UNIQUE INDEX IF NOT EXISTS consumer_response ON consumers(app_uuid) WHERE allow_response AND status <> 'deleted';
 CREATE TABLE IF NOT EXISTS members (
@@ -214,6 +215,7 @@ type consumerRow struct {
 	AllowResponse bool     `json:"allow_websocket_response"`
 	EventTypes    []string `json:"event_types"`
 	Scopes        []string `json:"scopes"`
+	AllowedChats  []string `json:"allowed_chat_ids"`
 }
 
 type consumerView struct {
@@ -240,20 +242,23 @@ func lookupApp(ctx context.Context, db queryer, id string) (appRow, error) {
 	return scanApp(db.QueryRowContext(ctx, `SELECT `+appColumns+` FROM apps a WHERE a.app_id=$1`, id))
 }
 
-const consumerColumns = `c.id,c.app_uuid,a.app_id,a.status,c.name,c.status,c.version,c.allow_response,c.event_types,c.scopes,c.deleted_at`
+const consumerColumns = `c.id,c.app_uuid,a.app_id,a.status,c.name,c.status,c.version,c.allow_response,c.event_types,c.scopes,c.allowed_chat_ids,c.deleted_at`
 const consumerJoin = ` FROM consumers c JOIN apps a ON a.id=c.app_uuid `
 
 func scanConsumer(row scanner) (consumerView, error) {
 	var c consumerView
-	var events, scopes string
-	err := row.Scan(&c.ID, &c.AppUUID, &c.AppID, &c.AppStatus, &c.Name, &c.Status, &c.Version, &c.AllowResponse, &events, &scopes, &c.DeletedAt)
+	var events, scopes, chats string
+	err := row.Scan(&c.ID, &c.AppUUID, &c.AppID, &c.AppStatus, &c.Name, &c.Status, &c.Version, &c.AllowResponse, &events, &scopes, &chats, &c.DeletedAt)
 	if err != nil {
 		return c, err
 	}
 	if err := json.Unmarshal([]byte(events), &c.EventTypes); err != nil {
 		return c, err
 	}
-	err = json.Unmarshal([]byte(scopes), &c.Scopes)
+	if err := json.Unmarshal([]byte(scopes), &c.Scopes); err != nil {
+		return c, err
+	}
+	err = json.Unmarshal([]byte(chats), &c.AllowedChats)
 	return c, err
 }
 

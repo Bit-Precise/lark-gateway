@@ -120,6 +120,39 @@ func subscribed(c consumerView, event string) bool {
 	return event != "" && slices.Contains(c.EventTypes, event)
 }
 
+type eventChatScope struct {
+	restricted bool
+	chatID     string
+}
+
+// Only group messages on im.message.receive_v1 are gated by allowed_chat_ids.
+// Direct messages and all other event types rely on standard event_types and scopes.
+func resolveEventChatScope(kind string, event map[string]any) eventChatScope {
+	if kind != messageReceiveEvent {
+		return eventChatScope{}
+	}
+	message := objectField(event, "message")
+	switch stringField(message, "chat_type") {
+	case "p2p":
+		return eventChatScope{}
+	case "group":
+		id := stringField(message, "chat_id")
+		if !chatIDPattern.MatchString(id) {
+			return eventChatScope{restricted: true}
+		}
+		return eventChatScope{restricted: true, chatID: id}
+	default:
+		return eventChatScope{restricted: true}
+	}
+}
+
+func (e eventChatScope) allowedFor(c consumerView) bool {
+	if c.AllowedChats == nil || !e.restricted {
+		return true
+	}
+	return e.chatID != "" && c.allowsChat(e.chatID)
+}
+
 func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 	if !amongst(f.get("type"), "event", "card") || f.get("biz_rt") != "" || f.service != c.service {
 		return
@@ -157,7 +190,9 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 		eventID = stringField(envelope, "uuid")
 	}
 	rule := eventScopeRules[kind]
-	audit := auditEvent{c.owner.a, newID(), kind, eventID, f.get("message_id"), f.get("trace_id")}
+	chatScope := resolveEventChatScope(kind, event)
+	audit := auditEvent{app: c.owner.a, id: newID(), eventType: kind, eventID: eventID,
+		messageID: f.get("message_id"), traceID: f.get("trace_id"), chatID: chatScope.chatID}
 	d := &delivery{event: audit, frame: f, deadline: group.first.Add(ackWindow - 70*time.Millisecond), delivered: make(chan struct{})}
 	if !time.Now().Before(d.deadline) {
 		return
@@ -182,6 +217,19 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 		u.mu.Unlock()
 		return
 	}
+	if kind == messageReceiveEvent {
+		message := objectField(event, "message")
+		if chatID := stringField(message, "chat_id"); chatIDPattern.MatchString(chatID) {
+			switch mode := stringField(message, "chat_type"); mode {
+			case "p2p", "group":
+				u.s.chats.rememberMessage(c.owner.a, message, chatID)
+				u.s.chats.modes.Put(c.owner.a.resourceKey(chatID), mode)
+				if threadID := stringField(message, "thread_id"); threadIDPattern.MatchString(threadID) {
+					u.s.chats.threads.Put(c.owner.a.resourceKey(threadID), chatID)
+				}
+			}
+		}
+	}
 	var registeredResponder bool
 	u.s.queueReceivedEvent(audit, payload, c.owner.botID)
 	type filteredDelivery struct {
@@ -193,6 +241,10 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 	var recipients []*downstream
 	for _, consumer := range consumers {
 		if !subscribed(consumer, kind) {
+			continue
+		}
+		if !chatScope.allowedFor(consumer) {
+			u.s.queueEvent(audit, consumer.ID, auditDownTX, "skipped", chatScopeDenied, "", 0)
 			continue
 		}
 		if rule.Excluded == "" && consumer.AllowResponse {
