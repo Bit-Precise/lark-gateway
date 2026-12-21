@@ -87,8 +87,8 @@ func TestStaticChatAccess(t *testing.T) {
 	g := startTest(t, upstream)
 	register(t, g, "enabled")
 	maintainer := call(t, g, "GET", api+"/me", "maintainer", "", 200)["user_id"].(string)
-	scopes := []string{"im:chat:read", "im:message:readonly", "im:message:send_as_bot", "docx:document:readonly", "contact:user.employee_id:readonly"}
-	add := func(name string, ids []string) (string, string) {
+	scopes := []string{"im:chat:read", "im:message:readonly", "im:message:send_as_bot", "docx:document:readonly", "im:chat.members:read"}
+	add := func(name string, ids []string, scopes []string) (string, string) {
 		t.Helper()
 		id, secret := addConsumer(t, g, jsonText(map[string]any{"consumer_name": name, "event_types": []string{},
 			"scopes": scopes, "allowed_chat_ids": ids, "maintainer_user_ids": []string{maintainer}}), 201)
@@ -96,9 +96,9 @@ func TestStaticChatAccess(t *testing.T) {
 		token := call(t, g, "POST", testTenantPath, "", credentials, 200)["tenant_access_token"].(string)
 		return id, token
 	}
-	first, token := add("first", []string{"oc_alpha", "oc_omega"})
-	_, other := add("other", []string{"oc_beta"})
-	_, legacy := add("legacy", nil)
+	first, token := add("first", []string{"oc_alpha", "oc_omega"}, scopes)
+	_, other := add("other", []string{"oc_beta"}, []string{"im:chat:read"})
+	_, legacy := add("legacy", nil, []string{"im:chat:read"})
 	appAdmin := api + "/admin/apps/" + testApp
 	admin := appAdmin + "/consumers/" + first
 	member := api + "/apps/" + testApp + "/consumers/" + first
@@ -185,9 +185,16 @@ func TestStaticChatAccess(t *testing.T) {
 		t.Fatal(searchedNext)
 	}
 	selected(call(t, g, "GET", chatSearchPath+"?query=Group", other, "", 200)["data"].(map[string]any), "oc_beta")
+	call(t, g, "GET", chatListPath+"/oc_alpha?user_id_type=user_id", token, "", 403)
+	call(t, g, "GET", chatListPath+"/oc_alpha?user_id_type=open_id", legacy, "", 200)
+	for _, reader := range []string{other, legacy} {
+		call(t, g, "GET", chatListPath+"?user_id_type=user_id", reader, "", 403)
+		call(t, g, "GET", chatSearchPath+"?query=Group&user_id_type=union_id", reader, "", 200)
+	}
 	call(t, g, "POST", messageListPath+"?receive_id_type=chat_id", token, `{"receive_id":"oc_alpha","msg_type":"text","content":"{}"}`, 200)
 	call(t, g, "POST", messageListPath+"?receive_id_type=chat_id", token, `{"receive_id":"oc_beta","msg_type":"text","content":"{}"}`, 403)
 	call(t, g, "POST", messageListPath+"?receive_id_type=open_id", token, `{"receive_id":"ou_user","msg_type":"text","content":"{}"}`, 200)
+	call(t, g, "POST", messageListPath+"?receive_id_type=user_id", token, `{"receive_id":"employee","msg_type":"text","content":"{}"}`, 403)
 	call(t, g, "GET", "/open-apis/docx/v1/documents/doc_alpha", token, "", 200)
 	call(t, g, "GET", messageListPath+"/om_first?card_msg_content_type=user_card_content&with_sender_name=true", token, "", 200)
 	resReq := httptest.NewRequest("GET", messageListPath+"/om_first/resources/file_alpha?type=file", nil)
@@ -218,10 +225,10 @@ func TestStaticChatAccess(t *testing.T) {
 	call(t, g, "GET", history+"&start_time=123", token, "", 403)
 	call(t, g, "GET", messageListPath+"?container_id_type=thread&container_id=omt_alpha", token, "", 200)
 	call(t, g, "GET", messageListPath+"?container_id_type=thread&container_id=omt_test", token, "", 403)
-	_, missing := add("missing", []string{"oc_missing"})
+	_, missing := add("missing", []string{"oc_missing"}, scopes)
 	call(t, g, "GET", chatListPath+"/oc_missing", missing, "", 403)
 	call(t, g, "GET", messageListPath+"?container_id_type=chat&container_id=oc_missing", missing, "", 403)
-	_, direct := add("direct", []string{"oc_direct"})
+	_, direct := add("direct", []string{"oc_direct"}, scopes)
 	call(t, g, "GET", chatListPath+"/oc_direct", direct, "", 403)
 	call(t, g, "GET", messageListPath+"/om_direct", direct, "", 200)
 	call(t, g, "GET", messageListPath+"?container_id_type=chat&container_id=oc_direct", direct, "", 403)
@@ -283,7 +290,7 @@ func TestStaticChatAccess(t *testing.T) {
 
 func TestChatSearchV2ScopesAndAllowlist(t *testing.T) {
 	const path = "/open-apis/im/v2/chats/search"
-	const search = `{"query":"Runtime","filter":{"chat_modes":["group","topic"]}}`
+	const search = `{"query":"Runtime","filter":{"chat_modes":["default","thread"]}}`
 	result := func(id, chatID, mode string) map[string]any {
 		return map[string]any{"id": id, "display_info": "Runtime " + chatID,
 			"meta_data": map[string]string{"chat_id": chatID, "chat_mode": mode}}
@@ -331,7 +338,7 @@ func TestChatSearchV2ScopesAndAllowlist(t *testing.T) {
 		credentials := jsonText(map[string]string{"app_id": testApp, "app_secret": secret})
 		return call(t, g, "POST", testTenantPath, "", credentials, 200)["tenant_access_token"].(string)
 	}
-	scope := []string{"im:chat:read", "contact:user.employee_id:readonly"}
+	scope := []string{"im:chat:read"}
 	restricted := add("restricted", []string{"oc_alpha", "oc_omega", "oc_absent"}, scope)
 	legacy := add("legacy", nil, scope)
 	noScope := add("missing search scope", []string{"oc_alpha"}, []string{"contact:user.employee_id:readonly"})
@@ -340,6 +347,11 @@ func TestChatSearchV2ScopesAndAllowlist(t *testing.T) {
 	call(t, g, "POST", target, noScope, search, 403)
 	call(t, g, "GET", target, restricted, "", 403)
 	call(t, g, "POST", target+"&page_token=feishu-cursor", restricted, search, 400)
+	for _, reader := range []string{restricted, legacy} {
+		call(t, g, "POST", path+"?user_id_type=user_id", reader, search, 403)
+		call(t, g, "POST", target+"&user_id_type=user_id", reader, search, 400)
+		call(t, g, "POST", path+"?user_id_type=", reader, search, 400)
+	}
 	if searchCalls.Load() != 0 {
 		t.Fatal("denied searches reached Feishu")
 	}

@@ -170,6 +170,16 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 			record["chat_id"] = chatPlan.chatID
 		}
 	}
+	if route != nil {
+		if denied := route.checkRequestFields(r, consumer.Scopes); denied != nil {
+			reason := denied.code
+			if denied == errForbidden {
+				reason = "field_scope_denied"
+			}
+			respondError(denied, "rejected", reason)
+			return
+		}
+	}
 	// Feishu's application model can contain the shared upstream app secret.
 	// Protect that credential on the application detail endpoint.
 	applicationDetails := route != nil && r.Method == http.MethodGet &&
@@ -179,7 +189,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		respondError(errUnavailable, "failed", "upstream_token")
 		return
 	}
-	if route != nil && len(route.fields) > 0 && !hasFieldScopes(route.fields, consumer.Scopes) {
+	if route != nil && !hasFieldScopes(route.fields, consumer.Scopes) {
 		granted, err := s.upstream.grantedScopes(ctx, app, upstreamToken)
 		if err != nil || exposesDeniedFields(route.fields, granted, consumer.Scopes) {
 			respondError(errForbidden, "rejected", "field_scope_denied")

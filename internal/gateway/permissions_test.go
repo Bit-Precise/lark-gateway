@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -13,6 +14,7 @@ func TestCatalogRoutesThroughProxy(t *testing.T) {
 	otherAppPath := "/open-apis/application/v6/applications/cli_aaaaaaaaaaaaaaaa"
 	documentPath := "/open-apis/docx/v1/documents/example"
 	calendarPath := "/open-apis/calendar/v4/calendars/example@group.calendar.feishu.cn"
+	driveList := "/open-apis/drive/v1/files"
 	chatBotsPath := "/open-apis/im/v1/chats/oc_example/members/bots"
 	const chatBotsResponse = `{"code":0,"data":{"items":[{"bot_id":"ou_example","bot_name":"Example"}]}}`
 	batchPath := "/open-apis/message/v4/batch_send/"
@@ -37,7 +39,7 @@ func TestCatalogRoutesThroughProxy(t *testing.T) {
 			}
 			writeJSON(w, 200, map[string]any{"code": 0})
 		case unlistedPath, unknownScopePath, "/open-apis/application/v6/scopes", "/open-apis/im/v1/files/file_example",
-			"/open-apis/im/v1/messages", "/open-apis/im/v1/messages/om_example/resources/file_example":
+			"/open-apis/im/v1/messages", "/open-apis/im/v1/messages/om_example/resources/file_example", driveList:
 			writeJSON(w, 200, map[string]any{"code": 0, "forwarded": true})
 		case "/open-apis/application/v6/app_badge/set":
 			writeJSON(w, 200, map[string]any{"code": 0, "forwarded": true})
@@ -86,7 +88,8 @@ func TestCatalogRoutesThroughProxy(t *testing.T) {
 	messageReader := newToken("message reader", "im:message:readonly")
 	call(t, g, "GET", "/open-apis/im/v1/messages", messageReader, "", 200)
 	call(t, g, "GET", "/open-apis/im/v1/messages/om_example/resources/file_example", messageReader, "", 200)
-	call(t, g, "GET", "/open-apis/drive/v1/files", reader, "", 403)
+	call(t, g, "GET", driveList, reader, "", 200)
+	call(t, g, "GET", driveList+"?user_id_type=user_id", reader, "", 403)
 	appReader := newToken("app details", "application:application:self_manage", employeeID)
 	details := call(t, g, "GET", appPath, appReader, "", 200)["data"].(map[string]any)["app"].(map[string]any)
 	if details["app_name"] != "示例应用" || details["secret"] != nil || details["encryption"] != nil {
@@ -123,6 +126,83 @@ func TestCatalogRoutesThroughProxy(t *testing.T) {
 	body, err := io.ReadAll(response.Body)
 	if err != nil || response.StatusCode != http.StatusPartialContent || !bytes.Equal(body, payload) {
 		t.Fatalf("proxy response: %d %x %v", response.StatusCode, body, err)
+	}
+}
+
+func TestCatalogRequestAndResponseFieldScopes(t *testing.T) {
+	const probation = "/open-apis/corehr/v2/probation/search"
+	const gradeScope = "corehr:probation.grade.search:read"
+	const assessmentScope = "corehr:probation.assessment:read"
+	const contact = "/open-apis/contact/v3/users/ou_example"
+	const viewRecords = "/open-apis/drive/v1/files/file_example/view_records"
+	var calls atomic.Int32
+	g := startTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case testTenantPath:
+			writeJSON(w, 200, map[string]any{"code": 0, "tenant_access_token": "upstream-token", "expire": 7200})
+		case "/open-apis/application/v6/applications/" + testApp:
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"app": map[string]any{
+				"app_id": testApp, "scopes": []feishuScope{
+					{Name: employeeID, Types: []string{"tenant"}},
+					{Name: assessmentScope, Types: []string{"tenant"}},
+					{Name: gradeScope, Types: []string{"tenant"}},
+				},
+			}}})
+		case probation, chatListPath, contact, viewRecords:
+			calls.Add(1)
+			if r.URL.Path == probation {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil || !strings.HasPrefix(string(raw), "{") {
+					t.Errorf("probation request body not forwarded: %q, %v", raw, err)
+				}
+			}
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"items": []any{}, "has_more": false}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	register(t, g, "enabled")
+	newToken := func(name string, scopes ...string) string {
+		t.Helper()
+		_, secret := addConsumer(t, g, jsonText(map[string]any{"consumer_name": name, "event_types": []string{}, "scopes": scopes}), 201)
+		credentials := jsonText(map[string]string{"app_id": testApp, "app_secret": secret})
+		return call(t, g, "POST", testTenantPath, "", credentials, 200)["tenant_access_token"].(string)
+	}
+	reader := newToken("reader", "corehr:probation:read", assessmentScope, "im:chat:read", "im:chat:create", "contact:contact.base:readonly", "drive:file:view_record:readonly")
+	searcher := newToken("searcher", "corehr:probation:read", assessmentScope, gradeScope)
+	noAssessment := newToken("no assessment", "corehr:probation:read", gradeScope)
+	employeeReader := newToken("employee reader", "im:chat:create", employeeID, "contact:contact.base:readonly")
+	for _, tt := range []struct {
+		name, method, path, token, body string
+		want                            int
+	}{
+		{"ordinary probation search", "POST", probation, reader, `{"page_size":10}`, 200},
+		{"grade filter requires scope", "POST", probation, reader, `{"final_assessment_grade":"grade_a"}`, 403},
+		{"grade filter present as null", "POST", probation, reader, `{"final_assessment_grade":null}`, 403},
+		{"grade filter with alternate case", "POST", probation, reader, `{"Final_Assessment_Grade":"grade_a"}`, 403},
+		{"grade filter with scope", "POST", probation, searcher, `{"final_assessment_grade":"grade_a"}`, 200},
+		{"duplicate JSON key", "POST", probation, searcher, `{"final_assessment_grade":"grade_a","final_assessment_grade":"grade_b"}`, 400},
+		{"ambiguous JSON key casing", "POST", probation, searcher, `{"final_assessment_grade":"grade_a","Final_Assessment_Grade":"grade_b"}`, 400},
+		{"assessment response still protected", "POST", probation, noAssessment, `{}`, 403},
+		{"default group list", "GET", chatListPath, reader, "", 200},
+		{"create group with open ID", "POST", chatListPath + "?user_id_type=open_id", reader, "{}", 200},
+		{"create group with employee ID needs scope", "POST", chatListPath + "?user_id_type=user_id", reader, "{}", 403},
+		{"create group with employee ID and scope", "POST", chatListPath + "?user_id_type=user_id", employeeReader, "{}", 200},
+		{"unknown ID type without field scope", "POST", chatListPath + "?user_id_type=future_type", reader, "{}", 403},
+		{"unknown ID type with field scope", "POST", chatListPath + "?user_id_type=future_type", employeeReader, "{}", 200},
+		{"contact response still protected for open ID", "GET", contact + "?user_id_type=open_id", reader, "", 403},
+		{"contact response scope present", "GET", contact + "?user_id_type=open_id", employeeReader, "", 200},
+		{"default viewer ID", "GET", viewRecords, reader, "", 200},
+		{"explicit employee viewer ID", "GET", viewRecords + "?viewer_id_type=user_id", reader, "", 403},
+		{"duplicate encoded viewer ID", "GET", viewRecords + "?viewer_id_type=open_id&viewer%5fid_type=user_id", reader, "", 400},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			before := calls.Load()
+			call(t, g, tt.method, tt.path, tt.token, tt.body, tt.want)
+			if (calls.Load() > before) != (tt.want == 200) {
+				t.Fatal("unexpected forwarding result")
+			}
+		})
 	}
 }
 

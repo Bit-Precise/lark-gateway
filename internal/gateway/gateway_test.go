@@ -807,6 +807,7 @@ func TestRestartMarksUnfinishedAuditsUnknown(t *testing.T) {
 }
 
 func TestFieldPermissionAndConcurrentRevocation(t *testing.T) {
+	const contactPath = "/open-apis/contact/v3/users/ou_example?user_id_type=open_id"
 	var exposeEmployeeID atomic.Bool
 	var blockScopeRead atomic.Bool
 	var businessRequests atomic.Int64
@@ -841,7 +842,7 @@ func TestFieldPermissionAndConcurrentRevocation(t *testing.T) {
 				scopes = append(scopes, map[string]any{"scope": employeeID, "token_types": []string{"tenant"}})
 			}
 			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"app": map[string]any{"app_id": testApp, "scopes": scopes}}})
-		case "/open-apis/im/v1/messages":
+		case "/open-apis/contact/v3/users/ou_example":
 			businessRequests.Add(1)
 			writeJSON(w, 200, map[string]int{"code": 0})
 		default:
@@ -850,17 +851,17 @@ func TestFieldPermissionAndConcurrentRevocation(t *testing.T) {
 	})
 	g := startTest(t, upstream)
 	register(t, g, "enabled")
-	id, secret := addConsumer(t, g, `{"consumer_name":"bot","event_types":[],"scopes":["im:message:send_as_bot"]}`, 201)
+	id, secret := addConsumer(t, g, `{"consumer_name":"bot","event_types":[],"scopes":["contact:contact.base:readonly"]}`, 201)
 	token := call(t, g, "POST", "/open-apis/auth/v3/tenant_access_token/internal", "", jsonText(map[string]string{"app_id": testApp, "app_secret": secret}), 200)["tenant_access_token"].(string)
 
 	exposeEmployeeID.Store(true)
-	call(t, g, "POST", "/open-apis/im/v1/messages", token, "{}", 403)
+	call(t, g, "GET", contactPath, token, "", 403)
 	if businessRequests.Load() != 0 {
 		t.Fatal("request exposed upstream-only field permissions")
 	}
 	exposeEmployeeID.Store(false)
 	blockScopeRead.Store(true)
-	request, err := http.NewRequestWithContext(t.Context(), "POST", g.http.URL+"/open-apis/im/v1/messages", strings.NewReader("{}"))
+	request, err := http.NewRequestWithContext(t.Context(), "GET", g.http.URL+contactPath, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
