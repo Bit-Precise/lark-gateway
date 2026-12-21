@@ -73,9 +73,9 @@ Chart 使用单副本和 `Recreate` 策略。网关在 PostgreSQL 中保存应�
 3. 将飞书 App ID、消费者的 App Secret 和网关域名配置为 botmux 的 `larkAppId`、`larkAppSecret` 和 `openApiBaseUrl`。同一进程中并用多个消费者时，为每个身份配置独立的 SDK token 缓存。
 4. 消费者按订阅接收飞书事件。网关校验消费者的 ACK 和同步回调响应后，只将回包发给飞书。
 
-全局管理员可在消费者配置中启用「仅允许读取指定群聊」，按群名或 `chat_id` 搜索并勾选该机器人已加入的群。群聊候选使用 `GET /lark-gateway/api/v1/admin/apps/{appId}/chats`，支持 `query`、`page` 和 `page_size`。消费者配置 API 使用 `allowed_chat_ids`，数组启用只读白名单，空数组授权零个群，`null` 沿用原有 scope 授权。白名单支持群列表、群详情、按群读取历史消息和按消息 ID 读取单条消息。查询还须满足原有 scope 校验和飞书应用权限。读取消息时，网关使用应用的群详情权限（如 `im:chat:read`）确认目标会话为群聊。消费者查群列表时，`page_token` 表示过滤后已返回的群数量。消息历史继续使用飞书的 `page_token`，每页都校验消息所属群。
+全局管理员可在消费者配置中启用「限制可访问的指定群聊」，按群名或 `chat_id` 搜索并勾选该机器人已加入的群。群聊候选使用 `GET /lark-gateway/api/v1/admin/apps/{appId}/chats`，支持 `query`、`page` 和 `page_size`。消费者配置 API 使用 `allowed_chat_ids`，数组启用群聊白名单限制，空数组授权零个群，`null` 沿用原有 scope 授权。非 IM 模块（如云文档、日历、任务、通讯录等）及单聊继续按原有 scope 校验；涉及群聊、话题或消息的 IM 接口须归属名单内的群聊（包含群列表与群搜索过滤、群详情与子资源、按群或话题查历史与发消息、按消息 ID 查询/回复/下载媒体资源与浏览文件夹等）。校验消息与话题归属时，网关使用应用的群详情权限（如 `im:chat:read`）确认会话类型。消费者查群列表和搜索群时，`page_token` 表示过滤后已返回的群数量。消息历史继续使用飞书的 `page_token`，每页都校验消息所属群。
 
-启用白名单的消费者可订阅名单内的 `im.message.receive_v1` 群消息，WebSocket 回包须关闭。删除名单中的群会同时收回该群的请求、实时事件及消费者审计访问。受限消费者的审计视图只显示能确认群归属且仍在名单内的记录。
+启用白名单时，WebSocket 仅对 `im.message.receive_v1` 的群聊消息检查 `allowed_chat_ids`，单聊消息及其他事件类型继续按原有 `event_types` 和 `scopes` 投递，WebSocket 回包须关闭。删除名单中的群会同时收回该群的请求、实时群消息及消费者审计访问。受限消费者的审计视图显示不涉及群聊的记录，以及群归属仍在当前名单内的记录。
 
 网关按 HTTP 方法、路径模板和消费者 scopes 授权，再携带真实应用的 tenant token 流式转发原始请求与响应。权限表优先采用飞书官方 CLI 目录声明的身份和操作 scopes，其余路由由飞书公开文档补充。`scopes` 满足任意一项即可，声明了 `requiredScopes` 的接口须同时满足该列表中的全部权限。字段权限取自飞书文档和 CLI 字段注解，由网关依据真实应用和消费者的 scopes 检查。资料未明确规定权限的业务请求在消费者凭据认证后透传，由飞书执行原生权限校验。凭据和应用授权接口由网关保留，仅支持用户身份的业务路由返回 403。[路由权限表](internal/gateway/feishu_permissions.json) · [飞书 CLI 目录](https://github.com/larksuite/cli/tree/ed1250820a5838b150a94488a8ecde50a0bdf009/internal/registry/catalog)
 

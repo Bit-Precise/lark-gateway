@@ -1146,7 +1146,7 @@ function ConsumerChatAccess({
           onCheckedChange={setRestricted}
           id="restrict-chats"
         />
-        <FieldLabel htmlFor="restrict-chats">仅允许读取指定群聊</FieldLabel>
+        <FieldLabel htmlFor="restrict-chats">限制可访问的指定群聊</FieldLabel>
       </Field>
       {restricted && (
         <>

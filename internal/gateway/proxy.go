@@ -136,19 +136,6 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	if route != nil {
 		record["path_template"] = route.template
 	}
-	var read chatRead
-	if consumer.AllowedChats != nil {
-		noCache(w)
-		var denied *apiError
-		read, denied = restrictedChatRead(r, p, route, consumer)
-		if denied != nil {
-			respondError(denied, "rejected", denied.code)
-			return
-		}
-		if read.chatID != "" {
-			record["chat_id"] = read.chatID
-		}
-	}
 	// Credential endpoints belong to the gateway, even when the Feishu
 	// catalog has no entry for a particular method or version.
 	if strings.HasPrefix(p, "/open-apis/auth/") ||
@@ -165,6 +152,22 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		if !route.allows(consumer.Scopes, p, app.AppID) {
 			respondError(errForbidden, "rejected", "scope_denied")
 			return
+		}
+	}
+	var chatPlan chatAccessPlan
+	if consumer.AllowedChats != nil {
+		var denied *apiError
+		chatPlan, denied = classifyChatAccess(r, p, route, consumer)
+		if denied != nil {
+			noCache(w)
+			respondError(denied, "rejected", denied.code)
+			return
+		}
+		if chatPlan.mode != chatAccessBypass {
+			noCache(w)
+		}
+		if chatPlan.chatID != "" {
+			record["chat_id"] = chatPlan.chatID
 		}
 	}
 	// Feishu's application model can contain the shared upstream app secret.
@@ -187,13 +190,32 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	if !checkPolicy() {
 		return
 	}
+	if consumer.AllowedChats != nil && chatPlan.mode == chatAccessForward {
+		verifiedChat, denied := s.verifyChatForwardPlan(ctx, chatPlan, consumer, upstreamToken)
+		if denied != nil {
+			if denied == errUnavailable {
+				respondError(denied, "failed", "upstream_chat_read")
+			} else {
+				respondError(denied, "rejected", denied.code)
+			}
+			return
+		}
+		if verifiedChat != "" {
+			record["chat_id"] = verifiedChat
+		} else {
+			delete(record, "chat_id")
+		}
+		if !checkPolicy() {
+			return
+		}
+	}
 	if _, err := s.db.ExecContext(ctx, "INSERT INTO request_audit(id,ts,app_uuid,consumer_id,data) VALUES($1,$2,$3,$4,$5)", id, started.UnixNano(), app.ID, consumer.ID, jsonText(record)); err != nil {
 		respondError(errUnavailable, "failed", "audit_unavailable")
 		return
 	}
 	inserted = true
-	if consumer.AllowedChats != nil {
-		verified, denied := s.executeChatRead(ctx, read, consumer, upstreamToken)
+	if consumer.AllowedChats != nil && chatPlan.mode == chatAccessInterceptRead {
+		verified, denied := s.executeChatRead(ctx, chatPlan.read, consumer, upstreamToken)
 		upstreamStatus = verified.upstreamStatus
 		if verified.requestID != "" {
 			record["request_id"] = verified.requestID
@@ -218,6 +240,8 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		}
 		if verified.chatID != "" {
 			record["chat_id"] = verified.chatID
+		} else {
+			delete(record, "chat_id")
 		}
 		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -269,7 +293,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	s.policyMu.Lock()
 	if !checkPolicy() {
+		s.policyMu.Unlock()
 		return
 	}
 	stripHopHeaders(response.Header)
@@ -284,6 +310,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Content-Security-Policy", "sandbox; default-src 'none'")
 	status = response.StatusCode
 	w.WriteHeader(status)
+	s.policyMu.Unlock()
 	if _, err := io.Copy(w, body); err != nil {
 		result, reason = "failed", "stream_interrupted"
 	} else {

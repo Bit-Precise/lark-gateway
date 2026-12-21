@@ -35,7 +35,7 @@ func (q *auditQuery) filterChats(ids []string) {
 		return
 	}
 	q.args = append(q.args, ids)
-	q.filters = append(q.filters, "t.data->>'chat_id' = ANY("+bind(len(q.args))+"::text[])")
+	q.filters = append(q.filters, "(NULLIF(t.data->>'chat_id','') IS NULL OR t.data->>'chat_id' = ANY("+bind(len(q.args))+"::text[]))")
 }
 
 func (q auditQuery) where() string {

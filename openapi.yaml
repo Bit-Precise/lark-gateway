@@ -20,8 +20,8 @@ info:
     飞书业务 OpenAPI 根据 HTTP 方法和路径查权限。未启用群白名单时，业务请求原样流式转发。
     例如 POST /open-apis/im/v1/messages 对应 im:message:send_as_bot 等发消息权限。
     权限表使用飞书公开文档和官方 CLI 定义，覆盖支持 tenant_access_token 且具备权限定义的业务路由。
-    未启用群白名单时，缺少明确权限规则的业务请求在消费者凭据认证后透传，由飞书执行原生权限校验。
-    启用群白名单时，只允许访问名单内的群聊及其消息，并按白名单过滤群列表和消息事件。
+    缺少明确权限规则的业务请求在消费者凭据认证后透传，由飞书执行原生权限校验。
+    启用群白名单时，非群聊路由及单聊按原有 scopes 授权，涉及特定群聊、话题或群消息的 IM 接口及 im.message.receive_v1 群消息事件仅允许访问名单内的群聊。
     业务参数和响应见飞书官方接口目录。
 externalDocs:
   description: 飞书开放平台接口目录
@@ -112,7 +112,7 @@ x-routing:
   description: |
     业务事件按 event_types 分发给在线且获授权的消费者。SDK 心跳和 WebSocket 控制帧
     由各连接本地处理。
-    启用群白名单时，消费者可接收名单内的 im.message.receive_v1 群聊事件，WebSocket 回包须关闭。
+    启用群白名单时，im.message.receive_v1 群聊消息事件仅投递名单内的群聊，单聊消息与其余事件继续按 event_types 和 scopes 投递，WebSocket 回包须关闭。
     飞书 Go SDK 将业务回包称为「上行响应消息」（Response），放在 Frame.Payload 中。
     同一应用的未删除消费者中，至多一个可配置 allow_websocket_response=true，停用或离线仍计入该限制。
     创建和更新消费者时，网关原子校验此约束，冲突返回 HTTP 409。
@@ -149,13 +149,11 @@ x-authorization:
     通过鉴权后，消费者使用真实应用在该路由上的数据范围。
     飞书继续用真实应用身份执行自己的原生权限。
 
-    启用 allowed_chat_ids 时，允许的业务读取路由为 GET /open-apis/im/v1/chats、
-    GET /open-apis/im/v1/chats/{chat_id}、GET /open-apis/im/v1/messages（chat 类型容器）及
-    GET /open-apis/im/v1/messages/{message_id}。这些路由继续检查 scopes 和字段权限。
-    读消息时，网关以应用的群详情权限复核目标为群聊或话题群。
-    群列表先过滤再分页，page_token 是过滤后已返回的群数量。消息历史沿用飞书的 page_token。
-    每页都按当前群白名单校验。
-    白名单以外的群及未支持的业务路由返回 HTTP 403，错误码为 chat_scope_denied。
+    启用 allowed_chat_ids 时，不涉及已有群聊的路由（如云文档、任务、日历、通讯录、建群、向用户或部门批量发单聊、自传媒体与卡片更新等）继续按原有 scopes 和字段权限授权。
+    涉及特定群聊、话题或消息的 IM 路由（含群列表与搜群过滤、群详情/删除与子资源、按群/话题发消息与查历史、按 message_id 读写/回复/下载资源与浏览文件夹、转发、Pin、群置顶与标签等）由网关校验目标 chat_id 或反查 message_id / thread_id 所属会话：
+    单聊按原有 scopes 放行，群聊或话题群须在 allowed_chat_ids 内。
+    群列表和群搜索先过滤再分页，page_token 是过滤后已返回的群数量。消息历史沿用飞书的 page_token，每页按当前群白名单校验。
+    目标群不在 allowed_chat_ids 内时返回 HTTP 403，错误码为 chat_scope_denied。
 
     WebSocket 使用飞书官方文档和 CLI 事件目录中的 event_type 和订阅身份，
     根据订阅 scope 以及消费者的 event_types 和 scopes 授权。
@@ -201,8 +199,8 @@ x-upstream-proxy:
     JSON、multipart、文件和错误正文统一按流传输。网关保留飞书幂等参数，返回原始
     飞书业务码和重定向响应。OpenAPI 审计只记录 HTTP 元数据，业务结果由调用方从正文判断。
 
-    群白名单消费者的受支持读取请求由网关校验返回内容后再返回 JSON。飞书读取失败时，
-    网关返回 503。按消息 ID 无法证明群归属时返回 403。
+    群白名单消费者的群列表、群搜索、群详情、消息历史和单条消息查询由网关校验返回内容后再返回 JSON；通过群归属预检的其他 IM 请求与非 IM 请求按流传输。
+    飞书网络或服务端读取失败时，网关返回 503；参数无效返回 400；按消息或群 ID 无法证明群归属或应用无权读取目标群时返回 403。
 
     网关优先处理自身的凭据端点。其他签发或交换上游凭据的路由、以及变更上游应用
     凭据和授权的管理路由由网关保留。应用详情响应会移除上游凭据字段。
@@ -229,7 +227,7 @@ x-audit:
     事件审计按应用和飞书 event_id 聚合。详情按 delivery_id 展示每次投递的时间线。
     网关接收时按投递保存分片组装后的原始事件 JSON。原文与审计记录同时到期。
     全局管理员可在事件详情查看已保存的原文。普通用户只能查看曾完整投递给所属消费者、且按当前策略允许的原文。
-    消费者启用群白名单时，其成员的事件及请求审计只显示 chat_id 在当前名单中的记录。
+    消费者启用群白名单时，其成员可查看不涉及群聊的记录，以及 chat_id 在当前名单中的群聊记录。
     管理员查询事件详情时，同一 event_id 匹配多个应用则返回 HTTP 409。
     请求日志从消费者凭据认证通过后开始记录，覆盖路由或权限拒绝、已转发的请求及上游故障。
     记录客户端 IP、User-Agent、匹配的路由、处理状态、原因码、上下游 HTTP 状态及耗时。
@@ -3115,7 +3113,7 @@ components:
       items:
         $ref: '#/components/schemas/ChatId'
       description: |
-        null 表示沿用 scope 授权。数组启用群聊只读限制，空数组表示零个群。
+        null 表示沿用 scope 授权。数组启用群聊白名单限制，空数组表示允许访问零个群（非 IM 路由与单聊仍按 scope 授权）。
         启用时 allow_websocket_response 须为 false。更新时数组整组替换，省略字段保留原值。
     ConsumerPolicy:
       type: object

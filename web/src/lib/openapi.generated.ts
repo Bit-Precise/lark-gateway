@@ -1157,7 +1157,7 @@ export interface components {
             description?: string;
         };
         /**
-         * @description null 表示沿用 scope 授权。数组启用群聊只读限制，空数组表示零个群。
+         * @description null 表示沿用 scope 授权。数组启用群聊白名单限制，空数组表示允许访问零个群（非 IM 路由与单聊仍按 scope 授权）。
          *     启用时 allow_websocket_response 须为 false。更新时数组整组替换，省略字段保留原值。
          */
         AllowedChatIds: components["schemas"]["ChatId"][] | null;

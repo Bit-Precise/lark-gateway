@@ -2,10 +2,12 @@ package gateway
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,7 +24,7 @@ func TestStaticChatAccess(t *testing.T) {
 		switch r.URL.Path {
 		case testTenantPath:
 			writeJSON(w, 200, map[string]any{"code": 0, "tenant_access_token": "mock-token", "expire": 7200})
-		case chatListPath:
+		case chatListPath, chatSearchPath:
 			if r.URL.Query().Get("page_token") == "" {
 				ok(map[string]any{"items": []map[string]string{{"chat_id": "oc_beta", "name": "Other Group"}}, "has_more": true, "page_token": "upstream-chats"})
 				return
@@ -43,8 +45,25 @@ func TestStaticChatAccess(t *testing.T) {
 			ok(map[string]any{"name": "Runtime Oncall", "chat_mode": "group"})
 		case chatListPath + "/oc_direct":
 			ok(map[string]any{"name": "Direct", "chat_mode": "p2p"})
+		case chatListPath + "/oc_missing":
+			writeJSON(w, 200, map[string]any{"code": 232002, "msg": "bot not in chat"})
 		case messageListPath:
+			if r.Method == http.MethodPost {
+				ok(map[string]any{"message_id": "om_sent"})
+				return
+			}
+			if r.URL.Query().Get("sort_type") == "invalid" {
+				writeJSON(w, 200, map[string]any{"code": 230001, "msg": "invalid parameter"})
+				return
+			}
 			chat := r.URL.Query().Get("container_id")
+			if r.URL.Query().Get("container_id_type") == "thread" {
+				if chat == "omt_alpha" {
+					chat = "oc_alpha"
+				} else {
+					chat = "oc_beta"
+				}
+			}
 			if r.URL.Query().Has("start_time") || r.URL.Query().Get("page_token") == "other-chat-page" {
 				chat = "oc_beta"
 			}
@@ -52,10 +71,15 @@ func TestStaticChatAccess(t *testing.T) {
 				"has_more": r.URL.Query().Get("page_token") == "", "page_token": "upstream-messages"})
 		case messageListPath + "/om_first":
 			ok(map[string]any{"items": []map[string]string{{"chat_id": "oc_alpha", "message_id": "om_first"}}})
+		case messageListPath + "/om_first/resources/file_alpha":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Write([]byte("media-bytes"))
 		case messageListPath + "/om_other":
 			ok(map[string]any{"items": []map[string]string{{"chat_id": "oc_beta", "message_id": "om_other"}}})
 		case messageListPath + "/om_direct":
 			ok(map[string]any{"items": []map[string]string{{"chat_id": "oc_direct", "message_id": "om_direct"}}})
+		case "/open-apis/docx/v1/documents/doc_alpha":
+			ok(map[string]any{"document": map[string]string{"document_id": "doc_alpha"}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -63,7 +87,7 @@ func TestStaticChatAccess(t *testing.T) {
 	g := startTest(t, upstream)
 	register(t, g, "enabled")
 	maintainer := call(t, g, "GET", api+"/me", "maintainer", "", 200)["user_id"].(string)
-	scopes := []string{"im:chat:read", "im:message:readonly", "im:message:send_as_bot", "contact:user.employee_id:readonly"}
+	scopes := []string{"im:chat:read", "im:message:readonly", "im:message:send_as_bot", "docx:document:readonly", "contact:user.employee_id:readonly"}
 	add := func(name string, ids []string) (string, string) {
 		t.Helper()
 		id, secret := addConsumer(t, g, jsonText(map[string]any{"consumer_name": name, "event_types": []string{},
@@ -150,27 +174,63 @@ func TestStaticChatAccess(t *testing.T) {
 
 	call(t, g, "GET", chatListPath+"/oc_alpha", token, "", 200)
 	call(t, g, "GET", chatListPath+"/oc_alpha", other, "", 403)
-	call(t, g, "GET", chatListPath+"/search", token, "", 403)
-	call(t, g, "POST", messageListPath, token, `{}`, 403)
-	call(t, g, "GET", messageListPath+"/om_first", token, "", 200)
+	searched := call(t, g, "GET", chatSearchPath+"?query=Runtime&page_size=1", token, "", 200)["data"].(map[string]any)
+	selected(searched, "oc_alpha")
+	if searched["has_more"] != true || searched["page_token"] != "1" {
+		t.Fatal(searched)
+	}
+	searchedNext := call(t, g, "GET", chatSearchPath+"?query=Runtime&page_size=1&page_token=1", token, "", 200)["data"].(map[string]any)
+	selected(searchedNext, "oc_omega")
+	if searchedNext["has_more"] != false {
+		t.Fatal(searchedNext)
+	}
+	selected(call(t, g, "GET", chatSearchPath+"?query=Group", other, "", 200)["data"].(map[string]any), "oc_beta")
+	call(t, g, "POST", messageListPath+"?receive_id_type=chat_id", token, `{"receive_id":"oc_alpha","msg_type":"text","content":"{}"}`, 200)
+	call(t, g, "POST", messageListPath+"?receive_id_type=chat_id", token, `{"receive_id":"oc_beta","msg_type":"text","content":"{}"}`, 403)
+	call(t, g, "POST", messageListPath+"?receive_id_type=open_id", token, `{"receive_id":"ou_user","msg_type":"text","content":"{}"}`, 200)
+	call(t, g, "GET", "/open-apis/docx/v1/documents/doc_alpha", token, "", 200)
+	call(t, g, "GET", messageListPath+"/om_first?card_msg_content_type=user_card_content&with_sender_name=true", token, "", 200)
+	resReq := httptest.NewRequest("GET", messageListPath+"/om_first/resources/file_alpha?type=file", nil)
+	resReq.Header.Set("Authorization", "Bearer "+token)
+	resRec := httptest.NewRecorder()
+	g.ServeHTTP(resRec, resReq)
+	if resRec.Code != 200 || resRec.Body.String() != "media-bytes" {
+		t.Fatalf("expected allowed message resource download, got %d %q", resRec.Code, resRec.Body.String())
+	}
+	resDenied := httptest.NewRequest("GET", messageListPath+"/om_other/resources/file_beta?type=file", nil)
+	resDenied.Header.Set("Authorization", "Bearer "+token)
+	resDeniedRec := httptest.NewRecorder()
+	g.ServeHTTP(resDeniedRec, resDenied)
+	if resDeniedRec.Code != 403 {
+		t.Fatalf("expected denied message resource download, got %d", resDeniedRec.Code)
+	}
 	call(t, g, "GET", messageListPath+"/om_other", token, "", 403)
 	history := messageListPath + "?container_id_type=chat&container_id=oc_alpha"
-	page = call(t, g, "GET", history, token, "", 200)["data"].(map[string]any)
+	page = call(t, g, "GET", history+"&card_msg_content_type=user_card_content&only_thread_root_messages=true&with_sender_name=false", token, "", 200)["data"].(map[string]any)
 	if page["page_token"] != "upstream-messages" {
 		t.Fatal(page)
 	}
 	call(t, g, "GET", history+"&page_token=upstream-messages", token, "", 200)
+	call(t, g, "GET", history+"&page_size=51", token, "", 400)
+	call(t, g, "GET", history+"&sort_type=invalid", token, "", 400)
 	call(t, g, "GET", history+"&page_token=other-chat-page", token, "", 403)
 	call(t, g, "GET", history+"&container_id=oc_beta", token, "", 400)
 	call(t, g, "GET", history+"&start_time=123", token, "", 403)
+	call(t, g, "GET", messageListPath+"?container_id_type=thread&container_id=omt_alpha", token, "", 200)
 	call(t, g, "GET", messageListPath+"?container_id_type=thread&container_id=omt_test", token, "", 403)
+	_, missing := add("missing", []string{"oc_missing"})
+	call(t, g, "GET", chatListPath+"/oc_missing", missing, "", 403)
+	call(t, g, "GET", messageListPath+"?container_id_type=chat&container_id=oc_missing", missing, "", 403)
 	_, direct := add("direct", []string{"oc_direct"})
 	call(t, g, "GET", chatListPath+"/oc_direct", direct, "", 403)
-	call(t, g, "GET", messageListPath+"/om_direct", direct, "", 403)
+	call(t, g, "GET", messageListPath+"/om_direct", direct, "", 200)
 	call(t, g, "GET", messageListPath+"?container_id_type=chat&container_id=oc_direct", direct, "", 403)
 	page = call(t, g, "GET", member+"/requests?path_template="+url.QueryEscape(chatDetailPath), "maintainer", "", 200)
 	auditID := page["data"].([]any)[0].(map[string]any)["id"].(string)
 	call(t, g, "GET", member+"/requests/"+auditID, "maintainer", "", 200)
+	docAuditPage := call(t, g, "GET", member+"/requests?path_template="+url.QueryEscape("/open-apis/docx/v1/documents/{document_id}"), "maintainer", "", 200)
+	docAuditID := docAuditPage["data"].([]any)[0].(map[string]any)["id"].(string)
+	call(t, g, "GET", member+"/requests/"+docAuditID, "maintainer", "", 200)
 
 	call(t, g, "PATCH", admin, "admin", `{"allowed_chat_ids":["oc_alpha","oc_alpha"]}`, 400)
 	call(t, g, "PATCH", admin, "admin", `{"allowed_chat_ids":["*"]}`, 400)
@@ -214,7 +274,9 @@ func TestStaticChatAccess(t *testing.T) {
 		t.Fatal(page)
 	}
 	call(t, g, "GET", messageListPath+"/om_first", token, "", 403)
+	call(t, g, "GET", "/open-apis/docx/v1/documents/doc_alpha", token, "", 200)
 	call(t, g, "GET", member+"/requests/"+auditID, "maintainer", "", 404)
+	call(t, g, "GET", member+"/requests/"+docAuditID, "maintainer", "", 200)
 	call(t, g, "PATCH", admin, "admin", `{"allowed_chat_ids":null}`, 200)
 	call(t, g, "GET", chatListPath+"/oc_alpha", token, "", 200)
 }
@@ -306,6 +368,10 @@ func TestStaticChatEventsAndAudit(t *testing.T) {
 	send("unknown", "example.event", "oc_alpha", "group")
 	send("alpha", messageReceiveEvent, "oc_alpha", "group")
 	send("beta", messageReceiveEvent, "oc_beta", "group")
+	read(firstWS, "p2p")
+	read(otherWS, "p2p")
+	read(firstWS, "unknown")
+	read(otherWS, "unknown")
 	read(firstWS, "alpha")
 	read(otherWS, "beta")
 	path := api + "/apps/" + testApp + "/consumers/" + first
@@ -324,6 +390,8 @@ func TestStaticChatEventsAndAudit(t *testing.T) {
 	if raw := detail["deliveries"].([]any)[0].(map[string]any)["raw_event"]; !strings.Contains(raw.(string), "oc_alpha") {
 		t.Fatal(detail)
 	}
+	call(t, g, "GET", path+"/events/p2p", "maintainer", "", 200)
+	call(t, g, "GET", path+"/events/unknown", "maintainer", "", 200)
 	call(t, g, "GET", path+"/events/beta", "maintainer", "", 404)
 	admin := api + "/admin/apps/" + testApp + "/consumers/" + first
 	call(t, g, "PATCH", admin, "admin", `{"allowed_chat_ids":[]}`, 200)
@@ -331,5 +399,286 @@ func TestStaticChatEventsAndAudit(t *testing.T) {
 		t.Fatal("revoked WebSocket was not disconnected")
 	}
 	call(t, g, "GET", path+"/events/alpha", "maintainer", "", 404)
+	call(t, g, "GET", path+"/events/p2p", "maintainer", "", 200)
+	call(t, g, "GET", path+"/events/unknown", "maintainer", "", 200)
 	call(t, g, "GET", api+"/admin/events/alpha", "admin", "", 200)
+}
+
+func TestChatReadUnitValidationAndUpstreamMapping(t *testing.T) {
+	consumer := consumerView{consumerRow: consumerRow{
+		ID:           "consumer-1",
+		AppUUID:      "app-uuid-1",
+		AllowedChats: []string{"oc_alpha", "oc_missing"},
+	}}
+	checkRead := func(rawURL string, wantErr *apiError) chatRead {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, rawURL, nil)
+		p, err := canonicalPath(req)
+		if err != nil {
+			t.Fatalf("canonicalPath(%s): %v", rawURL, err)
+		}
+		read, gotErr := restrictedChatRead(req, p, openAPIRule(http.MethodGet, p), consumer)
+		if gotErr != wantErr {
+			t.Fatalf("%s: got error %v, want %v", rawURL, gotErr, wantErr)
+		}
+		return read
+	}
+
+	checkRead(messageListPath+"?container_id_type=chat&container_id=oc_alpha&page_size=50&card_msg_content_type=user_card_content&only_thread_root_messages=true&with_sender_name=false", nil)
+	checkRead(messageListPath+"?container_id_type=chat&container_id=oc_alpha&page_size=51", errInvalid)
+	checkRead(messageListPath+"?container_id_type=chat&container_id=oc_alpha&page_size=0", errInvalid)
+	checkRead(messageGetPath[:len(messageListPath)]+"/om_first?user_id_type=open_id&card_msg_content_type=user_card_content&with_sender_name=true", nil)
+	checkRead(chatListPath+"?page_size=100&types=group", nil)
+	checkRead(chatListPath+"?page_size=101", errInvalid)
+	checkRead(chatSearchPath+"?query=oncall&page_size=20&user_id_type=open_id", nil)
+	checkRead(chatSearchPath+"?page_size=101", errInvalid)
+	checkRead(chatSearchPath+"?types=group", errInvalid)
+
+	var detailCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case chatListPath:
+			if r.URL.Query().Get("sort_type") == "bad" {
+				writeJSON(w, 200, map[string]any{"code": 232001, "msg": "invalid parameter"})
+				return
+			}
+			writeJSON(w, 200, map[string]any{"code": 99991400, "msg": "rate limited"})
+		case chatListPath + "/oc_alpha":
+			detailCalls.Add(1)
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"chat_mode": "group"}})
+		case chatSearchPath:
+			if r.URL.Query().Get("types") != "" {
+				t.Error("search endpoint must not receive chat-list types parameter")
+			}
+			if r.URL.Query().Get("page_token") == "" {
+				writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{
+					"items":      []map[string]string{{"chat_id": "oc_public_unallowed", "name": "Public Group"}},
+					"has_more":   true,
+					"page_token": "search-page-2",
+				}})
+				return
+			}
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{
+				"items":    []map[string]string{{"chat_id": "oc_alpha", "name": "Allowed Group"}, {"chat_id": "oc_missing", "name": "Second Allowed"}},
+				"has_more": false,
+			}})
+		case chatListPath + "/oc_beta":
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"chat_mode": "group"}})
+		case chatListPath + "/oc_missing":
+			writeJSON(w, 200, map[string]any{"code": 232002, "msg": "bot is not in chat"})
+		case messageListPath:
+			if r.URL.Query().Get("sort_type") == "bad" {
+				writeJSON(w, 200, map[string]any{"code": 230001, "msg": "invalid parameter"})
+				return
+			}
+			chat := r.URL.Query().Get("container_id")
+			if r.URL.Query().Get("container_id_type") == "thread" {
+				switch chat {
+				case "omt_alpha":
+					chat = "oc_alpha"
+				case "omt_beta":
+					chat = "oc_beta"
+				default:
+					writeJSON(w, 200, map[string]any{"code": 230001, "msg": "invalid thread"})
+					return
+				}
+			}
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{
+				"items":    []map[string]string{{"chat_id": chat, "message_id": "om_1"}},
+				"has_more": false,
+			}})
+		case messageListPath + "/om_1":
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{
+				"items": []map[string]string{{"chat_id": "oc_alpha", "message_id": "om_1"}},
+			}})
+		case messageListPath + "/om_merged":
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{
+				"items": []map[string]string{
+					{"chat_id": "oc_alpha", "message_id": "om_merged"},
+					{"chat_id": "oc_external_source", "message_id": "om_child_1", "upper_message_id": "om_merged"},
+				},
+			}})
+		case messageListPath + "/om_child_1":
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{
+				"items": []map[string]string{{"chat_id": "oc_alpha", "message_id": "om_child_1", "upper_message_id": "om_merged"}},
+			}})
+		case messageListPath + "/om_deleted":
+			writeJSON(w, 200, map[string]any{"code": 230002, "msg": "message not found"})
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer upstream.Close()
+	origin, _ := url.Parse(upstream.URL)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	defer transport.CloseIdleConnections()
+	srv := &Server{config: Config{FeishuURL: origin}, transport: transport, chatModes: newChatModeCache()}
+
+	run := func(rawURL string, wantErr *apiError) {
+		t.Helper()
+		read := checkRead(rawURL, nil)
+		_, err := srv.executeChatRead(t.Context(), read, consumer, "token")
+		if err != wantErr {
+			t.Fatalf("executeChatRead(%s): got %v, want %v", rawURL, err, wantErr)
+		}
+	}
+
+	// Parameter and scope errors returned as HTTP 200 + Feishu non-zero code must not become 503.
+	run(chatListPath+"?sort_type=bad", errInvalid)
+	run(chatListPath, errUnavailable)
+	run(chatListPath+"/oc_missing", errChatScope)
+	run(messageListPath+"?container_id_type=chat&container_id=oc_alpha&sort_type=bad", errInvalid)
+	run(messageListPath+"?container_id_type=chat&container_id=oc_missing", errChatScope)
+	run(messageListPath+"/om_deleted", errChatScope)
+
+	// Search filters out unallowed public/joined groups and paginates over allowed matches only.
+	searchPage1, searchErr := srv.executeChatRead(t.Context(), checkRead(chatSearchPath+"?query=Group&page_size=1", nil), consumer, "token")
+	if searchErr != nil {
+		t.Fatalf("chat search page 1 failed: %v", searchErr)
+	}
+	searchData1 := objectField(searchPage1.body, "data")
+	searchItems1 := searchData1["items"].([]map[string]any)
+	if len(searchItems1) != 1 || stringField(searchItems1[0], "chat_id") != "oc_alpha" ||
+		searchData1["has_more"] != true || searchData1["page_token"] != "1" {
+		t.Fatalf("unexpected filtered search page 1: %+v", searchData1)
+	}
+	searchPage2, searchErr := srv.executeChatRead(t.Context(), checkRead(chatSearchPath+"?query=Group&page_size=1&page_token=1", nil), consumer, "token")
+	if searchErr != nil {
+		t.Fatalf("chat search page 2 failed: %v", searchErr)
+	}
+	searchData2 := objectField(searchPage2.body, "data")
+	searchItems2 := searchData2["items"].([]map[string]any)
+	if len(searchItems2) != 1 || stringField(searchItems2[0], "chat_id") != "oc_missing" || searchData2["has_more"] != false {
+		t.Fatalf("unexpected filtered search page 2: %+v", searchData2)
+	}
+
+	// Group mode verification is cached across repeated message reads for the same app and chat,
+	// and cleared when the app runtime reconciles.
+	run(messageListPath+"?container_id_type=chat&container_id=oc_alpha", nil)
+	run(messageListPath+"?container_id_type=thread&container_id=omt_alpha", nil)
+	run(messageListPath+"?container_id_type=thread&container_id=omt_beta", errChatScope)
+	run(messageListPath+"/om_1?card_msg_content_type=user_card_content&with_sender_name=true", nil)
+	run(messageListPath+"/om_merged", nil)
+	if got := detailCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 upstream chat detail call with cache, got %d", got)
+	}
+	srv.chatModes.clearApp(consumer.AppUUID)
+	run(messageListPath+"/om_1", nil)
+	if got := detailCalls.Load(); got != 2 {
+		t.Fatalf("expected cache invalidation to re-verify chat mode, got %d calls", got)
+	}
+
+	// Verify route classification and forward-plan validation across non-IM, P2P, and IM routes.
+	classify := func(method, rawURL, body string) (chatAccessPlan, *apiError) {
+		t.Helper()
+		req := httptest.NewRequest(method, rawURL, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		p, err := canonicalPath(req)
+		if err != nil {
+			t.Fatalf("canonicalPath(%s): %v", rawURL, err)
+		}
+		return classifyChatAccess(req, p, openAPIRule(method, p), consumer)
+	}
+
+	// Non-group endpoints bypass chat allowlist and rely on standard scopes.
+	for _, tc := range []struct{ method, url, body string }{
+		{"GET", "/open-apis/docx/v1/documents/doc_1", ""},
+		{"GET", "/open-apis/calendar/v4/calendars", ""},
+		{"GET", "/open-apis/unlisted/v1/custom", ""},
+		{"GET", "/open-apis/im/v1/unlisted_chat_route", ""},
+		{"POST", chatListPath, `{}`},
+		{"POST", "/open-apis/message/v4/batch_send", `{}`},
+		{"GET", "/open-apis/im/v1/batch_messages/bm_1/get_progress", ""},
+		{"POST", "/open-apis/im/v1/images", ""},
+		{"GET", "/open-apis/im/v1/files/file_1", ""},
+		{"POST", "/open-apis/interactive/v1/card/update", `{"token":"c-1"}`},
+		{"POST", messageListPath + "?receive_id_type=open_id", `{"receive_id":"ou_1","msg_type":"text","content":"{}"}`},
+	} {
+		plan, err := classify(tc.method, tc.url, tc.body)
+		if err != nil || plan.mode != chatAccessBypass {
+			t.Fatalf("%s %s: got (%+v, %v), want bypass", tc.method, tc.url, plan, err)
+		}
+	}
+
+	// Unallowed target chats or unsupported source types are denied with chat_scope_denied.
+	for _, tc := range []struct{ method, url, body string }{
+		{"GET", "/open-apis/im/v1/files/folder_1/folder?srctype=messagelink&srcid=tok_1", ""},
+		{"GET", chatListPath + "/oc_beta/members", ""},
+		{"DELETE", chatListPath + "/oc_beta", ""},
+		{"PATCH", chatListPath + "/oc_beta/members/me_join", ""},
+		{"POST", messageListPath + "?receive_id_type=chat_id", `{"receive_id":"oc_beta","msg_type":"text","content":"{}"}`},
+	} {
+		if _, err := classify(tc.method, tc.url, tc.body); err != errChatScope {
+			t.Fatalf("%s %s: got %v, want errChatScope", tc.method, tc.url, err)
+		}
+	}
+
+	// Allowed group sub-resources, threads, folders, and message-scoped endpoints verify chat ownership.
+	for _, tc := range []struct {
+		method, url, body string
+		wantChat          string
+		wantErr           *apiError
+	}{
+		{"GET", chatListPath + "/oc_alpha/members", "", "oc_alpha", nil},
+		{"DELETE", chatListPath + "/oc_alpha", "", "oc_alpha", nil},
+		{"PATCH", chatListPath + "/oc_alpha/members/me_join", "", "oc_alpha", nil},
+		{"GET", "/open-apis/docx/v1/chats/oc_alpha/announcement", "", "oc_alpha", nil},
+		{"POST", messageListPath + "?receive_id_type=chat_id", `{"receive_id":"oc_alpha","msg_type":"text","content":"{}"}`, "oc_alpha", nil},
+		{"POST", messageListPath + "?receive_id_type=thread_id", `{"receive_id":"omt_alpha","msg_type":"text","content":"{}"}`, "oc_alpha", nil},
+		{"POST", messageListPath + "?receive_id_type=thread_id", `{"receive_id":"omt_beta","msg_type":"text","content":"{}"}`, "", errChatScope},
+		{"POST", "/open-apis/im/v1/threads/omt_alpha/forward?receive_id_type=chat_id", `{"receive_id":"oc_alpha"}`, "oc_alpha", nil},
+		{"POST", "/open-apis/im/v1/threads/omt_beta/forward?receive_id_type=open_id", `{"receive_id":"ou_1"}`, "", errChatScope},
+		{"GET", messageListPath + "/om_1/resources/file_1?type=image", "", "oc_alpha", nil},
+		{"GET", messageListPath + "/om_child_1/resources/file_1?type=file", "", "oc_alpha", nil},
+		{"GET", "/open-apis/im/v1/files/folder_1/folder?srctype=message&srcid=om_1&recursive=true", "", "oc_alpha", nil},
+		{"POST", messageListPath + "/om_1/reply", `{"msg_type":"text","content":"{}"}`, "oc_alpha", nil},
+		{"GET", messageListPath + "/om_deleted/resources/file_1?type=file", "", "", errChatScope},
+		{"POST", "/open-apis/ephemeral/v1/send", `{"chat_id":"oc_alpha","open_id":"ou_1"}`, "oc_alpha", nil},
+		{"GET", "/open-apis/im/v1/pins?chat_id=oc_alpha", "", "oc_alpha", nil},
+		{"POST", "/open-apis/im/v1/pins", `{"message_id":"om_1"}`, "oc_alpha", nil},
+	} {
+		req := httptest.NewRequest(tc.method, tc.url, strings.NewReader(tc.body))
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		p, _ := canonicalPath(req)
+		plan, err := classifyChatAccess(req, p, openAPIRule(tc.method, p), consumer)
+		if err != nil || plan.mode != chatAccessForward {
+			t.Fatalf("%s %s: unexpected classify (%+v, %v)", tc.method, tc.url, plan, err)
+		}
+		if tc.body != "" {
+			gotBody, _ := io.ReadAll(req.Body)
+			if string(gotBody) != tc.body {
+				t.Fatalf("%s %s: request body was not preserved for upstream proxy", tc.method, tc.url)
+			}
+		}
+		chatID, verifyErr := srv.verifyChatForwardPlan(t.Context(), plan, consumer, "token")
+		if verifyErr != tc.wantErr || chatID != tc.wantChat {
+			t.Fatalf("%s %s: verify=(%q, %v), want (%q, %v)", tc.method, tc.url, chatID, verifyErr, tc.wantChat, tc.wantErr)
+		}
+	}
+
+	// Event chat scope resolution: only im.message.receive_v1 group messages check allowlist;
+	// P2P and all other events (including other IM and card events) ignore allowed_chat_ids.
+	for _, tc := range []struct {
+		name, kind string
+		event      map[string]any
+		allowed    bool
+		wantChat   string
+	}{
+		{"non-IM event", "drive.file.edit_v1", map[string]any{"file_token": "doc_1"}, true, ""},
+		{"p2p message", messageReceiveEvent, map[string]any{"message": map[string]any{"chat_id": "oc_p2p", "chat_type": "p2p"}}, true, ""},
+		{"allowed group message", messageReceiveEvent, map[string]any{"message": map[string]any{"chat_id": "oc_alpha", "chat_type": "group"}}, true, "oc_alpha"},
+		{"denied group message", messageReceiveEvent, map[string]any{"message": map[string]any{"chat_id": "oc_beta", "chat_type": "group"}}, false, "oc_beta"},
+		{"other IM chat event ignored", "im.chat.updated_v1", map[string]any{"chat_id": "oc_beta"}, true, ""},
+		{"recalled message event ignored", "im.message.recalled_v1", map[string]any{"chat_id": "oc_beta", "message_id": "om_other"}, true, ""},
+		{"card callback ignored", "card.action.trigger", map[string]any{"host": "im_message", "context": map[string]any{"open_chat_id": "oc_beta"}}, true, ""},
+	} {
+		sc := resolveEventChatScope(tc.kind, tc.event)
+		if sc.allowedFor(consumer) != tc.allowed || sc.chatID != tc.wantChat {
+			t.Fatalf("%s: scope=%+v allowed=%v, want allowed=%v chat=%q", tc.name, sc, sc.allowedFor(consumer), tc.allowed, tc.wantChat)
+		}
+	}
 }

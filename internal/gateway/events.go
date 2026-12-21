@@ -120,16 +120,37 @@ func subscribed(c consumerView, event string) bool {
 	return event != "" && slices.Contains(c.EventTypes, event)
 }
 
-func eventChatID(kind string, event map[string]any) string {
+type eventChatScope struct {
+	restricted bool
+	chatID     string
+}
+
+// Only group messages on im.message.receive_v1 are gated by allowed_chat_ids.
+// Direct messages and all other event types rely on standard event_types and scopes.
+func resolveEventChatScope(kind string, event map[string]any) eventChatScope {
 	if kind != messageReceiveEvent {
-		return ""
+		return eventChatScope{}
 	}
 	message := objectField(event, "message")
-	id := stringField(message, "chat_id")
-	if stringField(message, "chat_type") != "group" || !chatIDPattern.MatchString(id) {
-		return ""
+	switch stringField(message, "chat_type") {
+	case "p2p":
+		return eventChatScope{}
+	case "group":
+		id := stringField(message, "chat_id")
+		if !chatIDPattern.MatchString(id) {
+			return eventChatScope{restricted: true}
+		}
+		return eventChatScope{restricted: true, chatID: id}
+	default:
+		return eventChatScope{restricted: true}
 	}
-	return id
+}
+
+func (e eventChatScope) allowedFor(c consumerView) bool {
+	if c.AllowedChats == nil || !e.restricted {
+		return true
+	}
+	return e.chatID != "" && c.allowsChat(e.chatID)
 }
 
 func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
@@ -169,8 +190,9 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 		eventID = stringField(envelope, "uuid")
 	}
 	rule := eventScopeRules[kind]
+	chatScope := resolveEventChatScope(kind, event)
 	audit := auditEvent{app: c.owner.a, id: newID(), eventType: kind, eventID: eventID,
-		messageID: f.get("message_id"), traceID: f.get("trace_id"), chatID: eventChatID(kind, event)}
+		messageID: f.get("message_id"), traceID: f.get("trace_id"), chatID: chatScope.chatID}
 	d := &delivery{event: audit, frame: f, deadline: group.first.Add(ackWindow - 70*time.Millisecond), delivered: make(chan struct{})}
 	if !time.Now().Before(d.deadline) {
 		return
@@ -208,7 +230,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 		if !subscribed(consumer, kind) {
 			continue
 		}
-		if !consumer.allowsChat(audit.chatID) {
+		if !chatScope.allowedFor(consumer) {
 			u.s.queueEvent(audit, consumer.ID, auditDownTX, "skipped", chatScopeDenied, "", 0)
 			continue
 		}

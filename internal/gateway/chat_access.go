@@ -1,31 +1,39 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 )
 
 const (
-	chatListPath    = "/open-apis/im/v1/chats"
-	chatDetailPath  = chatListPath + "/{chat_id}"
-	messageListPath = "/open-apis/im/v1/messages"
-	messageGetPath  = messageListPath + "/{message_id}"
-	chatScopeDenied = "chat_scope_denied"
+	chatListPath       = "/open-apis/im/v1/chats"
+	chatSearchPath     = chatListPath + "/search"
+	chatDetailPath     = chatListPath + "/{chat_id}"
+	messageListPath    = "/open-apis/im/v1/messages"
+	messageGetPath     = messageListPath + "/{message_id}"
+	chatScopeDenied    = "chat_scope_denied"
+	chatModeCacheTTL   = 5 * time.Minute
+	chatModeCacheLimit = 4096
+	maxJoinedChatPages = 200
 )
 
 var (
 	chatIDPattern    = regexp.MustCompile(`^oc_[A-Za-z0-9_-]{1,128}$`)
 	messageIDPattern = regexp.MustCompile(`^om_[A-Za-z0-9_-]{1,128}$`)
+	threadIDPattern  = regexp.MustCompile(`^omt_[A-Za-z0-9_-]{1,128}$`)
 	errChatScope     = problem(403, chatScopeDenied, "chat access denied")
 )
 
@@ -33,10 +41,526 @@ func (c consumerView) allowsChat(id string) bool {
 	return c.AllowedChats == nil || slices.Contains(c.AllowedChats, id)
 }
 
+type chatModeKey struct {
+	appUUID, chatID string
+}
+
+type chatModeEntry struct {
+	mode    string
+	expires time.Time
+}
+
+type chatModeCache struct {
+	mu      sync.Mutex
+	entries map[chatModeKey]chatModeEntry
+	swept   time.Time
+}
+
+func newChatModeCache() *chatModeCache {
+	return &chatModeCache{entries: make(map[chatModeKey]chatModeEntry)}
+}
+
+func (c *chatModeCache) get(appUUID, chatID string) (string, bool) {
+	if c == nil || appUUID == "" || chatID == "" {
+		return "", false
+	}
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[chatModeKey{appUUID, chatID}]
+	if !ok || !now.Before(entry.expires) {
+		if ok {
+			delete(c.entries, chatModeKey{appUUID, chatID})
+		}
+		return "", false
+	}
+	return entry.mode, true
+}
+
+func (c *chatModeCache) put(appUUID, chatID, mode string) {
+	if c == nil || appUUID == "" || chatID == "" || mode == "" {
+		return
+	}
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if now.Sub(c.swept) > time.Minute || len(c.entries) >= chatModeCacheLimit {
+		for k, v := range c.entries {
+			if !now.Before(v.expires) {
+				delete(c.entries, k)
+			}
+		}
+		c.swept = now
+	}
+	if len(c.entries) >= chatModeCacheLimit {
+		for k := range c.entries {
+			delete(c.entries, k)
+			break
+		}
+	}
+	c.entries[chatModeKey{appUUID, chatID}] = chatModeEntry{mode: mode, expires: now.Add(chatModeCacheTTL)}
+}
+
+func (c *chatModeCache) clearApp(appUUID string) {
+	if c == nil || appUUID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k := range c.entries {
+		if k.appUUID == appUUID {
+			delete(c.entries, k)
+		}
+	}
+}
+
+type chatAccessMode int
+
+const (
+	chatAccessBypass chatAccessMode = iota
+	chatAccessInterceptRead
+	chatAccessForward
+)
+
+type chatAccessPlan struct {
+	mode              chatAccessMode
+	read              chatRead
+	chatID            string
+	threadIDs         []string
+	messageIDs        []string
+	requireGroupChat  bool
+	skipChatModeFetch bool
+	verifyMessageChat bool // True when messageIDs must belong to an allowed group (not DM); false when DM is also permitted.
+}
+
 type chatRead struct {
 	path, template, chatID, messageID string
 	query                             url.Values
 	pageSize                          int
+}
+
+func readJSONBodyForPolicy(r *http.Request) (map[string]any, *apiError) {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		return nil, errInvalid
+	}
+	const maxPolicyBody = 2 << 20
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxPolicyBody+1))
+	r.Body.Close()
+	if err != nil || len(raw) == 0 || len(raw) > maxPolicyBody {
+		return nil, errInvalid
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	r.ContentLength = int64(len(raw))
+	body, err := decodeEventEnvelope(raw)
+	if err != nil {
+		return nil, errInvalid
+	}
+	return body, nil
+}
+
+func extractSegment(path string, index int) string {
+	parts := strings.Split(strings.TrimSuffix(path, "/"), "/")
+	if index >= 0 && index < len(parts) {
+		return parts[index]
+	}
+	return ""
+}
+
+func isChatOrIMPath(p string) bool {
+	return strings.HasPrefix(p, "/open-apis/im/") ||
+		strings.HasPrefix(p, "/open-apis/ephemeral/") ||
+		strings.HasPrefix(p, "/open-apis/interactive/") ||
+		strings.HasPrefix(p, "/open-apis/message/") ||
+		strings.HasPrefix(p, "/open-apis/docx/v1/chats/")
+}
+
+func classifyChatAccess(r *http.Request, p string, route *routeRule, consumer consumerView) (chatAccessPlan, *apiError) {
+	var plan chatAccessPlan
+	if route == nil {
+		// Unlisted routes fall back to standard scope/passthrough policy.
+		return plan, nil
+	}
+	normalized := strings.TrimSuffix(p, "/")
+	tmpl := route.template
+
+	// Intercepted JSON read endpoints that filter items or verify response payloads.
+	if r.Method == http.MethodGet && amongst(tmpl, chatListPath, chatSearchPath, chatDetailPath, messageListPath, messageGetPath) {
+		read, err := restrictedChatRead(r, p, route, consumer)
+		if err != nil {
+			return plan, err
+		}
+		plan.mode = chatAccessInterceptRead
+		plan.read = read
+		plan.chatID = read.chatID
+		return plan, nil
+	}
+
+	// Sub-routes under /open-apis/im/v1/chats/{chat_id}... or /open-apis/docx/v1/chats/{chat_id}...
+	if strings.HasPrefix(tmpl, "/open-apis/im/v1/chats/{chat_id}") || strings.HasPrefix(tmpl, "/open-apis/docx/v1/chats/{chat_id}") {
+		id := extractSegment(normalized, 5)
+		if !chatIDPattern.MatchString(id) || !consumer.allowsChat(id) {
+			return plan, errChatScope
+		}
+		plan.mode = chatAccessForward
+		plan.chatID = id
+		plan.requireGroupChat = true
+		// Bot self-join runs before the bot is in the allowed public group, so
+		// GET /chats/{chat_id} may not return chat_mode yet; rely on the allowlist ID check.
+		plan.skipChatModeFetch = tmpl == "/open-apis/im/v1/chats/{chat_id}/members/me_join"
+		return plan, nil
+	}
+
+	if !isChatOrIMPath(normalized) {
+		return plan, nil
+	}
+
+	// Endpoints that do not read or target an existing group chat (e.g. create group,
+	// batch user/department DMs, self-owned media, card token updates, app feed cards, tags)
+	// are governed purely by Feishu scopes.
+	switch {
+	case tmpl == chatListPath && r.Method == http.MethodPost,
+		tmpl == "/open-apis/message/v4/batch_send",
+		strings.HasPrefix(tmpl, "/open-apis/im/v1/batch_messages/"),
+		tmpl == "/open-apis/im/v1/images" || tmpl == "/open-apis/im/v1/images/{image_key}",
+		tmpl == "/open-apis/im/v1/files" || tmpl == "/open-apis/im/v1/files/{file_key}",
+		tmpl == "/open-apis/im/v2/app_feed_card" || strings.HasPrefix(tmpl, "/open-apis/im/v2/app_feed_card/"),
+		tmpl == "/open-apis/im/v2/feed_cards/bot_time_sentive",
+		tmpl == "/open-apis/im/v2/tags" || tmpl == "/open-apis/im/v2/tags/{tag_id}",
+		tmpl == "/open-apis/im/v2/url_previews/batch_update",
+		tmpl == "/open-apis/interactive/v1/card/update":
+		return plan, nil
+	}
+
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return plan, errInvalid
+	}
+
+	switch tmpl {
+	case "/open-apis/im/v1/messages":
+		// POST /open-apis/im/v1/messages
+		if r.Method != http.MethodPost {
+			return plan, errChatScope
+		}
+		recvType := query.Get("receive_id_type")
+		if len(query["receive_id_type"]) != 1 || recvType == "" {
+			return plan, errInvalid
+		}
+		if recvType == "chat_id" {
+			body, err := readJSONBodyForPolicy(r)
+			if err != nil {
+				return plan, err
+			}
+			id := stringField(body, "receive_id")
+			if !chatIDPattern.MatchString(id) || !consumer.allowsChat(id) {
+				return plan, errChatScope
+			}
+			plan.mode = chatAccessForward
+			plan.chatID = id
+			plan.requireGroupChat = true
+			return plan, nil
+		}
+		if recvType == "thread_id" {
+			body, err := readJSONBodyForPolicy(r)
+			if err != nil {
+				return plan, err
+			}
+			tid := stringField(body, "receive_id")
+			if !threadIDPattern.MatchString(tid) {
+				return plan, errInvalid
+			}
+			plan.mode = chatAccessForward
+			plan.threadIDs = []string{tid}
+			return plan, nil
+		}
+		if amongst(recvType, "open_id", "user_id", "union_id", "email") {
+			// Direct message to user: allowed by scopes without group chat restriction.
+			return plan, nil
+		}
+		return plan, errChatScope
+
+	case "/open-apis/im/v1/messages/merge_forward":
+		recvType := query.Get("receive_id_type")
+		if len(query["receive_id_type"]) != 1 || recvType == "" {
+			return plan, errInvalid
+		}
+		body, err := readJSONBodyForPolicy(r)
+		if err != nil {
+			return plan, err
+		}
+		rawList, ok := body["message_id_list"].([]any)
+		if !ok || len(rawList) == 0 || len(rawList) > 100 {
+			return plan, errInvalid
+		}
+		ids := make([]string, 0, len(rawList))
+		for _, item := range rawList {
+			mid, ok := item.(string)
+			if !ok || !messageIDPattern.MatchString(mid) {
+				return plan, errInvalid
+			}
+			ids = append(ids, mid)
+		}
+		switch recvType {
+		case "chat_id":
+			cid := stringField(body, "receive_id")
+			if !chatIDPattern.MatchString(cid) || !consumer.allowsChat(cid) {
+				return plan, errChatScope
+			}
+			plan.chatID = cid
+			plan.requireGroupChat = true
+		case "thread_id":
+			tid := stringField(body, "receive_id")
+			if !threadIDPattern.MatchString(tid) {
+				return plan, errInvalid
+			}
+			plan.threadIDs = []string{tid}
+		case "open_id", "user_id", "union_id", "email":
+		default:
+			return plan, errChatScope
+		}
+		plan.mode = chatAccessForward
+		plan.messageIDs = ids
+		return plan, nil
+
+	case "/open-apis/im/v1/files/{file_key}/folder":
+		if query.Get("srctype") != "message" {
+			return plan, errChatScope
+		}
+		mid := query.Get("srcid")
+		if !messageIDPattern.MatchString(mid) {
+			return plan, errInvalid
+		}
+		plan.mode = chatAccessForward
+		plan.messageIDs = []string{mid}
+		return plan, nil
+
+	case "/open-apis/im/v1/threads/{thread_id}/forward":
+		tid := extractSegment(normalized, 5)
+		if !threadIDPattern.MatchString(tid) {
+			return plan, errInvalid
+		}
+		recvType := query.Get("receive_id_type")
+		if len(query["receive_id_type"]) != 1 || recvType == "" {
+			return plan, errInvalid
+		}
+		plan.threadIDs = []string{tid}
+		switch recvType {
+		case "chat_id":
+			body, err := readJSONBodyForPolicy(r)
+			if err != nil {
+				return plan, err
+			}
+			cid := stringField(body, "receive_id")
+			if !chatIDPattern.MatchString(cid) || !consumer.allowsChat(cid) {
+				return plan, errChatScope
+			}
+			plan.chatID = cid
+			plan.requireGroupChat = true
+		case "thread_id":
+			body, err := readJSONBodyForPolicy(r)
+			if err != nil {
+				return plan, err
+			}
+			destTid := stringField(body, "receive_id")
+			if !threadIDPattern.MatchString(destTid) {
+				return plan, errInvalid
+			}
+			plan.threadIDs = append(plan.threadIDs, destTid)
+		case "open_id", "user_id", "union_id", "email":
+		default:
+			return plan, errChatScope
+		}
+		plan.mode = chatAccessForward
+		return plan, nil
+
+	case "/open-apis/im/v1/messages/reactions/batch_query":
+		body, err := readJSONBodyForPolicy(r)
+		if err != nil {
+			return plan, err
+		}
+		queries, ok := body["queries"].([]any)
+		if !ok || len(queries) == 0 || len(queries) > 50 {
+			return plan, errInvalid
+		}
+		ids := make([]string, 0, len(queries))
+		for _, q := range queries {
+			qObj, _ := q.(map[string]any)
+			mid := stringField(qObj, "message_id")
+			if !messageIDPattern.MatchString(mid) {
+				return plan, errInvalid
+			}
+			ids = append(ids, mid)
+		}
+		plan.mode = chatAccessForward
+		plan.messageIDs = ids
+		return plan, nil
+
+	case "/open-apis/im/v1/pins":
+		switch r.Method {
+		case http.MethodGet:
+			if len(query["chat_id"]) != 1 {
+				return plan, errInvalid
+			}
+			cid := query.Get("chat_id")
+			if !chatIDPattern.MatchString(cid) || !consumer.allowsChat(cid) {
+				return plan, errChatScope
+			}
+			plan.mode = chatAccessForward
+			plan.chatID = cid
+			plan.requireGroupChat = true
+			return plan, nil
+		case http.MethodPost:
+			body, err := readJSONBodyForPolicy(r)
+			if err != nil {
+				return plan, err
+			}
+			mid := stringField(body, "message_id")
+			if !messageIDPattern.MatchString(mid) {
+				return plan, errInvalid
+			}
+			plan.mode = chatAccessForward
+			plan.messageIDs = []string{mid}
+			return plan, nil
+		}
+		return plan, errChatScope
+
+	case "/open-apis/im/v1/pins/{message_id}":
+		mid := extractSegment(normalized, 5)
+		if !messageIDPattern.MatchString(mid) {
+			return plan, errInvalid
+		}
+		plan.mode = chatAccessForward
+		plan.messageIDs = []string{mid}
+		return plan, nil
+
+	case "/open-apis/ephemeral/v1/send":
+		body, err := readJSONBodyForPolicy(r)
+		if err != nil {
+			return plan, err
+		}
+		cid := stringField(body, "chat_id")
+		if !chatIDPattern.MatchString(cid) || !consumer.allowsChat(cid) {
+			return plan, errChatScope
+		}
+		plan.mode = chatAccessForward
+		plan.chatID = cid
+		plan.requireGroupChat = true
+		return plan, nil
+
+	case "/open-apis/ephemeral/v1/delete":
+		body, err := readJSONBodyForPolicy(r)
+		if err != nil {
+			return plan, err
+		}
+		mid := stringField(body, "message_id")
+		if !messageIDPattern.MatchString(mid) {
+			return plan, errInvalid
+		}
+		plan.mode = chatAccessForward
+		plan.messageIDs = []string{mid}
+		plan.verifyMessageChat = true
+		return plan, nil
+
+	case "/open-apis/im/v2/chat_button":
+		body, err := readJSONBodyForPolicy(r)
+		if err != nil {
+			return plan, err
+		}
+		cid := stringField(body, "chat_id")
+		if !chatIDPattern.MatchString(cid) || !consumer.allowsChat(cid) {
+			return plan, errChatScope
+		}
+		plan.mode = chatAccessForward
+		plan.chatID = cid
+		plan.requireGroupChat = true
+		return plan, nil
+
+	case "/open-apis/im/v2/feed_cards/{feed_card_id}":
+		cid := extractSegment(normalized, 5)
+		if !chatIDPattern.MatchString(cid) || !consumer.allowsChat(cid) {
+			return plan, errChatScope
+		}
+		plan.mode = chatAccessForward
+		plan.chatID = cid
+		plan.requireGroupChat = true
+		return plan, nil
+
+	case "/open-apis/im/v2/biz_entity_tag_relation":
+		if r.Method == http.MethodGet {
+			if query.Get("tag_biz_type") != "chat" {
+				return plan, errChatScope
+			}
+			cid := query.Get("biz_entity_id")
+			if !chatIDPattern.MatchString(cid) || !consumer.allowsChat(cid) {
+				return plan, errChatScope
+			}
+			plan.mode = chatAccessForward
+			plan.chatID = cid
+			plan.requireGroupChat = true
+			return plan, nil
+		}
+		body, err := readJSONBodyForPolicy(r)
+		if err != nil {
+			return plan, err
+		}
+		if stringField(body, "tag_biz_type") != "chat" {
+			return plan, errChatScope
+		}
+		cid := stringField(body, "biz_entity_id")
+		if !chatIDPattern.MatchString(cid) || !consumer.allowsChat(cid) {
+			return plan, errChatScope
+		}
+		plan.mode = chatAccessForward
+		plan.chatID = cid
+		plan.requireGroupChat = true
+		return plan, nil
+	}
+
+	// Sub-routes under /open-apis/im/v1/messages/{message_id}...
+	if strings.HasPrefix(tmpl, "/open-apis/im/v1/messages/{message_id}") {
+		mid := extractSegment(normalized, 5)
+		if !messageIDPattern.MatchString(mid) {
+			return plan, errInvalid
+		}
+		if tmpl == "/open-apis/im/v1/messages/{message_id}/forward" {
+			recvType := query.Get("receive_id_type")
+			if len(query["receive_id_type"]) != 1 || recvType == "" {
+				return plan, errInvalid
+			}
+			switch recvType {
+			case "chat_id":
+				body, err := readJSONBodyForPolicy(r)
+				if err != nil {
+					return plan, err
+				}
+				cid := stringField(body, "receive_id")
+				if !chatIDPattern.MatchString(cid) || !consumer.allowsChat(cid) {
+					return plan, errChatScope
+				}
+				plan.chatID = cid
+				plan.requireGroupChat = true
+			case "thread_id":
+				body, err := readJSONBodyForPolicy(r)
+				if err != nil {
+					return plan, err
+				}
+				tid := stringField(body, "receive_id")
+				if !threadIDPattern.MatchString(tid) {
+					return plan, errInvalid
+				}
+				plan.threadIDs = []string{tid}
+			case "open_id", "user_id", "union_id", "email":
+			default:
+				return plan, errChatScope
+			}
+		}
+		plan.mode = chatAccessForward
+		plan.messageIDs = []string{mid}
+		return plan, nil
+	}
+
+	return plan, errChatScope
 }
 
 func restrictedChatRead(r *http.Request, p string, route *routeRule, consumer consumerView) (chatRead, *apiError) {
@@ -49,13 +573,18 @@ func restrictedChatRead(r *http.Request, p string, route *routeRule, consumer co
 	switch route.template {
 	case chatListPath:
 		keys = []string{"page_size", "page_token", "sort_type", "types", "user_id_type"}
+	case chatSearchPath:
+		keys = []string{"page_size", "page_token", "query", "user_id_type"}
 	case chatDetailPath:
 		keys = []string{"user_id_type"}
 		read.chatID = strings.TrimPrefix(read.path, chatListPath+"/")
 	case messageListPath:
-		keys = []string{"container_id_type", "container_id", "start_time", "end_time", "sort_type", "page_size", "page_token"}
+		keys = []string{
+			"container_id_type", "container_id", "start_time", "end_time", "sort_type",
+			"page_size", "page_token", "card_msg_content_type", "only_thread_root_messages", "with_sender_name",
+		}
 	case messageGetPath:
-		keys = []string{"user_id_type"}
+		keys = []string{"user_id_type", "card_msg_content_type", "with_sender_name"}
 		read.messageID = strings.TrimPrefix(read.path, messageListPath+"/")
 		if !messageIDPattern.MatchString(read.messageID) {
 			return read, errInvalid
@@ -78,32 +607,47 @@ func restrictedChatRead(r *http.Request, p string, route *routeRule, consumer co
 		if !amongst(query.Get("types"), "", "group") {
 			return read, errChatScope
 		}
-		read.pageSize = chatPageSize(query)
+		read.pageSize = boundedPageSize(query, 20, 100)
 		if read.pageSize == 0 {
 			return read, errInvalid
 		}
-	case messageListPath:
-		if query.Get("container_id_type") != "chat" {
-			return read, errChatScope
-		}
-		if len(query.Get("page_token")) > 4096 {
+	case chatSearchPath:
+		read.pageSize = boundedPageSize(query, 20, 100)
+		if read.pageSize == 0 || len(query.Get("query")) > 512 {
 			return read, errInvalid
 		}
-		read.chatID = query.Get("container_id")
+	case messageListPath:
+		containerType := query.Get("container_id_type")
+		if boundedPageSize(query, 20, 50) == 0 || len(query.Get("page_token")) > 4096 {
+			return read, errInvalid
+		}
+		switch containerType {
+		case "chat":
+			read.chatID = query.Get("container_id")
+			if !chatIDPattern.MatchString(read.chatID) || !consumer.allowsChat(read.chatID) {
+				return read, errChatScope
+			}
+		case "thread":
+			if query.Has("start_time") || query.Has("end_time") || !threadIDPattern.MatchString(query.Get("container_id")) {
+				return read, errInvalid
+			}
+		default:
+			return read, errChatScope
+		}
 	}
-	if amongst(read.template, chatDetailPath, messageListPath) &&
+	if read.template == chatDetailPath &&
 		(!chatIDPattern.MatchString(read.chatID) || !consumer.allowsChat(read.chatID)) {
 		return read, errChatScope
 	}
 	return read, nil
 }
 
-func chatPageSize(query url.Values) int {
+func boundedPageSize(query url.Values, defaultSize, maxSize int) int {
 	if !query.Has("page_size") {
-		return 20
+		return defaultSize
 	}
 	size, err := strconv.Atoi(query.Get("page_size"))
-	if err != nil || size < 1 || size > 100 {
+	if err != nil || size < 1 || size > maxSize {
 		return 0
 	}
 	return size
@@ -113,6 +657,35 @@ type chatReadResult struct {
 	body              map[string]any
 	chatID, requestID string
 	upstreamStatus    int
+	feishuCode        int64
+}
+
+func (r chatReadResult) upstreamRejected() bool {
+	if r.upstreamStatus == http.StatusTooManyRequests || r.upstreamStatus >= 500 || r.upstreamStatus == 0 {
+		return false
+	}
+	if r.upstreamStatus != http.StatusOK {
+		return true
+	}
+	// Feishu returns HTTP 200 with code != 0 for business rejections (invalid
+	// parameters, missing app scopes, bot not in group, or unknown IDs). Treat
+	// upstream rate-limit and token codes as gateway availability issues.
+	if r.feishuCode == 0 || r.feishuCode == 99991400 || (r.feishuCode >= 99991660 && r.feishuCode <= 99991679 && r.feishuCode != 99991672) {
+		return false
+	}
+	return true
+}
+
+func mapUpstreamChatError(template string, result chatReadResult) *apiError {
+	if !result.upstreamRejected() {
+		return errUnavailable
+	}
+	// Parameter validation errors on Feishu IM endpoints use 230001 / 232001 or HTTP 400.
+	if result.feishuCode == 230001 || result.feishuCode == 232001 ||
+		(result.upstreamStatus == http.StatusBadRequest && result.feishuCode == 0 && template != messageGetPath) {
+		return errInvalid
+	}
+	return errChatScope
 }
 
 func (s *Server) fetchChatRead(ctx context.Context, path string, query url.Values, token string, result *chatReadResult) *apiError {
@@ -131,7 +704,7 @@ func (s *Server) fetchChatRead(ctx context.Context, path string, query url.Value
 	defer response.Body.Close()
 	result.upstreamStatus = response.StatusCode
 	result.requestID = (larkcore.ApiResp{Header: response.Header}).RequestId()
-	if response.StatusCode != http.StatusOK || !amongst(response.Header.Get("Content-Encoding"), "", "identity") {
+	if !amongst(response.Header.Get("Content-Encoding"), "", "identity") {
 		return errUnavailable
 	}
 	const limit = 8 << 20
@@ -140,31 +713,218 @@ func (s *Server) fetchChatRead(ctx context.Context, path string, query url.Value
 		return errUnavailable
 	}
 	body, err := decodeEventEnvelope(raw)
-	if err != nil || body["code"] != json.Number("0") || objectField(body, "data") == nil {
+	if err != nil {
+		return errUnavailable
+	}
+	if code, ok := body["code"].(json.Number); ok {
+		if parsed, err := code.Int64(); err == nil {
+			result.feishuCode = parsed
+		}
+	}
+	if response.StatusCode != http.StatusOK || body["code"] != json.Number("0") || objectField(body, "data") == nil {
 		return errUnavailable
 	}
 	result.body = body
 	return nil
 }
 
+func isGroupChatMode(mode string) bool {
+	return amongst(mode, "group", "topic")
+}
+
+func (s *Server) lookupChatMode(ctx context.Context, appUUID, chatID, token string) (string, *apiError) {
+	if mode, ok := s.chatModes.get(appUUID, chatID); ok {
+		return mode, nil
+	}
+	var group chatReadResult
+	if err := s.fetchChatRead(ctx, chatListPath+"/"+chatID, nil, token, &group); err != nil {
+		if group.upstreamRejected() {
+			return "", errChatScope
+		}
+		return "", err
+	}
+	mode := stringField(objectField(group.body, "data"), "chat_mode")
+	if mode != "" {
+		s.chatModes.put(appUUID, chatID, mode)
+	}
+	return mode, nil
+}
+
+func (s *Server) verifyGroupChat(ctx context.Context, appUUID, chatID, token string) *apiError {
+	mode, err := s.lookupChatMode(ctx, appUUID, chatID, token)
+	if err != nil {
+		return err
+	}
+	if !isGroupChatMode(mode) {
+		return errChatScope
+	}
+	return nil
+}
+
+func (s *Server) verifyAllowedConversation(ctx context.Context, consumer consumerView, chatID, token string, groupOnly bool) (string, *apiError) {
+	if groupOnly && !consumer.allowsChat(chatID) {
+		return "", errChatScope
+	}
+	mode, err := s.lookupChatMode(ctx, consumer.AppUUID, chatID, token)
+	if err != nil {
+		return "", err
+	}
+	if mode == "p2p" {
+		if groupOnly {
+			return "", errChatScope
+		}
+		// Direct messages are outside group allowlist scoping; omit group chat_id on audit.
+		return "", nil
+	}
+	if !isGroupChatMode(mode) || !consumer.allowsChat(chatID) {
+		return "", errChatScope
+	}
+	return chatID, nil
+}
+
+func (s *Server) lookupMessageChatID(ctx context.Context, messageID, token string) (string, *apiError) {
+	var msg chatReadResult
+	if err := s.fetchChatRead(ctx, messageListPath+"/"+messageID, nil, token, &msg); err != nil {
+		return "", mapUpstreamChatError(messageGetPath, msg)
+	}
+	items, ok := objectField(msg.body, "data")["items"].([]any)
+	if !ok || len(items) == 0 {
+		return "", errChatScope
+	}
+	var chatID string
+	found := false
+	for _, value := range items {
+		item, _ := value.(map[string]any)
+		id := stringField(item, "chat_id")
+		if !chatIDPattern.MatchString(id) {
+			return "", errChatScope
+		}
+		if stringField(item, "message_id") == messageID {
+			found = true
+			chatID = id
+		} else if chatID == "" && stringField(item, "upper_message_id") == "" {
+			chatID = id
+		}
+	}
+	if !found || chatID == "" {
+		return "", errChatScope
+	}
+	return chatID, nil
+}
+
+func (s *Server) lookupThreadChatID(ctx context.Context, threadID, token string) (string, *apiError) {
+	var res chatReadResult
+	q := url.Values{
+		"container_id_type": {"thread"},
+		"container_id":      {threadID},
+		"page_size":         {"1"},
+	}
+	if err := s.fetchChatRead(ctx, messageListPath, q, token, &res); err != nil {
+		return "", mapUpstreamChatError(messageListPath, res)
+	}
+	items, ok := objectField(res.body, "data")["items"].([]any)
+	if !ok || len(items) == 0 {
+		return "", errChatScope
+	}
+	first, _ := items[0].(map[string]any)
+	cid := stringField(first, "chat_id")
+	if !chatIDPattern.MatchString(cid) {
+		return "", errChatScope
+	}
+	return cid, nil
+}
+
+func (s *Server) verifyChatForwardPlan(ctx context.Context, plan chatAccessPlan, consumer consumerView, token string) (string, *apiError) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	auditChatID := ""
+	if plan.chatID != "" {
+		if plan.skipChatModeFetch {
+			if !consumer.allowsChat(plan.chatID) {
+				return "", errChatScope
+			}
+			if mode, ok := s.chatModes.get(consumer.AppUUID, plan.chatID); ok && !isGroupChatMode(mode) {
+				return "", errChatScope
+			}
+			auditChatID = plan.chatID
+		} else {
+			cid, err := s.verifyAllowedConversation(ctx, consumer, plan.chatID, token, plan.requireGroupChat)
+			if err != nil {
+				return "", err
+			}
+			auditChatID = cid
+		}
+	}
+	seenThreads := make(map[string]bool, len(plan.threadIDs))
+	for _, tid := range plan.threadIDs {
+		if seenThreads[tid] {
+			continue
+		}
+		seenThreads[tid] = true
+		cid, err := s.lookupThreadChatID(ctx, tid, token)
+		if err != nil {
+			return "", err
+		}
+		verifiedGroup, err := s.verifyAllowedConversation(ctx, consumer, cid, token, true)
+		if err != nil {
+			return "", err
+		}
+		if auditChatID == "" {
+			auditChatID = verifiedGroup
+		}
+	}
+	seenMessages := make(map[string]bool, len(plan.messageIDs))
+	seenChats := make(map[string]string)
+	for _, mid := range plan.messageIDs {
+		if seenMessages[mid] {
+			continue
+		}
+		seenMessages[mid] = true
+		cid, err := s.lookupMessageChatID(ctx, mid, token)
+		if err != nil {
+			return "", err
+		}
+		verifiedGroup, cached := seenChats[cid]
+		if !cached {
+			verifiedGroup, err = s.verifyAllowedConversation(ctx, consumer, cid, token, plan.verifyMessageChat)
+			if err != nil {
+				return "", err
+			}
+			seenChats[cid] = verifiedGroup
+		}
+		if verifiedGroup != "" {
+			if auditChatID == "" {
+				auditChatID = verifiedGroup
+			} else if auditChatID != verifiedGroup {
+				// Multiple distinct group chats in one request: verified, keep target chat if set.
+				if plan.chatID != "" {
+					auditChatID = plan.chatID
+				}
+			}
+		}
+	}
+	return auditChatID, nil
+}
+
 func (s *Server) executeChatRead(ctx context.Context, read chatRead, consumer consumerView, token string) (chatReadResult, *apiError) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	var result chatReadResult
-	if read.template == chatListPath {
+	if amongst(read.template, chatListPath, chatSearchPath) {
 		err := s.listAllowedChats(ctx, read, consumer, token, &result)
 		return result, err
 	}
 	if err := s.fetchChatRead(ctx, read.path, read.query, token, &result); err != nil {
-		if read.template == messageGetPath && result.upstreamStatus > 0 && result.upstreamStatus < 500 {
-			return result, errChatScope
-		}
-		return result, err
+		return result, mapUpstreamChatError(read.template, result)
 	}
 	result.chatID = read.chatID
 	data := objectField(result.body, "data")
 	if read.template == chatDetailPath {
-		if !amongst(stringField(data, "chat_mode"), "group", "topic") {
+		mode := stringField(data, "chat_mode")
+		if mode != "" {
+			s.chatModes.put(consumer.AppUUID, result.chatID, mode)
+		}
+		if !isGroupChatMode(mode) {
 			return result, errChatScope
 		}
 		return result, nil
@@ -177,23 +937,42 @@ func (s *Server) executeChatRead(ctx context.Context, read chatRead, consumer co
 	for _, value := range items {
 		item, _ := value.(map[string]any)
 		id := stringField(item, "chat_id")
-		if !chatIDPattern.MatchString(id) || !consumer.allowsChat(id) || (result.chatID != "" && result.chatID != id) {
+		if !chatIDPattern.MatchString(id) {
+			return result, errChatScope
+		}
+		if read.template == messageGetPath {
+			if stringField(item, "message_id") == read.messageID {
+				found = true
+				result.chatID = id
+			} else if result.chatID == "" && stringField(item, "upper_message_id") == "" {
+				result.chatID = id
+			}
+			continue
+		}
+		if result.chatID != "" && result.chatID != id {
 			return result, errChatScope
 		}
 		result.chatID = id
-		found = found || stringField(item, "message_id") == read.messageID
 	}
 	if !found {
 		return result, errChatScope
 	}
-	// Message responses use an oc_ ID for both groups and DMs, so verify the
-	// conversation type before returning the contents.
-	var group chatReadResult
-	if err := s.fetchChatRead(ctx, chatListPath+"/"+result.chatID, nil, token, &group); err != nil {
-		return result, err
+	// Empty thread message list cannot prove which group owns the thread unless verified.
+	if read.template == messageListPath && result.chatID == "" && read.query.Get("container_id_type") == "thread" {
+		cid, err := s.lookupThreadChatID(ctx, read.query.Get("container_id"), token)
+		if err != nil {
+			return result, err
+		}
+		result.chatID = cid
 	}
-	if !amongst(stringField(objectField(group.body, "data"), "chat_mode"), "group", "topic") {
-		return result, errChatScope
+	if result.chatID != "" {
+		// Message get can target a direct message (p2p) or an allowed group;
+		// message list (chat or thread container) requires an allowed group chat.
+		groupID, err := s.verifyAllowedConversation(ctx, consumer, result.chatID, token, read.template == messageListPath)
+		if err != nil {
+			return result, err
+		}
+		result.chatID = groupID
 	}
 	if read.template == messageListPath {
 		if more, _ := data["has_more"].(bool); more {
@@ -221,8 +1000,14 @@ func (s *Server) listAllowedChats(ctx context.Context, read chatRead, consumer c
 	var next string
 	if offset < len(consumer.AllowedChats) {
 		matched := 0
-		err := s.walkJoinedChats(ctx, read.query, token, result, func(item map[string]any) bool {
-			if !consumer.allowsChat(stringField(item, "chat_id")) {
+		err := s.walkChatPages(ctx, read.template, read.query, token, result, func(item map[string]any) bool {
+			id := stringField(item, "chat_id")
+			if mode := stringField(item, "chat_mode"); mode != "" {
+				s.chatModes.put(consumer.AppUUID, id, mode)
+			} else if read.template == chatListPath {
+				s.chatModes.put(consumer.AppUUID, id, "group")
+			}
+			if !consumer.allowsChat(id) {
 				return true
 			}
 			// The cursor counts only authorized groups and carries no upstream state.
@@ -239,7 +1024,7 @@ func (s *Server) listAllowedChats(ctx context.Context, read chatRead, consumer c
 			return matched < len(consumer.AllowedChats)
 		})
 		if err != nil {
-			return err
+			return mapUpstreamChatError(read.template, *result)
 		}
 	}
 	data := map[string]any{"items": items, "has_more": next != ""}
@@ -252,12 +1037,19 @@ func (s *Server) listAllowedChats(ctx context.Context, read chatRead, consumer c
 
 func (s *Server) walkJoinedChats(ctx context.Context, query url.Values, token string,
 	result *chatReadResult, visit func(map[string]any) bool) *apiError {
+	return s.walkChatPages(ctx, chatListPath, query, token, result, visit)
+}
+
+func (s *Server) walkChatPages(ctx context.Context, targetPath string, query url.Values, token string,
+	result *chatReadResult, visit func(map[string]any) bool) *apiError {
 	query.Set("page_size", "100")
-	query.Set("types", "group")
+	if targetPath == chatListPath {
+		query.Set("types", "group")
+	}
 	seenTokens := map[string]bool{}
 	seenChats := map[string]bool{}
 	var pageToken string
-	for {
+	for pages := 0; pages < maxJoinedChatPages; pages++ {
 		if seenTokens[pageToken] {
 			return errUnavailable
 		}
@@ -267,7 +1059,7 @@ func (s *Server) walkJoinedChats(ctx context.Context, query url.Values, token st
 		} else {
 			query.Set("page_token", pageToken)
 		}
-		if err := s.fetchChatRead(ctx, chatListPath, query, token, result); err != nil {
+		if err := s.fetchChatRead(ctx, targetPath, query, token, result); err != nil {
 			return err
 		}
 		data := objectField(result.body, "data")
@@ -295,4 +1087,5 @@ func (s *Server) walkJoinedChats(ctx context.Context, query url.Values, token st
 			return errUnavailable
 		}
 	}
+	return errUnavailable
 }

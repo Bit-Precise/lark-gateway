@@ -116,7 +116,7 @@ type eventAuditGroup struct {
 type eventAuditStep struct {
 	json.RawMessage
 	ID, DeliveryID, AppID, EventID, EventType string
-	BotID, RawEvent                           string
+	ChatID, BotID, RawEvent                   string
 	OriginalDelivered                         bool
 }
 
@@ -166,7 +166,7 @@ func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q audi
 	fields := `(t.data - ARRAY['app_id','delivery_id','event_id','event_type']) ||
  jsonb_strip_nulls(jsonb_build_object('consumer_name',c.name)),
  t.id,COALESCE(t.data->>'delivery_id',''),a.app_id,COALESCE(t.data->>'event_id',''),COALESCE(t.data->>'event_type',''),
- COALESCE(p.bot_open_id,''),COALESCE(p.payload,''),
+ COALESCE(t.data->>'chat_id',''),COALESCE(p.bot_open_id,''),COALESCE(p.payload,''),
  ` + eventAuditOriginalDelivered
 	const joins = " LEFT JOIN consumers c ON c.id=t.consumer_id AND c.app_uuid=t.app_uuid" +
 		" LEFT JOIN event_audit_payloads p ON p.audit_id=t.id AND t.consumer_id IS NULL AND t.data->>'stage'='" + auditUpRX + "'"
@@ -174,7 +174,7 @@ func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q audi
 		func(row scanner) (eventAuditStep, error) {
 			var step eventAuditStep
 			err := row.Scan(&step.RawMessage, &step.ID, &step.DeliveryID, &step.AppID, &step.EventID, &step.EventType,
-				&step.BotID, &step.RawEvent, &step.OriginalDelivered)
+				&step.ChatID, &step.BotID, &step.RawEvent, &step.OriginalDelivered)
 			return step, err
 		})
 	if err != nil {
@@ -228,9 +228,17 @@ func auditPayloadAllowed(consumer consumerView, step eventAuditStep) bool {
 	if !subscribed(consumer, step.EventType) {
 		return false
 	}
+	if step.ChatID != "" && !consumer.allowsChat(step.ChatID) {
+		return false
+	}
 	rule := eventScopeRules[step.EventType]
 	envelope, err := decodeEventEnvelope([]byte(step.RawEvent))
+	if err != nil {
+		return false
+	}
 	event := objectField(envelope, "event")
-	return err == nil && consumer.allowsChat(eventChatID(step.EventType, event)) && eventAllowed(consumer, rule, event, step.BotID) &&
-		allowFields(consumer.Scopes, envelope, rule, "$", 0)
+	if !resolveEventChatScope(step.EventType, event).allowedFor(consumer) {
+		return false
+	}
+	return eventAllowed(consumer, rule, event, step.BotID) && allowFields(consumer.Scopes, envelope, rule, "$", 0)
 }
