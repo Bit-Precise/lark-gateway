@@ -152,7 +152,7 @@ x-authorization:
     启用 allowed_chat_ids 时，不涉及已有群聊的路由（如云文档、任务、日历、通讯录、建群、向用户或部门批量发单聊、自传媒体与卡片更新等）继续按原有 scopes 和字段权限授权。
     涉及特定群聊、话题或消息的 IM 路由（含群列表与搜群过滤、群详情/删除与子资源、按群/话题发消息与查历史、按 message_id 读写/回复/下载资源与浏览文件夹、转发、Pin、群置顶与标签等）由网关校验目标 chat_id 或反查 message_id / thread_id 所属会话：
     单聊按原有 scopes 放行，群聊或话题群须在 allowed_chat_ids 内。
-    群列表和群搜索先过滤再分页，page_token 是过滤后已返回的群数量。消息历史沿用飞书的 page_token，每页按当前群白名单校验。
+    群列表和群搜索先过滤再分页，page_token 是过滤后已返回的群数量。POST /open-apis/im/v2/chats/search 的 total 也只统计白名单内的匹配群。消息历史沿用飞书的 page_token，每页按当前群白名单校验。
     目标群不在 allowed_chat_ids 内时返回 HTTP 403，错误码为 chat_scope_denied。
 
     WebSocket 使用飞书官方文档和 CLI 事件目录中的 event_type 和订阅身份，

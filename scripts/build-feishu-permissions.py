@@ -19,6 +19,7 @@ CLI_SOURCE = f"https://github.com/larksuite/cli/blob/{CLI_REVISION}/"
 CLI_CATALOG = "internal/registry/catalog/"
 # The CLI checks this machine-readable export against `event list --json`.
 CLI_EVENT_LIST = "cmd/event/testdata/golden/list_json.golden"
+SDK_CHAT_SEARCH = "https://github.com/larksuite/oapi-sdk-go/blob/v3.14.0/service/im/v2/resource.go#L220-L235"
 OUTPUT = Path(__file__).resolve().parents[1] / "internal/gateway/feishu_permissions.json"
 EVENT_OUTPUT = OUTPUT.with_name("feishu_events.json")
 EVENT_ID = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
@@ -526,6 +527,13 @@ def main():
             }:
                 raise RuntimeError(f"Conflicting policy for {key}: {existing} / {route}")
     routes = cli_routes | routes
+    # The SDK exposes v2 as the tenant-capable successor to v1 search. Use
+    # the documented v1 scope and field policy when the v2 docs have no entry.
+    v2_search = ("POST", "/open-apis/im/v2/chats/search")
+    if v2_search not in routes:
+        v1_search = routes[("GET", "/open-apis/im/v1/chats/search")]
+        routes[v2_search] = {"method": v2_search[0], "path": v2_search[1], "source": SDK_CHAT_SEARCH,
+                             "scopes": v1_search["scopes"], "fields": v1_search["fields"]}
     events = cli_events | events
     add_cli_subscriptions(routes, cli_events)
     allowed = sum("excluded" not in route for route in routes.values())

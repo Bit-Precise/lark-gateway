@@ -51,10 +51,9 @@ func (s *Server) listAppChats(w http.ResponseWriter, r *http.Request, _ user) er
 	out := page[appChat]{Data: []appChat{}, pagination: p}
 	// Traverse all upstream pages so total counts every matching group even
 	// when the requested management page is empty.
-	readErr := s.walkJoinedChats(ctx, upstreamQuery, token, &chatReadResult{}, func(item map[string]any) bool {
+	readErr := s.walkJoinedChats(ctx, upstreamQuery, token, &chatReadResult{}, func(item map[string]any, id, mode string) bool {
 		name := stringField(item, "name")
-		id := stringField(item, "chat_id")
-		if mode := stringField(item, "chat_mode"); mode != "" {
+		if mode != "" {
 			s.chats.modes.Put(app.resourceKey(id), mode)
 		} else {
 			s.chats.modes.Put(app.resourceKey(id), "group")

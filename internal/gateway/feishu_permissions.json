@@ -1125,6 +1125,7 @@
   {"method":"POST","path":"/open-apis/im/v2/biz_entity_tag_relation","source":"https://open.feishu.cn/document/tenant-tag/create-2.md","scopes":[["im:biz_entity_tag_relation:write"]]},
   {"method":"PUT","path":"/open-apis/im/v2/biz_entity_tag_relation","source":"https://open.feishu.cn/document/tenant-tag/update.md","scopes":[["im:biz_entity_tag_relation:write"]]},
   {"method":"PUT","path":"/open-apis/im/v2/chat_button","source":"https://open.feishu.cn/document/im-v2/groups-bots/update.md","scopes":[["im:app_feed_card:write"]],"fields":["contact:user.employee_id:readonly"]},
+  {"method":"POST","path":"/open-apis/im/v2/chats/search","source":"https://github.com/larksuite/oapi-sdk-go/blob/v3.14.0/service/im/v2/resource.go#L220-L235","scopes":[["im:chat"],["im:chat.group_info:readonly"],["im:chat:read"],["im:chat:readonly"]],"fields":["contact:user.employee_id:readonly"]},
   {"method":"PATCH","path":"/open-apis/im/v2/feed_cards/bot_time_sentive","source":"https://open.feishu.cn/document/im-v2/groups-bots/bot_time_sentive.md","scopes":[["im:datasync.feed_card.time_sensitive:write"]],"fields":["contact:user.employee_id:readonly"]},
   {"method":"PATCH","path":"/open-apis/im/v2/feed_cards/{feed_card_id}","source":"https://open.feishu.cn/document/im-v2/groups-bots/patch.md","scopes":[["im:datasync.feed_card.time_sensitive:write"]],"fields":["contact:user.employee_id:readonly"]},
   {"method":"GET","path":"/open-apis/im/v2/tags","source":"https://open.feishu.cn/document/tenant-tag/list.md","scopes":[["im:tag:read"]]},

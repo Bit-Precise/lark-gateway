@@ -20,6 +20,7 @@ import (
 const (
 	chatListPath       = "/open-apis/im/v1/chats"
 	chatSearchPath     = chatListPath + "/search"
+	chatSearchV2Path   = "/open-apis/im/v2/chats/search"
 	chatDetailPath     = chatListPath + "/{chat_id}"
 	messageListPath    = "/open-apis/im/v1/messages"
 	messageGetPath     = messageListPath + "/{message_id}"
@@ -60,10 +61,11 @@ type chatAccessPlan struct {
 type chatRead struct {
 	path, template, chatID, messageID string
 	query                             url.Values
+	body                              []byte
 	pageSize                          int
 }
 
-func readJSONBodyForPolicy(r *http.Request) (map[string]any, *apiError) {
+func bufferJSONBody(r *http.Request) ([]byte, *apiError) {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
 		return nil, errInvalid
@@ -76,6 +78,14 @@ func readJSONBodyForPolicy(r *http.Request) (map[string]any, *apiError) {
 	}
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	r.ContentLength = int64(len(raw))
+	return raw, nil
+}
+
+func readJSONBodyForPolicy(r *http.Request) (map[string]any, *apiError) {
+	raw, failure := bufferJSONBody(r)
+	if failure != nil {
+		return nil, failure
+	}
 	body, err := decodeEventEnvelope(raw)
 	if err != nil {
 		return nil, errInvalid
@@ -101,15 +111,19 @@ func isChatOrIMPath(p string) bool {
 
 func classifyChatAccess(r *http.Request, p string, route *routeRule, consumer consumerView) (chatAccessPlan, *apiError) {
 	var plan chatAccessPlan
+	normalized := strings.TrimSuffix(p, "/")
 	if route == nil {
+		if normalized == chatSearchV2Path {
+			return plan, errChatScope
+		}
 		// Unlisted routes fall back to standard scope/passthrough policy.
 		return plan, nil
 	}
-	normalized := strings.TrimSuffix(p, "/")
 	tmpl := route.template
 
 	// Intercepted JSON read endpoints that filter items or verify response payloads.
-	if r.Method == http.MethodGet && amongst(tmpl, chatListPath, chatSearchPath, chatDetailPath, messageListPath, messageGetPath) {
+	if (r.Method == http.MethodGet && amongst(tmpl, chatListPath, chatSearchPath, chatDetailPath, messageListPath, messageGetPath)) ||
+		(r.Method == http.MethodPost && tmpl == chatSearchV2Path) {
 		read, err := restrictedChatRead(r, p, route, consumer)
 		if err != nil {
 			return plan, err
@@ -489,7 +503,7 @@ func classifyChatAccess(r *http.Request, p string, route *routeRule, consumer co
 
 func restrictedChatRead(r *http.Request, p string, route *routeRule, consumer consumerView) (chatRead, *apiError) {
 	var read chatRead
-	if r.Method != http.MethodGet || route == nil {
+	if route == nil || (r.Method != http.MethodGet && !(r.Method == http.MethodPost && route.template == chatSearchV2Path)) {
 		return read, errChatScope
 	}
 	read.path, read.template = strings.TrimSuffix(p, "/"), route.template
@@ -499,6 +513,8 @@ func restrictedChatRead(r *http.Request, p string, route *routeRule, consumer co
 		keys = []string{"page_size", "page_token", "sort_type", "types", "user_id_type"}
 	case chatSearchPath:
 		keys = []string{"page_size", "page_token", "query", "user_id_type"}
+	case chatSearchV2Path:
+		keys = []string{"page_size", "page_token", "user_id_type"}
 	case chatDetailPath:
 		keys = []string{"user_id_type"}
 		read.chatID = strings.TrimPrefix(read.path, chatListPath+"/")
@@ -540,6 +556,22 @@ func restrictedChatRead(r *http.Request, p string, route *routeRule, consumer co
 		if read.pageSize == 0 || len(query.Get("query")) > 512 {
 			return read, errInvalid
 		}
+	case chatSearchV2Path:
+		read.pageSize = boundedPageSize(query, 20, 100)
+		if read.pageSize == 0 {
+			return read, errInvalid
+		}
+		if r.Body == nil || r.Body == http.NoBody {
+			break
+		}
+		body, failure := bufferJSONBody(r)
+		if failure != nil {
+			return read, failure
+		}
+		if _, err := decodeEventEnvelope(body); err != nil {
+			return read, errInvalid
+		}
+		read.body = body
 	case messageListPath:
 		containerType := query.Get("container_id_type")
 		if boundedPageSize(query, 20, 50) == 0 || len(query.Get("page_token")) > 4096 {
@@ -612,12 +644,23 @@ func mapUpstreamChatError(template string, result chatReadResult) *apiError {
 	return errChatScope
 }
 
-func (s *Server) fetchChatRead(ctx context.Context, path string, query url.Values, token string, result *chatReadResult) *apiError {
+func (s *Server) fetchChatRead(ctx context.Context, read chatRead, token string, result *chatReadResult) *apiError {
 	target := *s.config.FeishuURL
-	target.Path, target.RawPath, target.RawQuery = path, "", query.Encode()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	target.Path, target.RawPath, target.RawQuery = read.path, "", read.query.Encode()
+	method := http.MethodGet
+	var bodyReader io.Reader
+	if read.path == chatSearchV2Path {
+		method = http.MethodPost
+		if read.body != nil {
+			bodyReader = bytes.NewReader(read.body)
+		}
+	}
+	request, err := http.NewRequestWithContext(ctx, method, target.String(), bodyReader)
 	if err != nil {
 		return errUnavailable
+	}
+	if read.body != nil {
+		request.Header.Set("Content-Type", "application/json")
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Accept-Encoding", "identity")
@@ -659,7 +702,7 @@ func isGroupChatMode(mode string) bool {
 func (s *Server) lookupChatMode(ctx context.Context, app appRow, chatID, token string) (string, *apiError) {
 	return loadChatFact(ctx, s.chats.modes, app.resourceKey(chatID), func() (string, *apiError) {
 		var group chatReadResult
-		if err := s.fetchChatRead(ctx, chatListPath+"/"+chatID, nil, token, &group); err != nil {
+		if err := s.fetchChatRead(ctx, chatRead{path: chatListPath + "/" + chatID}, token, &group); err != nil {
 			if group.upstreamRejected() {
 				return "", errChatScope
 			}
@@ -697,7 +740,7 @@ func (s *Server) verifyAllowedConversation(ctx context.Context, app appRow, cons
 func (s *Server) lookupMessageChatID(ctx context.Context, app appRow, messageID, token string) (string, *apiError) {
 	return loadChatFact(ctx, s.chats.messages, app.resourceKey(messageID), func() (string, *apiError) {
 		var msg chatReadResult
-		if err := s.fetchChatRead(ctx, messageListPath+"/"+messageID, nil, token, &msg); err != nil {
+		if err := s.fetchChatRead(ctx, chatRead{path: messageListPath + "/" + messageID}, token, &msg); err != nil {
 			return "", mapUpstreamChatError(messageGetPath, msg)
 		}
 		items, _ := objectField(msg.body, "data")["items"].([]any)
@@ -730,7 +773,7 @@ func (s *Server) lookupThreadChatID(ctx context.Context, app appRow, threadID, t
 			"container_id":      {threadID},
 			"page_size":         {"1"},
 		}
-		if err := s.fetchChatRead(ctx, messageListPath, q, token, &res); err != nil {
+		if err := s.fetchChatRead(ctx, chatRead{path: messageListPath, query: q}, token, &res); err != nil {
 			return "", mapUpstreamChatError(messageListPath, res)
 		}
 		items, ok := objectField(res.body, "data")["items"].([]any)
@@ -826,11 +869,11 @@ func (s *Server) executeChatRead(ctx context.Context, app appRow, read chatRead,
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	var result chatReadResult
-	if amongst(read.template, chatListPath, chatSearchPath) {
+	if amongst(read.template, chatListPath, chatSearchPath, chatSearchV2Path) {
 		err := s.listAllowedChats(ctx, app, read, consumer, token, &result)
 		return result, err
 	}
-	if err := s.fetchChatRead(ctx, read.path, read.query, token, &result); err != nil {
+	if err := s.fetchChatRead(ctx, read, token, &result); err != nil {
 		return result, mapUpstreamChatError(read.template, result)
 	}
 	result.chatID = read.chatID
@@ -923,11 +966,11 @@ func (s *Server) listAllowedChats(ctx context.Context, app appRow, read chatRead
 	}
 	items := make([]map[string]any, 0, min(read.pageSize, len(consumer.AllowedChats)))
 	var next string
-	if offset < len(consumer.AllowedChats) {
-		matched := 0
-		err := s.walkChatPages(ctx, read.template, read.query, token, result, func(item map[string]any) bool {
-			id := stringField(item, "chat_id")
-			if mode := stringField(item, "chat_mode"); mode != "" {
+	matched := 0
+	withTotal := read.template == chatSearchV2Path
+	if len(consumer.AllowedChats) > 0 && (withTotal || offset < len(consumer.AllowedChats)) {
+		err := s.walkChatPages(ctx, read, token, result, func(item map[string]any, id, mode string) bool {
+			if mode != "" {
 				s.chats.modes.Put(app.resourceKey(id), mode)
 			} else if read.template == chatListPath {
 				s.chats.modes.Put(app.resourceKey(id), "group")
@@ -936,15 +979,16 @@ func (s *Server) listAllowedChats(ctx context.Context, app appRow, read chatRead
 				return true
 			}
 			// The cursor counts only authorized groups and carries no upstream state.
-			if matched < offset {
-				matched++
-				return true
+			if matched >= offset {
+				if len(items) < read.pageSize {
+					items = append(items, item)
+				} else if next == "" {
+					next = strconv.Itoa(matched)
+					if !withTotal {
+						return false
+					}
+				}
 			}
-			if len(items) == read.pageSize {
-				next = strconv.Itoa(matched)
-				return false
-			}
-			items = append(items, item)
 			matched++
 			return matched < len(consumer.AllowedChats)
 		})
@@ -953,6 +997,9 @@ func (s *Server) listAllowedChats(ctx context.Context, app appRow, read chatRead
 		}
 	}
 	data := map[string]any{"items": items, "has_more": next != ""}
+	if withTotal {
+		data["total"] = matched
+	}
 	if next != "" {
 		data["page_token"] = next
 	}
@@ -961,14 +1008,21 @@ func (s *Server) listAllowedChats(ctx context.Context, app appRow, read chatRead
 }
 
 func (s *Server) walkJoinedChats(ctx context.Context, query url.Values, token string,
-	result *chatReadResult, visit func(map[string]any) bool) *apiError {
-	return s.walkChatPages(ctx, chatListPath, query, token, result, visit)
+	result *chatReadResult, visit func(item map[string]any, id, mode string) bool) *apiError {
+	return s.walkChatPages(ctx, chatRead{path: chatListPath, query: query}, token, result, visit)
 }
 
-func (s *Server) walkChatPages(ctx context.Context, targetPath string, query url.Values, token string,
-	result *chatReadResult, visit func(map[string]any) bool) *apiError {
-	query.Set("page_size", "100")
-	if targetPath == chatListPath {
+func (s *Server) walkChatPages(ctx context.Context, read chatRead, token string,
+	result *chatReadResult, visit func(item map[string]any, id, mode string) bool) *apiError {
+	query := read.query
+	if read.path == chatSearchV2Path {
+		// Use the upstream default page size. The consumer's page size applies
+		// after filtering and may differ from the v2 service's limits.
+		query.Del("page_size")
+	} else {
+		query.Set("page_size", "100")
+	}
+	if read.path == chatListPath {
 		query.Set("types", "group")
 	}
 	seenTokens := map[string]bool{}
@@ -984,7 +1038,7 @@ func (s *Server) walkChatPages(ctx context.Context, targetPath string, query url
 		} else {
 			query.Set("page_token", pageToken)
 		}
-		if err := s.fetchChatRead(ctx, targetPath, query, token, result); err != nil {
+		if err := s.fetchChatRead(ctx, read, token, result); err != nil {
 			return err
 		}
 		data := objectField(result.body, "data")
@@ -995,12 +1049,22 @@ func (s *Server) walkChatPages(ctx context.Context, targetPath string, query url
 		}
 		for _, value := range page {
 			item, _ := value.(map[string]any)
-			id := stringField(item, "chat_id")
-			if !chatIDPattern.MatchString(id) || seenChats[id] || stringField(item, "chat_mode") == "p2p" {
+			metadata := item
+			if read.path == chatSearchV2Path {
+				metadata = objectField(item, "meta_data")
+				// The search index's ID can be an internal ID. If it is an
+				// open chat ID, it must agree with the returned chat metadata.
+				if id := stringField(item, "id"); chatIDPattern.MatchString(id) && id != stringField(metadata, "chat_id") {
+					continue
+				}
+			}
+			id := stringField(metadata, "chat_id")
+			mode := stringField(metadata, "chat_mode")
+			if !chatIDPattern.MatchString(id) || seenChats[id] || mode == "p2p" {
 				continue
 			}
 			seenChats[id] = true
-			if !visit(item) {
+			if !visit(item, id, mode) {
 				return nil
 			}
 		}

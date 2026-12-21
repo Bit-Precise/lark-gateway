@@ -281,6 +281,101 @@ func TestStaticChatAccess(t *testing.T) {
 	call(t, g, "GET", chatListPath+"/oc_alpha", token, "", 200)
 }
 
+func TestChatSearchV2ScopesAndAllowlist(t *testing.T) {
+	const path = "/open-apis/im/v2/chats/search"
+	const search = `{"query":"Runtime","filter":{"chat_modes":["group","topic"]}}`
+	result := func(id, chatID, mode string) map[string]any {
+		return map[string]any{"id": id, "display_info": "Runtime " + chatID,
+			"meta_data": map[string]string{"chat_id": chatID, "chat_mode": mode}}
+	}
+	var searchCalls atomic.Int32
+	g := startTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case testTenantPath:
+			writeJSON(w, 200, map[string]any{"code": 0, "tenant_access_token": "mock-token", "expire": 7200})
+		case path:
+			searchCalls.Add(1)
+			body, err := io.ReadAll(r.Body)
+			if err != nil || string(body) != search || r.Method != http.MethodPost || r.URL.Query().Get("user_id_type") != "open_id" ||
+				r.Header.Get("Authorization") != "Bearer mock-token" || r.Header.Get("Content-Type") != "application/json" {
+				t.Errorf("unexpected v2 search request: %s %s, body %q, error %v", r.Method, r.URL, body, err)
+			}
+			data := map[string]any{"total": 87, "notice": "upstream notice", "has_more": false}
+			switch r.URL.Query().Get("page_token") {
+			case "":
+				data["items"] = []map[string]any{
+					result("internal-1", "oc_denied", "group"),
+					result("oc_denied", "oc_alpha", "group"),
+					result("internal-2", "oc_alpha", "group"),
+					result("oc_alpha", "", "group"),
+				}
+				data["has_more"], data["page_token"] = true, "feishu-cursor"
+			case "feishu-cursor":
+				data["items"] = []map[string]any{
+					result("internal-2", "oc_alpha", "group"),
+					result("internal-3", "oc_omega", "topic"),
+				}
+			default:
+				t.Errorf("unexpected upstream cursor: %s", r.URL.RawQuery)
+			}
+			writeJSON(w, 200, map[string]any{"code": 0, "data": data})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	register(t, g, "enabled")
+	add := func(name string, ids, scopes []string) string {
+		t.Helper()
+		_, secret := addConsumer(t, g, jsonText(map[string]any{"consumer_name": name, "event_types": []string{},
+			"scopes": scopes, "allowed_chat_ids": ids}), 201)
+		credentials := jsonText(map[string]string{"app_id": testApp, "app_secret": secret})
+		return call(t, g, "POST", testTenantPath, "", credentials, 200)["tenant_access_token"].(string)
+	}
+	scope := []string{"im:chat:read", "contact:user.employee_id:readonly"}
+	restricted := add("restricted", []string{"oc_alpha", "oc_omega", "oc_absent"}, scope)
+	legacy := add("legacy", nil, scope)
+	noScope := add("missing search scope", []string{"oc_alpha"}, []string{"contact:user.employee_id:readonly"})
+	empty := add("empty allowlist", []string{}, scope)
+	target := path + "?user_id_type=open_id&page_size=1"
+	call(t, g, "POST", target, noScope, search, 403)
+	call(t, g, "GET", target, restricted, "", 403)
+	call(t, g, "POST", target+"&page_token=feishu-cursor", restricted, search, 400)
+	if searchCalls.Load() != 0 {
+		t.Fatal("denied searches reached Feishu")
+	}
+	checkPage := func(token, pageToken, expectedID string, total int, hasMore bool) {
+		t.Helper()
+		url := target
+		if pageToken != "" {
+			url += "&page_token=" + pageToken
+		}
+		data := call(t, g, "POST", url, token, search, 200)["data"].(map[string]any)
+		items := data["items"].([]any)
+		if data["total"] != float64(total) || data["has_more"] != hasMore || data["notice"] != nil ||
+			(hasMore && data["page_token"] != "1") || (!hasMore && data["page_token"] != nil) {
+			t.Fatalf("unexpected v2 metadata: %v", data)
+		}
+		if expectedID == "" {
+			if len(items) != 0 {
+				t.Fatalf("expected no search results, got %v", items)
+			}
+		} else if len(items) != 1 || items[0].(map[string]any)["id"] != expectedID {
+			t.Fatalf("expected only %s, got %v", expectedID, items)
+		}
+	}
+	checkPage(restricted, "", "internal-2", 2, true)
+	checkPage(restricted, "1", "internal-3", 2, false)
+	beforeEmpty := searchCalls.Load()
+	checkPage(empty, "", "", 0, false)
+	if searchCalls.Load() != beforeEmpty {
+		t.Fatal("empty allowlist queried Feishu")
+	}
+	data := call(t, g, "POST", target, legacy, search, 200)["data"].(map[string]any)
+	if data["total"] != float64(87) || data["page_token"] != "feishu-cursor" || len(data["items"].([]any)) != 4 {
+		t.Fatalf("expected the original v2 response for unrestricted consumers, got %v", data)
+	}
+}
+
 func TestStaticChatEventsAndAudit(t *testing.T) {
 	peer := make(chan *websocket.Conn, 1)
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
