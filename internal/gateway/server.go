@@ -257,7 +257,7 @@ func decode(w http.ResponseWriter, r *http.Request, out any) error {
 	for _, field := range reflect.VisibleFields(reflect.TypeOf(out).Elem()) {
 		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
 		if name != "" && name != "-" && field.IsExported() {
-			if bytes.Equal(object[name], []byte("null")) {
+			if bytes.Equal(object[name], []byte("null")) && field.Tag.Get("nullable") != "true" {
 				return errInvalid
 			}
 			delete(object, name)

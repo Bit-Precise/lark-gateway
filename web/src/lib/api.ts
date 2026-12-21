@@ -10,6 +10,7 @@ export type Profile = Omit<User, "is_global_admin">
 export type Member = Schemas["ConsumerMember"]
 export type App = Schemas["App"]
 export type Consumer = Schemas["Consumer"]
+export type AppChat = Schemas["AppChat"]
 export type ConsumerOption = Schemas["ConsumerOption"]
 export type Socket = Schemas["ConsumerWebSocketStatus"]
 export type EventAuditSummary = Schemas["EventAuditSummary"]

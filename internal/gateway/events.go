@@ -120,6 +120,18 @@ func subscribed(c consumerView, event string) bool {
 	return event != "" && slices.Contains(c.EventTypes, event)
 }
 
+func eventChatID(kind string, event map[string]any) string {
+	if kind != messageReceiveEvent {
+		return ""
+	}
+	message := objectField(event, "message")
+	id := stringField(message, "chat_id")
+	if stringField(message, "chat_type") != "group" || !chatIDPattern.MatchString(id) {
+		return ""
+	}
+	return id
+}
+
 func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 	if !amongst(f.get("type"), "event", "card") || f.get("biz_rt") != "" || f.service != c.service {
 		return
@@ -157,7 +169,8 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 		eventID = stringField(envelope, "uuid")
 	}
 	rule := eventScopeRules[kind]
-	audit := auditEvent{c.owner.a, newID(), kind, eventID, f.get("message_id"), f.get("trace_id")}
+	audit := auditEvent{app: c.owner.a, id: newID(), eventType: kind, eventID: eventID,
+		messageID: f.get("message_id"), traceID: f.get("trace_id"), chatID: eventChatID(kind, event)}
 	d := &delivery{event: audit, frame: f, deadline: group.first.Add(ackWindow - 70*time.Millisecond), delivered: make(chan struct{})}
 	if !time.Now().Before(d.deadline) {
 		return
@@ -193,6 +206,10 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 	var recipients []*downstream
 	for _, consumer := range consumers {
 		if !subscribed(consumer, kind) {
+			continue
+		}
+		if !consumer.allowsChat(audit.chatID) {
+			u.s.queueEvent(audit, consumer.ID, auditDownTX, "skipped", chatScopeDenied, "", 0)
 			continue
 		}
 		if rule.Excluded == "" && consumer.AllowResponse {

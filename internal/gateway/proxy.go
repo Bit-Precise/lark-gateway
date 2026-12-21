@@ -48,7 +48,8 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	var consumerID string
 	var expiry int64
 	var version int
-	err := s.db.QueryRowContext(ctx, "SELECT consumer_id,version,expires FROM tenant_tokens WHERE hash=$1", digest(token)).Scan(&consumerID, &version, &expiry)
+	tokenHash := digest(token)
+	err := s.db.QueryRowContext(ctx, "SELECT consumer_id,version,expires FROM tenant_tokens WHERE hash=$1", tokenHash).Scan(&consumerID, &version, &expiry)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, r, errUnauthenticated)
 		return
@@ -110,12 +111,44 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		status, result, reason = err.status, outcome, reasonCode
 		writeError(w, r, err)
 	}
+	checkPolicy := func() bool {
+		var current bool
+		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM tenant_tokens t JOIN consumers c ON c.id=t.consumer_id JOIN apps a ON a.id=c.app_uuid
+ WHERE t.hash=$1 AND t.expires>$2 AND t.version=c.version AND c.status='enabled' AND a.status='enabled'
+   AND a.credential_version=$3 AND c.scopes=$4 AND c.allowed_chat_ids=$5)`,
+			tokenHash, time.Now().Unix(), app.Version, jsonText(consumer.Scopes), jsonText(consumer.AllowedChats)).Scan(&current)
+		if err != nil {
+			respondError(errUnavailable, "failed", "gateway_error")
+			return false
+		}
+		if !current {
+			respondError(errForbidden, "rejected", "policy_changed")
+		}
+		return current
+	}
 	p, err := canonicalPath(r)
 	if err != nil || p == "" {
 		respondError(errInvalid, "rejected", "ambiguous_path")
 		return
 	}
 	route := openAPIRule(r.Method, p)
+	if route != nil {
+		record["path_template"] = route.template
+	}
+	var read chatRead
+	if consumer.AllowedChats != nil {
+		noCache(w)
+		var denied *apiError
+		read, denied = restrictedChatRead(r, p, route, consumer)
+		if denied != nil {
+			respondError(denied, "rejected", denied.code)
+			return
+		}
+		if read.chatID != "" {
+			record["chat_id"] = read.chatID
+		}
+	}
 	// Credential endpoints belong to the gateway, even when the Feishu
 	// catalog has no entry for a particular method or version.
 	if strings.HasPrefix(p, "/open-apis/auth/") ||
@@ -125,7 +158,6 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if route != nil {
-		record["path_template"] = route.template
 		if route.excluded != "" {
 			respondError(errForbidden, "rejected", "route_denied")
 			return
@@ -152,15 +184,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// Recheck the binding and policy after a potentially slow upstream token fetch.
-	var stillValid bool
-	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tenant_tokens t JOIN consumers c ON c.id=t.consumer_id JOIN apps a ON a.id=c.app_uuid WHERE t.hash=$1 AND t.expires>$2 AND t.version=c.version AND c.status='enabled' AND a.status='enabled' AND a.credential_version=$3 AND c.scopes=$4)`,
-		digest(token), time.Now().Unix(), app.Version, jsonText(consumer.Scopes)).Scan(&stillValid)
-	if err != nil {
-		respondError(errUnavailable, "failed", "gateway_error")
-		return
-	}
-	if !stillValid {
-		respondError(errForbidden, "rejected", "policy_changed")
+	if !checkPolicy() {
 		return
 	}
 	if _, err := s.db.ExecContext(ctx, "INSERT INTO request_audit(id,ts,app_uuid,consumer_id,data) VALUES($1,$2,$3,$4,$5)", id, started.UnixNano(), app.ID, consumer.ID, jsonText(record)); err != nil {
@@ -168,6 +192,43 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	inserted = true
+	if consumer.AllowedChats != nil {
+		verified, denied := s.executeChatRead(ctx, read, consumer, upstreamToken)
+		upstreamStatus = verified.upstreamStatus
+		if verified.requestID != "" {
+			record["request_id"] = verified.requestID
+		}
+		if denied != nil {
+			if denied == errUnavailable {
+				respondError(denied, "failed", "upstream_chat_read")
+			} else {
+				respondError(denied, "rejected", denied.code)
+			}
+			return
+		}
+		body, err := json.Marshal(verified.body)
+		if err != nil {
+			respondError(errUnavailable, "failed", "upstream_chat_read")
+			return
+		}
+		s.policyMu.Lock()
+		if !checkPolicy() {
+			s.policyMu.Unlock()
+			return
+		}
+		if verified.chatID != "" {
+			record["chat_id"] = verified.chatID
+		}
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		status, result = http.StatusOK, "completed"
+		w.WriteHeader(status)
+		s.policyMu.Unlock()
+		if _, err := w.Write(body); err != nil {
+			result, reason = "failed", "stream_interrupted"
+		}
+		return
+	}
 	target := *s.config.FeishuURL
 	target.Path = r.URL.Path
 	target.RawPath = r.URL.RawPath
@@ -207,6 +268,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 			respondError(errUnavailable, "failed", "upstream_application_details")
 			return
 		}
+	}
+	if !checkPolicy() {
+		return
 	}
 	stripHopHeaders(response.Header)
 	for k, values := range response.Header {

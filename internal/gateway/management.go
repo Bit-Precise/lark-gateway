@@ -22,6 +22,7 @@ func (s *Server) management() {
 	s.route("POST "+admin+"/apps", true, s.createApp)
 	s.route("PATCH "+admin+"/apps/{appId}", true, s.updateApp)
 	s.route("DELETE "+admin+"/apps/{appId}", true, s.deleteApp)
+	s.route("GET "+admin+"/apps/{appId}/chats", true, s.listAppChats)
 	s.route("POST "+admin+"/apps/{appId}/consumers", true, s.createConsumer)
 	for _, base := range []string{api, admin} {
 		restricted := base == admin

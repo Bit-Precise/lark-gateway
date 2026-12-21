@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: lark-gateway
-  version: 0.5.25-draft
+  version: 0.5.26-draft
   description: |
     每个飞书自建应用由网关维持一条上游 WebSocket。下游共享真实 App ID，
     每个消费者使用自己的网关 App Secret。botmux 3.81.0 将 App ID、消费者 Secret
@@ -17,10 +17,11 @@ info:
     消费者成员分为 maintainer 和 developer。maintainer 和全局 admin 可管理成员。
     所有消费者使用同一套 SDK 握手及 pbbp2 二进制协议。event_types 决定订阅哪些事件，
     allow_websocket_response 决定消费者能否为实际收到的事件向飞书回 ACK 或同步回调结果。
-    飞书业务 OpenAPI 根据 HTTP 方法和路径查权限，通过后原样流式转发。
+    飞书业务 OpenAPI 根据 HTTP 方法和路径查权限。未启用群白名单时，业务请求原样流式转发。
     例如 POST /open-apis/im/v1/messages 对应 im:message:send_as_bot 等发消息权限。
     权限表使用飞书公开文档和官方 CLI 定义，覆盖支持 tenant_access_token 且具备权限定义的业务路由。
-    缺少明确权限规则的业务请求在消费者凭据认证后透传，由飞书执行原生权限校验。
+    未启用群白名单时，缺少明确权限规则的业务请求在消费者凭据认证后透传，由飞书执行原生权限校验。
+    启用群白名单时，只允许访问名单内的群聊及其消息，并按白名单过滤群列表和消息事件。
     业务参数和响应见飞书官方接口目录。
 externalDocs:
   description: 飞书开放平台接口目录
@@ -111,6 +112,7 @@ x-routing:
   description: |
     业务事件按 event_types 分发给在线且获授权的消费者。SDK 心跳和 WebSocket 控制帧
     由各连接本地处理。
+    启用群白名单时，消费者可接收名单内的 im.message.receive_v1 群聊事件，WebSocket 回包须关闭。
     飞书 Go SDK 将业务回包称为「上行响应消息」（Response），放在 Frame.Payload 中。
     同一应用的未删除消费者中，至多一个可配置 allow_websocket_response=true，停用或离线仍计入该限制。
     创建和更新消费者时，网关原子校验此约束，冲突返回 HTTP 409。
@@ -146,6 +148,13 @@ x-authorization:
     可返回的相应字段权限。字段权限取自该接口的飞书文档和 CLI 字段注解。
     通过鉴权后，消费者使用真实应用在该路由上的数据范围。
     飞书继续用真实应用身份执行自己的原生权限。
+
+    启用 allowed_chat_ids 时，允许的业务读取路由为 GET /open-apis/im/v1/chats、
+    GET /open-apis/im/v1/chats/{chat_id}、GET /open-apis/im/v1/messages（chat 类型容器）及
+    GET /open-apis/im/v1/messages/{message_id}。这些路由继续检查 scopes 和字段权限。
+    读消息时，网关以应用的群详情权限复核目标为群聊或话题群。
+    群列表先过滤后分页，群列表和消息历史使用网关返回的 page_token。
+    白名单以外的群及未支持的业务路由返回 HTTP 403，错误码为 chat_scope_denied。
 
     WebSocket 使用飞书官方文档和 CLI 事件目录中的 event_type 和订阅身份，
     根据订阅 scope 以及消费者的 event_types 和 scopes 授权。
@@ -191,6 +200,9 @@ x-upstream-proxy:
     JSON、multipart、文件和错误正文统一按流传输。网关保留飞书幂等参数，返回原始
     飞书业务码和重定向响应。OpenAPI 审计只记录 HTTP 元数据，业务结果由调用方从正文判断。
 
+    群白名单消费者的受支持读取请求由网关校验返回内容后再返回 JSON。飞书读取失败时，
+    网关返回 503。按消息 ID 无法证明群归属时返回 403。
+
     网关优先处理自身的凭据端点。其他签发或交换上游凭据的路由、以及变更上游应用
     凭据和授权的管理路由由网关保留。应用详情响应会移除上游凭据字段。
     消费者的事件流包含按权限过滤字段后的 WebSocket 事件。
@@ -216,6 +228,7 @@ x-audit:
     事件审计按应用和飞书 event_id 聚合。详情按 delivery_id 展示每次投递的时间线。
     网关接收时按投递保存分片组装后的原始事件 JSON。原文与审计记录同时到期。
     全局管理员可在事件详情查看已保存的原文。普通用户只能查看曾完整投递给所属消费者、且按当前策略允许的原文。
+    消费者启用群白名单时，其成员的事件及请求审计只显示 chat_id 在当前名单中的记录。
     管理员查询事件详情时，同一 event_id 匹配多个应用则返回 HTTP 409。
     请求日志从消费者凭据认证通过后开始记录，覆盖路由或权限拒绝、已转发的请求及上游故障。
     记录客户端 IP、User-Agent、匹配的路由、处理状态、原因码、上下游 HTTP 状态及耗时。
@@ -1514,6 +1527,61 @@ paths:
         '503':
           $ref: '#/components/responses/GatewayUnavailable'
 
+  /lark-gateway/api/v1/admin/apps/{appId}/chats:
+    get:
+      tags: [Admin]
+      operationId: adminListAppChats
+      summary: 全局管理员查询应用机器人已加入的群聊
+      description: 按群名做不区分大小写的子串搜索，返回群 ID、群名和可用的头像 URL。
+      security:
+        - userOidc: [openid]
+      x-rbac: globalAdmin
+      parameters:
+        - $ref: '#/components/parameters/AppId'
+        - name: page_size
+          in: query
+          schema:
+            $ref: '#/components/schemas/PageSize'
+            default: 20
+        - name: query
+          in: query
+          schema:
+            type: string
+            maxLength: 128
+          description: 群名关键词。
+        - name: page_token
+          in: query
+          schema:
+            type: string
+          description: 同一应用和搜索关键词下，上页响应的 next_page_token。
+      responses:
+        '200':
+          description: 当前页群聊
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [items, next_page_token]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AppChat'
+                  next_page_token:
+                    type: string
+                    description: 下一页游标，末页返回空字符串。
+        '400':
+          $ref: '#/components/responses/GatewayBadRequest'
+        '401':
+          $ref: '#/components/responses/GatewayUnauthenticated'
+        '403':
+          $ref: '#/components/responses/GatewayForbidden'
+        '404':
+          $ref: '#/components/responses/GatewayNotFound'
+        '503':
+          $ref: '#/components/responses/GatewayUnavailable'
+
   /lark-gateway/api/v1/admin/apps/{appId}/consumers:
     parameters:
       - $ref: '#/components/parameters/AppId'
@@ -1593,7 +1661,8 @@ paths:
                   status: enabled
                   event_types: [im.message.receive_v1]
                   allow_websocket_response: false
-                  scopes: ['im:message.group_at_msg:readonly']
+                  allowed_chat_ids: [oc_a0553eda9014c201e6969b478895c230]
+                  scopes: ['im:chat:read', 'im:message.group_at_msg:readonly']
       responses:
         '201':
           description: 创建成功，返回生成的 consumer_id。Secret 只在本次响应返回。
@@ -1613,6 +1682,7 @@ paths:
                   credential_version: 1
                   event_types: [im.message.receive_v1, im.message.updated_v1, im.message.recalled_v1, card.action.trigger]
                   allow_websocket_response: true
+                  allowed_chat_ids: null
                   scopes:
                     - 'im:message'
                     - 'im:message.group_at_msg:readonly'
@@ -2291,6 +2361,7 @@ components:
                 event_types: [im.message.receive_v1]
                 scopes: ['im:message.group_at_msg:readonly']
                 allow_websocket_response: false
+                allowed_chat_ids: [oc_a0553eda9014c201e6969b478895c230]
             total: 1
             page: 1
             page_size: 50
@@ -2311,6 +2382,7 @@ components:
                 event_types: [im.message.receive_v1]
                 scopes: ['im:message.group_at_msg:readonly']
                 allow_websocket_response: false
+                allowed_chat_ids: null
                 deleted_at: '2026-12-19T09:00:00Z'
     EventAuditDetails:
       description: 聚合事件的各次投递时间线
@@ -2736,6 +2808,9 @@ components:
         consumer_name:
           type: string
           description: 消费者当前的显示名称。
+        chat_id:
+          $ref: '#/components/schemas/ChatId'
+          description: 从受支持的群聊消息事件中识别的群 ID。
         transport_message_id:
           type: string
           description: pbbp2 传输头中的 message_id。
@@ -2763,7 +2838,7 @@ components:
           example: ['$.event.message.user_agent', '$.event.sender.sender_id.user_id']
         reason_code:
           type: string
-          description: 由网关生成的原因码。投递成功但省略了字段时为 fields_redacted，跳过或失败时可能为 scope_denied、consumer_offline 或 ack_timeout。
+          description: 由网关生成的原因码。投递成功但省略了字段时为 fields_redacted，跳过或失败时可能为 scope_denied、chat_scope_denied、consumer_offline 或 ack_timeout。
     RequestId:
       type: string
       description: 飞书响应头分配的请求标识。按原值保存，未收到时省略。
@@ -2796,6 +2871,9 @@ components:
           $ref: '#/components/schemas/AppId'
         consumer_id:
           $ref: '#/components/schemas/ConsumerId'
+        chat_id:
+          $ref: '#/components/schemas/ChatId'
+          description: 启用群白名单的消费者请求中，可确定的单一目标群 ID。
         client_ip:
           $ref: '#/components/schemas/ClientIp'
         user_agent:
@@ -2830,7 +2908,7 @@ components:
           description: 从网关接收请求到该次请求结束的耗时，单位为毫秒。
         reason_code:
           type: string
-          description: 由网关生成的原因码，例如 route_denied、scope_denied 或 upstream_timeout。
+          description: 由网关生成的原因码，例如 route_denied、scope_denied 或 chat_scope_denied。
     ConsumerWebSocketState:
       type: string
       enum: [connected, disconnected, disabled]
@@ -3000,6 +3078,29 @@ components:
           enum: [connecting, connected, disconnected, disabled]
           description: 网关观测的上游 WebSocket 连接状态。应用停用或软删除时为 disabled。
 
+    ChatId:
+      type: string
+      pattern: '^oc_[A-Za-z0-9_-]{1,128}$'
+    AppChat:
+      type: object
+      additionalProperties: false
+      required: [chat_id, name]
+      properties:
+        chat_id:
+          $ref: '#/components/schemas/ChatId'
+        name:
+          type: string
+        avatar_url:
+          type: string
+          format: uri
+    AllowedChatIds:
+      type: [array, 'null']
+      uniqueItems: true
+      items:
+        $ref: '#/components/schemas/ChatId'
+      description: |
+        null 表示沿用 scope 授权。数组启用群聊只读限制，空数组表示零个群。
+        启用时 allow_websocket_response 须为 false。更新时数组整组替换，省略字段保留原值。
     ConsumerPolicy:
       type: object
       required: [scopes]
@@ -3009,6 +3110,8 @@ components:
           default: false
         scopes:
           $ref: '#/components/schemas/Scopes'
+        allowed_chat_ids:
+          $ref: '#/components/schemas/AllowedChatIds'
     CreateConsumer:
       allOf:
         - $ref: '#/components/schemas/ConsumerPolicy'
@@ -3045,11 +3148,13 @@ components:
           $ref: '#/components/schemas/AllowWebSocketResponse'
         scopes:
           $ref: '#/components/schemas/Scopes'
+        allowed_chat_ids:
+          $ref: '#/components/schemas/AllowedChatIds'
     Consumer:
       allOf:
         - $ref: '#/components/schemas/ConsumerPolicy'
         - type: object
-          required: [app_id, consumer_id, consumer_name, status, credential_version, allow_websocket_response, event_types]
+          required: [app_id, consumer_id, consumer_name, status, credential_version, allow_websocket_response, allowed_chat_ids, event_types]
           properties:
             app_id:
               $ref: '#/components/schemas/AppId'
