@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -87,6 +86,9 @@ func restrictedChatRead(r *http.Request, p string, route *routeRule, consumer co
 		if query.Get("container_id_type") != "chat" {
 			return read, errChatScope
 		}
+		if len(query.Get("page_token")) > 4096 {
+			return read, errInvalid
+		}
 		read.chatID = query.Get("container_id")
 	}
 	if amongst(read.template, chatDetailPath, messageListPath) &&
@@ -153,19 +155,6 @@ func (s *Server) executeChatRead(ctx context.Context, read chatRead, consumer co
 		err := s.listAllowedChats(ctx, read, consumer, token, &result)
 		return result, err
 	}
-	var paginationBinding string
-	if read.template == messageListPath {
-		encoded := read.query.Get("page_token")
-		read.query.Del("page_token")
-		paginationBinding = chatCursorBinding(chatConsumerBinding(consumer), read)
-		if encoded != "" {
-			cursor, ok := s.openChatCursor(paginationBinding, encoded)
-			if !ok || cursor.Token == "" || cursor.Offset != 0 {
-				return result, errInvalid
-			}
-			read.query.Set("page_token", cursor.Token)
-		}
-	}
 	if err := s.fetchChatRead(ctx, read.path, read.query, token, &result); err != nil {
 		if read.template == messageGetPath && result.upstreamStatus > 0 && result.upstreamStatus < 500 {
 			return result, errChatScope
@@ -197,8 +186,8 @@ func (s *Server) executeChatRead(ctx context.Context, read chatRead, consumer co
 	if !found {
 		return result, errChatScope
 	}
-	// An administrator can enter an ID directly. Check the conversation type
-	// independently since message responses use an oc_ ID for both groups and DMs.
+	// Message responses use an oc_ ID for both groups and DMs, so verify the
+	// conversation type before returning the contents.
 	var group chatReadResult
 	if err := s.fetchChatRead(ctx, chatListPath+"/"+result.chatID, nil, token, &group); err != nil {
 		return result, err
@@ -212,7 +201,6 @@ func (s *Server) executeChatRead(ctx context.Context, read chatRead, consumer co
 			if next == "" || len(next) > 4096 {
 				return result, errUnavailable
 			}
-			data["page_token"] = s.sealChatCursor(paginationBinding, chatPageCursor{Token: next})
 		} else {
 			delete(data, "page_token")
 		}
@@ -220,66 +208,35 @@ func (s *Server) executeChatRead(ctx context.Context, read chatRead, consumer co
 	return result, nil
 }
 
-// Save the position before the next permitted item, even if it is on a later
-// upstream page. Clients only see pages and cursors for their filtered list.
-type chatPageCursor struct {
-	Token  string
-	Offset int
-}
-
-func chatConsumerBinding(consumer consumerView) string {
-	return "consumer:" + consumer.ID + ":" + jsonText(consumer.AllowedChats)
-}
-
-func chatCursorBinding(subject string, read chatRead) string {
-	return "chat-page:" + subject + ":" + read.path + ":" + read.query.Encode()
-}
-
-func (s *Server) openChatCursor(binding, encoded string) (chatPageCursor, bool) {
-	var cursor chatPageCursor
-	if len(encoded) > 8192 {
-		return cursor, false
-	}
-	sealed, err := base64.RawURLEncoding.DecodeString(encoded)
-	if err != nil {
-		return cursor, false
-	}
-	raw, err := s.db.openSecret(binding, sealed)
-	if err != nil || json.Unmarshal([]byte(raw), &cursor) != nil {
-		return cursor, false
-	}
-	return cursor, len(cursor.Token) <= 4096 && cursor.Offset >= 0 && cursor.Offset < 100
-}
-
-func (s *Server) sealChatCursor(binding string, cursor chatPageCursor) string {
-	return base64.RawURLEncoding.EncodeToString(s.db.seal(binding, jsonText(cursor)))
-}
-
 func (s *Server) listAllowedChats(ctx context.Context, read chatRead, consumer consumerView, token string, result *chatReadResult) *apiError {
-	var cursor chatPageCursor
-	encoded := read.query.Get("page_token")
-	read.query.Del("page_token")
-	binding := chatCursorBinding(chatConsumerBinding(consumer), read)
-	if encoded != "" {
-		var ok bool
-		cursor, ok = s.openChatCursor(binding, encoded)
-		if !ok {
+	var offset int
+	if pageToken := read.query.Get("page_token"); pageToken != "" {
+		var err error
+		offset, err = strconv.Atoi(pageToken)
+		if err != nil || offset < 1 || strconv.Itoa(offset) != pageToken {
 			return errInvalid
 		}
 	}
 	items := make([]map[string]any, 0, min(read.pageSize, len(consumer.AllowedChats)))
 	var next string
-	if len(consumer.AllowedChats) > 0 {
-		err := s.walkJoinedChats(ctx, read.query, cursor, token, result, func(item map[string]any, position chatPageCursor) bool {
+	if offset < len(consumer.AllowedChats) {
+		matched := 0
+		err := s.walkJoinedChats(ctx, read.query, token, result, func(item map[string]any) bool {
 			if !consumer.allowsChat(stringField(item, "chat_id")) {
 				return true
 			}
+			// The cursor counts only authorized groups and carries no upstream state.
+			if matched < offset {
+				matched++
+				return true
+			}
 			if len(items) == read.pageSize {
-				next = s.sealChatCursor(binding, position)
+				next = strconv.Itoa(matched)
 				return false
 			}
 			items = append(items, item)
-			return len(items) < len(consumer.AllowedChats)
+			matched++
+			return matched < len(consumer.AllowedChats)
 		})
 		if err != nil {
 			return err
@@ -293,21 +250,22 @@ func (s *Server) listAllowedChats(ctx context.Context, read chatRead, consumer c
 	return nil
 }
 
-func (s *Server) walkJoinedChats(ctx context.Context, query url.Values, cursor chatPageCursor, token string,
-	result *chatReadResult, visit func(map[string]any, chatPageCursor) bool) *apiError {
+func (s *Server) walkJoinedChats(ctx context.Context, query url.Values, token string,
+	result *chatReadResult, visit func(map[string]any) bool) *apiError {
 	query.Set("page_size", "100")
 	query.Set("types", "group")
 	seenTokens := map[string]bool{}
 	seenChats := map[string]bool{}
+	var pageToken string
 	for {
-		if seenTokens[cursor.Token] {
+		if seenTokens[pageToken] {
 			return errUnavailable
 		}
-		seenTokens[cursor.Token] = true
-		if cursor.Token == "" {
+		seenTokens[pageToken] = true
+		if pageToken == "" {
 			query.Del("page_token")
 		} else {
-			query.Set("page_token", cursor.Token)
+			query.Set("page_token", pageToken)
 		}
 		if err := s.fetchChatRead(ctx, chatListPath, query, token, result); err != nil {
 			return err
@@ -318,24 +276,23 @@ func (s *Server) walkJoinedChats(ctx context.Context, query url.Values, cursor c
 		if (!ok && data["items"] != nil) || !valid || len(page) > 100 {
 			return errUnavailable
 		}
-		for i := min(cursor.Offset, len(page)); i < len(page); i++ {
-			item, _ := page[i].(map[string]any)
+		for _, value := range page {
+			item, _ := value.(map[string]any)
 			id := stringField(item, "chat_id")
 			if !chatIDPattern.MatchString(id) || seenChats[id] || stringField(item, "chat_mode") == "p2p" {
 				continue
 			}
 			seenChats[id] = true
-			if !visit(item, chatPageCursor{Token: cursor.Token, Offset: i}) {
+			if !visit(item) {
 				return nil
 			}
 		}
 		if !more {
 			return nil
 		}
-		pageToken := stringField(data, "page_token")
+		pageToken = stringField(data, "page_token")
 		if pageToken == "" || len(pageToken) > 4096 {
 			return errUnavailable
 		}
-		cursor = chatPageCursor{Token: pageToken}
 	}
 }

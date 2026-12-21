@@ -31,7 +31,7 @@ func (s *Server) listAppChats(w http.ResponseWriter, r *http.Request, _ user) er
 		return err
 	}
 	search := strings.ToLower(strings.TrimSpace(query.Get("query")))
-	if !utf8.ValidString(search) || utf8.RuneCountInString(search) > 128 {
+	if !utf8.ValidString(search) || utf8.RuneCountInString(search) > 131 {
 		return errInvalid
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -51,13 +51,14 @@ func (s *Server) listAppChats(w http.ResponseWriter, r *http.Request, _ user) er
 	out := page[appChat]{Data: []appChat{}, pagination: p}
 	// Traverse all upstream pages so total counts every matching group even
 	// when the requested management page is empty.
-	readErr := s.walkJoinedChats(ctx, upstreamQuery, chatPageCursor{}, token, &chatReadResult{}, func(item map[string]any, _ chatPageCursor) bool {
+	readErr := s.walkJoinedChats(ctx, upstreamQuery, token, &chatReadResult{}, func(item map[string]any) bool {
 		name := stringField(item, "name")
-		if !strings.Contains(strings.ToLower(name), search) {
+		id := stringField(item, "chat_id")
+		if !strings.Contains(strings.ToLower(name), search) && !strings.Contains(strings.ToLower(id), search) {
 			return true
 		}
 		if out.Total/p.Size == p.Page-1 {
-			chat := appChat{ID: stringField(item, "chat_id"), Name: name, Description: stringField(item, "description")}
+			chat := appChat{ID: id, Name: name, Description: stringField(item, "description")}
 			avatar := stringField(item, "avatar")
 			if image, err := url.Parse(avatar); err == nil && image.Scheme == "https" && image.Hostname() != "" && image.User == nil {
 				chat.Avatar = avatar

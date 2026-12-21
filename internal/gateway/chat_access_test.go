@@ -45,7 +45,7 @@ func TestStaticChatAccess(t *testing.T) {
 			ok(map[string]any{"name": "Direct", "chat_mode": "p2p"})
 		case messageListPath:
 			chat := r.URL.Query().Get("container_id")
-			if r.URL.Query().Has("start_time") {
+			if r.URL.Query().Has("start_time") || r.URL.Query().Get("page_token") == "other-chat-page" {
 				chat = "oc_beta"
 			}
 			ok(map[string]any{"items": []map[string]string{{"chat_id": chat, "message_id": "om_first"}},
@@ -89,7 +89,7 @@ func TestStaticChatAccess(t *testing.T) {
 	page := call(t, g, "GET", chatListPath+"?page_size=1", token, "", 200)["data"].(map[string]any)
 	selected(page, "oc_alpha")
 	chatCursor := page["page_token"].(string)
-	if page["has_more"] != true || strings.Contains(chatCursor, "upstream-chats") {
+	if page["has_more"] != true || chatCursor != "1" {
 		t.Fatal(page)
 	}
 	next := chatListPath + "?page_size=1&page_token=" + url.QueryEscape(chatCursor)
@@ -99,7 +99,12 @@ func TestStaticChatAccess(t *testing.T) {
 		t.Fatal(page)
 	}
 	selected(call(t, g, "GET", chatListPath, other, "", 200)["data"].(map[string]any), "oc_beta")
-	call(t, g, "GET", next, other, "", 400)
+	otherPage := call(t, g, "GET", next, other, "", 200)["data"].(map[string]any)
+	if len(otherPage["items"].([]any)) != 0 || otherPage["has_more"] != false {
+		t.Fatal(otherPage)
+	}
+	call(t, g, "GET", chatListPath+"?page_token=upstream-chats", token, "", 400)
+	call(t, g, "GET", chatListPath+"?page_token=-1", token, "", 400)
 	selected(call(t, g, "GET", chatListPath, legacy, "", 200)["data"].(map[string]any), "oc_beta")
 
 	options := appAdmin + "/chats?query=RUNTIME&page_size=1"
@@ -126,6 +131,10 @@ func TestStaticChatAccess(t *testing.T) {
 	if unfiltered["total"] != float64(3) || unfiltered["page_size"] != float64(50) {
 		t.Fatal(unfiltered)
 	}
+	byID := call(t, g, "GET", appAdmin+"/chats?query=OC_OMEGA", "admin", "", 200)
+	if byID["total"] != float64(1) || byID["data"].([]any)[0].(map[string]any)["chat_id"] != "oc_omega" {
+		t.Fatal(byID)
+	}
 	call(t, g, "GET", options+"&page=0", "admin", "", 400)
 	call(t, g, "GET", options+"&page_token=obsolete", "admin", "", 400)
 	call(t, g, "GET", options, "maintainer", "", 403)
@@ -147,9 +156,11 @@ func TestStaticChatAccess(t *testing.T) {
 	call(t, g, "GET", messageListPath+"/om_other", token, "", 403)
 	history := messageListPath + "?container_id_type=chat&container_id=oc_alpha"
 	page = call(t, g, "GET", history, token, "", 200)["data"].(map[string]any)
-	messageCursor := url.QueryEscape(page["page_token"].(string))
-	call(t, g, "GET", history+"&page_token="+messageCursor, token, "", 200)
-	call(t, g, "GET", history+"&page_token=upstream-messages", token, "", 400)
+	if page["page_token"] != "upstream-messages" {
+		t.Fatal(page)
+	}
+	call(t, g, "GET", history+"&page_token=upstream-messages", token, "", 200)
+	call(t, g, "GET", history+"&page_token=other-chat-page", token, "", 403)
 	call(t, g, "GET", history+"&container_id=oc_beta", token, "", 400)
 	call(t, g, "GET", history+"&start_time=123", token, "", 403)
 	call(t, g, "GET", messageListPath+"?container_id_type=thread&container_id=omt_test", token, "", 403)
@@ -193,7 +204,11 @@ func TestStaticChatAccess(t *testing.T) {
 	if response.Code != 403 || strings.Contains(response.Body.String(), "Runtime Oncall") {
 		t.Fatalf("revoked request returned chat data: %d %s", response.Code, response.Body)
 	}
-	call(t, g, "GET", next, token, "", 400)
+	page = call(t, g, "GET", next, token, "", 200)["data"].(map[string]any)
+	if len(page["items"].([]any)) != 0 || page["has_more"] != false {
+		t.Fatal(page)
+	}
+	call(t, g, "GET", history+"&page_token=upstream-messages", token, "", 403)
 	page = call(t, g, "GET", chatListPath, token, "", 200)["data"].(map[string]any)
 	if len(page["items"].([]any)) != 0 {
 		t.Fatal(page)

@@ -553,7 +553,7 @@ export interface paths {
          * 全局管理员查询应用机器人已加入的群聊
          * @description 网关使用 `appId` 对应飞书应用的 `tenant_access_token`，逐页调用飞书
          *     [`GET /open-apis/im/v1/chats`](https://open.feishu.cn/document/server-docs/group/chat/list)，获取该机器人已加入的群。
-         *     按群名做不区分大小写的子串搜索，返回群 ID、群名、群描述和头像 URL。
+         *     按群名或 chat_id 做不区分大小写的子串搜索，返回群 ID、群名、群描述和头像 URL。
          *     先搜索再计算 total 和分页。页码超出结果范围时返回空 data 和当前 total。
          */
         get: operations["adminListAppChats"];
@@ -2610,7 +2610,7 @@ export interface operations {
                  */
                 page?: components["parameters"]["Page"];
                 page_size?: components["parameters"]["PageSize"];
-                /** @description 群名关键词。 */
+                /** @description 群名或 chat_id 关键词。 */
                 query?: string;
             };
             header?: never;

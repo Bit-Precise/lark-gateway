@@ -104,7 +104,6 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import { Textarea } from "@/components/ui/textarea"
 import {
   Trace,
   TraceCollapsible,
@@ -979,13 +978,6 @@ function ConsumerBasics({ consumer }: { consumer?: Consumer }) {
   )
 }
 
-function chatIdsFromText(value: string) {
-  return value
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-}
-
 function ChatChoices({
   api,
   appId,
@@ -1041,7 +1033,7 @@ function ChatChoices({
   return (
     <FieldSet className="gap-2">
       <FieldLegend variant="label">允许的群聊</FieldLegend>
-      <SearchInput label="按群名搜索" query={query} onChange={setQuery} />
+      <SearchInput label="按群名或群 ID 搜索" query={query} onChange={setQuery} />
       {!result && <Skeleton aria-label="正在读取群聊" className="h-9 w-full" />}
       {result?.error && (
         <div className="space-y-2">
@@ -1142,8 +1134,8 @@ function ConsumerChatAccess({
   const [restricted, setRestricted] = useState(
     consumer?.allowed_chat_ids != null
   )
-  const [chatIds, setChatIds] = useState(
-    consumer?.allowed_chat_ids?.join("\n") ?? ""
+  const [chatIds, setChatIds] = useState<string[]>(
+    consumer?.allowed_chat_ids ?? []
   )
   return (
     <FieldGroup className="gap-4">
@@ -1161,29 +1153,16 @@ function ConsumerChatAccess({
           <ChatChoices
             api={api}
             appId={appId}
-            selected={chatIdsFromText(chatIds)}
+            selected={chatIds}
             onChange={(id, checked) =>
-              setChatIds((value) => {
-                const selected = chatIdsFromText(value)
-                return (
-                  checked
-                    ? [...selected, id]
-                    : selected.filter((chat) => chat !== id)
-                ).join("\n")
-              })
+              setChatIds((selected) =>
+                checked ? [...selected, id] : selected.filter((chat) => chat !== id)
+              )
             }
           />
-          <details>
-            <summary className="cursor-pointer text-sm">手动填写群 ID</summary>
-            <Textarea
-              name="allowed_chat_ids"
-              className="mt-2 font-mono"
-              rows={4}
-              aria-label="允许的群聊 ID，每行一个"
-              value={chatIds}
-              onChange={(event) => setChatIds(event.target.value)}
-            />
-          </details>
+          {chatIds.map((id) => (
+            <input key={id} type="hidden" name="allowed_chat_ids" value={id} />
+          ))}
         </>
       )}
       <Field orientation="horizontal" hidden={restricted}>
@@ -1204,21 +1183,15 @@ function consumerPolicy(data: FormData) {
     throw new Error("消费者名称须包含非空白字符，且最多 128 个字符。")
   }
   const restricted = data.get("restrict_chats") === "on"
-  const chatIds = chatIdsFromText(String(data.get("allowed_chat_ids") ?? ""))
-  if (
-    restricted &&
-    (new Set(chatIds).size !== chatIds.length ||
-      chatIds.some((id) => !/^oc_[A-Za-z0-9_-]{1,128}$/.test(id)))
-  ) {
-    throw new Error("请逐行填写有效的群聊 ID，每个群 ID 只填写一次。")
-  }
   return {
     consumer_name: name,
     status: selectedStatus(data),
     scopes: data.getAll("scopes").map(String),
     event_types: data.getAll("events").map(String),
     allow_websocket_response: !restricted && data.get("respond") === "on",
-    allowed_chat_ids: restricted ? chatIds : null,
+    allowed_chat_ids: restricted
+      ? data.getAll("allowed_chat_ids").map(String)
+      : null,
   }
 }
 
