@@ -41,7 +41,7 @@ type Server struct {
 	browserOIDC   *browserOIDC
 	routes        *http.ServeMux
 	limits        *credentialLimits
-	chatModes     *chatModeCache
+	chats         chatCache
 	ctx           context.Context
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
@@ -85,7 +85,7 @@ func newServer(parent context.Context, c Config, client *http.Client, transport 
 	}
 	ctx, cancel := context.WithCancel(parent)
 	s := &Server{config: c, db: db, client: client, transport: transport, ctx: ctx, cancel: cancel,
-		routes: http.NewServeMux(), limits: newCredentialLimits(), chatModes: newChatModeCache()}
+		routes: http.NewServeMux(), limits: newCredentialLimits(), chats: newChatCache()}
 	s.eventAudit = make(chan eventAuditEntry, 8192)
 	s.upstream = newUpstreams(s)
 	if err := s.upstream.load(); err != nil {

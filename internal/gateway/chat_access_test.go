@@ -346,7 +346,8 @@ func TestStaticChatEventsAndAudit(t *testing.T) {
 		payload := jsonText(map[string]any{
 			"header": map[string]string{"event_type": kind, "event_id": id},
 			"event": map[string]any{"sender": map[string]string{"sender_type": "user"},
-				"message": map[string]string{"chat_id": chat, "chat_type": chatType}},
+				"message": map[string]string{"chat_id": chat, "chat_type": chatType,
+					"message_id": "om_" + id, "thread_id": "omt_" + id}},
 		})
 		msg := frame{service: 1001, method: 1, headers: []header{{"type", "event"}, {"message_id", id}}, payload: []byte(payload)}
 		if err := upstreamWS.Write(ctx, websocket.MessageBinary, msg.bytes()); err != nil {
@@ -374,6 +375,16 @@ func TestStaticChatEventsAndAudit(t *testing.T) {
 	read(otherWS, "unknown")
 	read(firstWS, "alpha")
 	read(otherWS, "beta")
+	app, err := lookupApp(ctx, g.db, testApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chatID, ok := g.chats.messages.Get(app.resourceKey("om_alpha")); !ok || chatID != "oc_alpha" {
+		t.Fatalf("message cache not primed by WebSocket: %q", chatID)
+	}
+	if chatID, ok := g.chats.threads.Get(app.resourceKey("omt_alpha")); !ok || chatID != "oc_alpha" {
+		t.Fatalf("thread cache not primed by WebSocket: %q", chatID)
+	}
 	path := api + "/apps/" + testApp + "/consumers/" + first
 	for {
 		list := call(t, g, "GET", path+"/events?event_id=alpha", "maintainer", "", 200)
@@ -434,7 +445,7 @@ func TestChatReadUnitValidationAndUpstreamMapping(t *testing.T) {
 	checkRead(chatSearchPath+"?page_size=101", errInvalid)
 	checkRead(chatSearchPath+"?types=group", errInvalid)
 
-	var detailCalls atomic.Int32
+	var detailCalls, messageCalls, threadCalls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case chatListPath:
@@ -473,6 +484,7 @@ func TestChatReadUnitValidationAndUpstreamMapping(t *testing.T) {
 			}
 			chat := r.URL.Query().Get("container_id")
 			if r.URL.Query().Get("container_id_type") == "thread" {
+				threadCalls.Add(1)
 				switch chat {
 				case "omt_alpha":
 					chat = "oc_alpha"
@@ -488,6 +500,7 @@ func TestChatReadUnitValidationAndUpstreamMapping(t *testing.T) {
 				"has_more": false,
 			}})
 		case messageListPath + "/om_1":
+			messageCalls.Add(1)
 			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{
 				"items": []map[string]string{{"chat_id": "oc_alpha", "message_id": "om_1"}},
 			}})
@@ -512,12 +525,13 @@ func TestChatReadUnitValidationAndUpstreamMapping(t *testing.T) {
 	origin, _ := url.Parse(upstream.URL)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	defer transport.CloseIdleConnections()
-	srv := &Server{config: Config{FeishuURL: origin}, transport: transport, chatModes: newChatModeCache()}
+	srv := &Server{config: Config{FeishuURL: origin}, transport: transport, chats: newChatCache()}
+	app := appRow{ID: consumer.AppUUID, Version: 1}
 
 	run := func(rawURL string, wantErr *apiError) {
 		t.Helper()
 		read := checkRead(rawURL, nil)
-		_, err := srv.executeChatRead(t.Context(), read, consumer, "token")
+		_, err := srv.executeChatRead(t.Context(), app, read, consumer, "token")
 		if err != wantErr {
 			t.Fatalf("executeChatRead(%s): got %v, want %v", rawURL, err, wantErr)
 		}
@@ -532,7 +546,7 @@ func TestChatReadUnitValidationAndUpstreamMapping(t *testing.T) {
 	run(messageListPath+"/om_deleted", errChatScope)
 
 	// Search filters out unallowed public/joined groups and paginates over allowed matches only.
-	searchPage1, searchErr := srv.executeChatRead(t.Context(), checkRead(chatSearchPath+"?query=Group&page_size=1", nil), consumer, "token")
+	searchPage1, searchErr := srv.executeChatRead(t.Context(), app, checkRead(chatSearchPath+"?query=Group&page_size=1", nil), consumer, "token")
 	if searchErr != nil {
 		t.Fatalf("chat search page 1 failed: %v", searchErr)
 	}
@@ -542,7 +556,7 @@ func TestChatReadUnitValidationAndUpstreamMapping(t *testing.T) {
 		searchData1["has_more"] != true || searchData1["page_token"] != "1" {
 		t.Fatalf("unexpected filtered search page 1: %+v", searchData1)
 	}
-	searchPage2, searchErr := srv.executeChatRead(t.Context(), checkRead(chatSearchPath+"?query=Group&page_size=1&page_token=1", nil), consumer, "token")
+	searchPage2, searchErr := srv.executeChatRead(t.Context(), app, checkRead(chatSearchPath+"?query=Group&page_size=1&page_token=1", nil), consumer, "token")
 	if searchErr != nil {
 		t.Fatalf("chat search page 2 failed: %v", searchErr)
 	}
@@ -552,20 +566,59 @@ func TestChatReadUnitValidationAndUpstreamMapping(t *testing.T) {
 		t.Fatalf("unexpected filtered search page 2: %+v", searchData2)
 	}
 
-	// Group mode verification is cached across repeated message reads for the same app and chat,
-	// and cleared when the app runtime reconciles.
+	// Repeated reads share the chat mode for an app's current credential version.
 	run(messageListPath+"?container_id_type=chat&container_id=oc_alpha", nil)
 	run(messageListPath+"?container_id_type=thread&container_id=omt_alpha", nil)
 	run(messageListPath+"?container_id_type=thread&container_id=omt_beta", errChatScope)
 	run(messageListPath+"/om_1?card_msg_content_type=user_card_content&with_sender_name=true", nil)
 	run(messageListPath+"/om_merged", nil)
+	if _, ok := srv.chats.messages.Get(app.resourceKey("om_child_1")); ok {
+		t.Fatal("a forwarded child must be resolved independently")
+	}
 	if got := detailCalls.Load(); got != 1 {
 		t.Fatalf("expected 1 upstream chat detail call with cache, got %d", got)
 	}
-	srv.chatModes.clearApp(consumer.AppUUID)
+	app.Version++
 	run(messageListPath+"/om_1", nil)
 	if got := detailCalls.Load(); got != 2 {
 		t.Fatalf("expected cache invalidation to re-verify chat mode, got %d calls", got)
+	}
+
+	// Repeated ownership checks must reuse the mappings. A warmed mapping does
+	// not authorize a different consumer or survive an app credential change.
+	checkOwnership := func(owner appRow, c consumerView, plan chatAccessPlan, wantErr *apiError) {
+		t.Helper()
+		_, err := srv.verifyChatForwardPlan(t.Context(), owner, plan, c, "token")
+		if err != wantErr {
+			t.Fatalf("verifyChatForwardPlan(%+v): got %v, want %v", plan, err, wantErr)
+		}
+	}
+	messagePlan := chatAccessPlan{messageIDs: []string{"om_1"}}
+	threadPlan := chatAccessPlan{threadIDs: []string{"omt_alpha"}}
+	msgBefore, threadBefore := messageCalls.Load(), threadCalls.Load()
+	checkOwnership(app, consumer, messagePlan, nil)
+	checkOwnership(app, consumer, messagePlan, nil)
+	checkOwnership(app, consumer, threadPlan, nil)
+	checkOwnership(app, consumer, threadPlan, nil)
+	revoked := consumer
+	revoked.AllowedChats = []string{}
+	checkOwnership(app, revoked, messagePlan, errChatScope)
+	checkOwnership(app, revoked, threadPlan, errChatScope)
+	if messageCalls.Load() != msgBefore || threadCalls.Load() != threadBefore+1 {
+		t.Fatalf("unexpected ownership reads: message=%d, thread=%d", messageCalls.Load()-msgBefore, threadCalls.Load()-threadBefore)
+	}
+	otherApp := appRow{ID: "app-uuid-2", Version: app.Version}
+	checkOwnership(otherApp, consumer, messagePlan, nil)
+	checkOwnership(otherApp, consumer, threadPlan, nil)
+	if messageCalls.Load() != msgBefore+1 || threadCalls.Load() != threadBefore+2 {
+		t.Fatal("another app reused cached ownership")
+	}
+	rotatedApp := app
+	rotatedApp.Version++
+	checkOwnership(rotatedApp, consumer, messagePlan, nil)
+	checkOwnership(rotatedApp, consumer, threadPlan, nil)
+	if messageCalls.Load() != msgBefore+2 || threadCalls.Load() != threadBefore+3 {
+		t.Fatal("rotated credentials reused cached ownership")
 	}
 
 	// Verify route classification and forward-plan validation across non-IM, P2P, and IM routes.
@@ -654,7 +707,7 @@ func TestChatReadUnitValidationAndUpstreamMapping(t *testing.T) {
 				t.Fatalf("%s %s: request body was not preserved for upstream proxy", tc.method, tc.url)
 			}
 		}
-		chatID, verifyErr := srv.verifyChatForwardPlan(t.Context(), plan, consumer, "token")
+		chatID, verifyErr := srv.verifyChatForwardPlan(t.Context(), app, plan, consumer, "token")
 		if verifyErr != tc.wantErr || chatID != tc.wantChat {
 			t.Fatalf("%s %s: verify=(%q, %v), want (%q, %v)", tc.method, tc.url, chatID, verifyErr, tc.wantChat, tc.wantErr)
 		}

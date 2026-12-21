@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
@@ -25,8 +24,6 @@ const (
 	messageListPath    = "/open-apis/im/v1/messages"
 	messageGetPath     = messageListPath + "/{message_id}"
 	chatScopeDenied    = "chat_scope_denied"
-	chatModeCacheTTL   = 5 * time.Minute
-	chatModeCacheLimit = 4096
 	maxJoinedChatPages = 200
 )
 
@@ -39,79 +36,6 @@ var (
 
 func (c consumerView) allowsChat(id string) bool {
 	return c.AllowedChats == nil || slices.Contains(c.AllowedChats, id)
-}
-
-type chatModeKey struct {
-	appUUID, chatID string
-}
-
-type chatModeEntry struct {
-	mode    string
-	expires time.Time
-}
-
-type chatModeCache struct {
-	mu      sync.Mutex
-	entries map[chatModeKey]chatModeEntry
-	swept   time.Time
-}
-
-func newChatModeCache() *chatModeCache {
-	return &chatModeCache{entries: make(map[chatModeKey]chatModeEntry)}
-}
-
-func (c *chatModeCache) get(appUUID, chatID string) (string, bool) {
-	if c == nil || appUUID == "" || chatID == "" {
-		return "", false
-	}
-	now := time.Now()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.entries[chatModeKey{appUUID, chatID}]
-	if !ok || !now.Before(entry.expires) {
-		if ok {
-			delete(c.entries, chatModeKey{appUUID, chatID})
-		}
-		return "", false
-	}
-	return entry.mode, true
-}
-
-func (c *chatModeCache) put(appUUID, chatID, mode string) {
-	if c == nil || appUUID == "" || chatID == "" || mode == "" {
-		return
-	}
-	now := time.Now()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if now.Sub(c.swept) > time.Minute || len(c.entries) >= chatModeCacheLimit {
-		for k, v := range c.entries {
-			if !now.Before(v.expires) {
-				delete(c.entries, k)
-			}
-		}
-		c.swept = now
-	}
-	if len(c.entries) >= chatModeCacheLimit {
-		for k := range c.entries {
-			delete(c.entries, k)
-			break
-		}
-	}
-	c.entries[chatModeKey{appUUID, chatID}] = chatModeEntry{mode: mode, expires: now.Add(chatModeCacheTTL)}
-}
-
-func (c *chatModeCache) clearApp(appUUID string) {
-	if c == nil || appUUID == "" {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for k := range c.entries {
-		if k.appUUID == appUUID {
-			delete(c.entries, k)
-		}
-	}
 }
 
 type chatAccessMode int
@@ -732,40 +656,28 @@ func isGroupChatMode(mode string) bool {
 	return amongst(mode, "group", "topic")
 }
 
-func (s *Server) lookupChatMode(ctx context.Context, appUUID, chatID, token string) (string, *apiError) {
-	if mode, ok := s.chatModes.get(appUUID, chatID); ok {
-		return mode, nil
-	}
-	var group chatReadResult
-	if err := s.fetchChatRead(ctx, chatListPath+"/"+chatID, nil, token, &group); err != nil {
-		if group.upstreamRejected() {
+func (s *Server) lookupChatMode(ctx context.Context, app appRow, chatID, token string) (string, *apiError) {
+	return loadChatFact(ctx, s.chats.modes, app.resourceKey(chatID), func() (string, *apiError) {
+		var group chatReadResult
+		if err := s.fetchChatRead(ctx, chatListPath+"/"+chatID, nil, token, &group); err != nil {
+			if group.upstreamRejected() {
+				return "", errChatScope
+			}
+			return "", err
+		}
+		mode := stringField(objectField(group.body, "data"), "chat_mode")
+		if mode != "p2p" && !isGroupChatMode(mode) {
 			return "", errChatScope
 		}
-		return "", err
-	}
-	mode := stringField(objectField(group.body, "data"), "chat_mode")
-	if mode != "" {
-		s.chatModes.put(appUUID, chatID, mode)
-	}
-	return mode, nil
+		return mode, nil
+	})
 }
 
-func (s *Server) verifyGroupChat(ctx context.Context, appUUID, chatID, token string) *apiError {
-	mode, err := s.lookupChatMode(ctx, appUUID, chatID, token)
-	if err != nil {
-		return err
-	}
-	if !isGroupChatMode(mode) {
-		return errChatScope
-	}
-	return nil
-}
-
-func (s *Server) verifyAllowedConversation(ctx context.Context, consumer consumerView, chatID, token string, groupOnly bool) (string, *apiError) {
+func (s *Server) verifyAllowedConversation(ctx context.Context, app appRow, consumer consumerView, chatID, token string, groupOnly bool) (string, *apiError) {
 	if groupOnly && !consumer.allowsChat(chatID) {
 		return "", errChatScope
 	}
-	mode, err := s.lookupChatMode(ctx, consumer.AppUUID, chatID, token)
+	mode, err := s.lookupChatMode(ctx, app, chatID, token)
 	if err != nil {
 		return "", err
 	}
@@ -782,59 +694,63 @@ func (s *Server) verifyAllowedConversation(ctx context.Context, consumer consume
 	return chatID, nil
 }
 
-func (s *Server) lookupMessageChatID(ctx context.Context, messageID, token string) (string, *apiError) {
-	var msg chatReadResult
-	if err := s.fetchChatRead(ctx, messageListPath+"/"+messageID, nil, token, &msg); err != nil {
-		return "", mapUpstreamChatError(messageGetPath, msg)
-	}
-	items, ok := objectField(msg.body, "data")["items"].([]any)
-	if !ok || len(items) == 0 {
-		return "", errChatScope
-	}
-	var chatID string
-	found := false
-	for _, value := range items {
-		item, _ := value.(map[string]any)
-		id := stringField(item, "chat_id")
-		if !chatIDPattern.MatchString(id) {
+func (s *Server) lookupMessageChatID(ctx context.Context, app appRow, messageID, token string) (string, *apiError) {
+	return loadChatFact(ctx, s.chats.messages, app.resourceKey(messageID), func() (string, *apiError) {
+		var msg chatReadResult
+		if err := s.fetchChatRead(ctx, messageListPath+"/"+messageID, nil, token, &msg); err != nil {
+			return "", mapUpstreamChatError(messageGetPath, msg)
+		}
+		items, _ := objectField(msg.body, "data")["items"].([]any)
+		var chatID string
+		for _, value := range items {
+			item, _ := value.(map[string]any)
+			id := stringField(item, "chat_id")
+			if !chatIDPattern.MatchString(id) {
+				return "", errChatScope
+			}
+			if stringField(item, "message_id") == messageID {
+				if chatID != "" && chatID != id {
+					return "", errChatScope
+				}
+				chatID = id
+			}
+		}
+		if chatID == "" {
 			return "", errChatScope
 		}
-		if stringField(item, "message_id") == messageID {
-			found = true
-			chatID = id
-		} else if chatID == "" && stringField(item, "upper_message_id") == "" {
+		return chatID, nil
+	})
+}
+
+func (s *Server) lookupThreadChatID(ctx context.Context, app appRow, threadID, token string) (string, *apiError) {
+	return loadChatFact(ctx, s.chats.threads, app.resourceKey(threadID), func() (string, *apiError) {
+		var res chatReadResult
+		q := url.Values{
+			"container_id_type": {"thread"},
+			"container_id":      {threadID},
+			"page_size":         {"1"},
+		}
+		if err := s.fetchChatRead(ctx, messageListPath, q, token, &res); err != nil {
+			return "", mapUpstreamChatError(messageListPath, res)
+		}
+		items, ok := objectField(res.body, "data")["items"].([]any)
+		if !ok || len(items) == 0 {
+			return "", errChatScope
+		}
+		var chatID string
+		for _, value := range items {
+			item, _ := value.(map[string]any)
+			id := stringField(item, "chat_id")
+			if !chatIDPattern.MatchString(id) || (chatID != "" && chatID != id) {
+				return "", errChatScope
+			}
 			chatID = id
 		}
-	}
-	if !found || chatID == "" {
-		return "", errChatScope
-	}
-	return chatID, nil
+		return chatID, nil
+	})
 }
 
-func (s *Server) lookupThreadChatID(ctx context.Context, threadID, token string) (string, *apiError) {
-	var res chatReadResult
-	q := url.Values{
-		"container_id_type": {"thread"},
-		"container_id":      {threadID},
-		"page_size":         {"1"},
-	}
-	if err := s.fetchChatRead(ctx, messageListPath, q, token, &res); err != nil {
-		return "", mapUpstreamChatError(messageListPath, res)
-	}
-	items, ok := objectField(res.body, "data")["items"].([]any)
-	if !ok || len(items) == 0 {
-		return "", errChatScope
-	}
-	first, _ := items[0].(map[string]any)
-	cid := stringField(first, "chat_id")
-	if !chatIDPattern.MatchString(cid) {
-		return "", errChatScope
-	}
-	return cid, nil
-}
-
-func (s *Server) verifyChatForwardPlan(ctx context.Context, plan chatAccessPlan, consumer consumerView, token string) (string, *apiError) {
+func (s *Server) verifyChatForwardPlan(ctx context.Context, app appRow, plan chatAccessPlan, consumer consumerView, token string) (string, *apiError) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	auditChatID := ""
@@ -843,12 +759,12 @@ func (s *Server) verifyChatForwardPlan(ctx context.Context, plan chatAccessPlan,
 			if !consumer.allowsChat(plan.chatID) {
 				return "", errChatScope
 			}
-			if mode, ok := s.chatModes.get(consumer.AppUUID, plan.chatID); ok && !isGroupChatMode(mode) {
+			if mode, ok := s.chats.modes.Get(app.resourceKey(plan.chatID)); ok && !isGroupChatMode(mode) {
 				return "", errChatScope
 			}
 			auditChatID = plan.chatID
 		} else {
-			cid, err := s.verifyAllowedConversation(ctx, consumer, plan.chatID, token, plan.requireGroupChat)
+			cid, err := s.verifyAllowedConversation(ctx, app, consumer, plan.chatID, token, plan.requireGroupChat)
 			if err != nil {
 				return "", err
 			}
@@ -861,11 +777,11 @@ func (s *Server) verifyChatForwardPlan(ctx context.Context, plan chatAccessPlan,
 			continue
 		}
 		seenThreads[tid] = true
-		cid, err := s.lookupThreadChatID(ctx, tid, token)
+		cid, err := s.lookupThreadChatID(ctx, app, tid, token)
 		if err != nil {
 			return "", err
 		}
-		verifiedGroup, err := s.verifyAllowedConversation(ctx, consumer, cid, token, true)
+		verifiedGroup, err := s.verifyAllowedConversation(ctx, app, consumer, cid, token, true)
 		if err != nil {
 			return "", err
 		}
@@ -880,13 +796,13 @@ func (s *Server) verifyChatForwardPlan(ctx context.Context, plan chatAccessPlan,
 			continue
 		}
 		seenMessages[mid] = true
-		cid, err := s.lookupMessageChatID(ctx, mid, token)
+		cid, err := s.lookupMessageChatID(ctx, app, mid, token)
 		if err != nil {
 			return "", err
 		}
 		verifiedGroup, cached := seenChats[cid]
 		if !cached {
-			verifiedGroup, err = s.verifyAllowedConversation(ctx, consumer, cid, token, plan.verifyMessageChat)
+			verifiedGroup, err = s.verifyAllowedConversation(ctx, app, consumer, cid, token, plan.verifyMessageChat)
 			if err != nil {
 				return "", err
 			}
@@ -906,12 +822,12 @@ func (s *Server) verifyChatForwardPlan(ctx context.Context, plan chatAccessPlan,
 	return auditChatID, nil
 }
 
-func (s *Server) executeChatRead(ctx context.Context, read chatRead, consumer consumerView, token string) (chatReadResult, *apiError) {
+func (s *Server) executeChatRead(ctx context.Context, app appRow, read chatRead, consumer consumerView, token string) (chatReadResult, *apiError) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	var result chatReadResult
 	if amongst(read.template, chatListPath, chatSearchPath) {
-		err := s.listAllowedChats(ctx, read, consumer, token, &result)
+		err := s.listAllowedChats(ctx, app, read, consumer, token, &result)
 		return result, err
 	}
 	if err := s.fetchChatRead(ctx, read.path, read.query, token, &result); err != nil {
@@ -922,7 +838,7 @@ func (s *Server) executeChatRead(ctx context.Context, read chatRead, consumer co
 	if read.template == chatDetailPath {
 		mode := stringField(data, "chat_mode")
 		if mode != "" {
-			s.chatModes.put(consumer.AppUUID, result.chatID, mode)
+			s.chats.modes.Put(app.resourceKey(result.chatID), mode)
 		}
 		if !isGroupChatMode(mode) {
 			return result, errChatScope
@@ -959,7 +875,7 @@ func (s *Server) executeChatRead(ctx context.Context, read chatRead, consumer co
 	}
 	// Empty thread message list cannot prove which group owns the thread unless verified.
 	if read.template == messageListPath && result.chatID == "" && read.query.Get("container_id_type") == "thread" {
-		cid, err := s.lookupThreadChatID(ctx, read.query.Get("container_id"), token)
+		cid, err := s.lookupThreadChatID(ctx, app, read.query.Get("container_id"), token)
 		if err != nil {
 			return result, err
 		}
@@ -968,9 +884,18 @@ func (s *Server) executeChatRead(ctx context.Context, read chatRead, consumer co
 	if result.chatID != "" {
 		// Message get can target a direct message (p2p) or an allowed group;
 		// message list (chat or thread container) requires an allowed group chat.
-		groupID, err := s.verifyAllowedConversation(ctx, consumer, result.chatID, token, read.template == messageListPath)
+		groupID, err := s.verifyAllowedConversation(ctx, app, consumer, result.chatID, token, read.template == messageListPath)
 		if err != nil {
 			return result, err
+		}
+		for _, value := range items {
+			item, _ := value.(map[string]any)
+			if stringField(item, "chat_id") == result.chatID {
+				s.chats.rememberMessage(app, item, result.chatID)
+			}
+		}
+		if read.template == messageListPath && read.query.Get("container_id_type") == "thread" && len(items) > 0 {
+			s.chats.threads.Put(app.resourceKey(read.query.Get("container_id")), result.chatID)
 		}
 		result.chatID = groupID
 	}
@@ -987,7 +912,7 @@ func (s *Server) executeChatRead(ctx context.Context, read chatRead, consumer co
 	return result, nil
 }
 
-func (s *Server) listAllowedChats(ctx context.Context, read chatRead, consumer consumerView, token string, result *chatReadResult) *apiError {
+func (s *Server) listAllowedChats(ctx context.Context, app appRow, read chatRead, consumer consumerView, token string, result *chatReadResult) *apiError {
 	var offset int
 	if pageToken := read.query.Get("page_token"); pageToken != "" {
 		var err error
@@ -1003,9 +928,9 @@ func (s *Server) listAllowedChats(ctx context.Context, read chatRead, consumer c
 		err := s.walkChatPages(ctx, read.template, read.query, token, result, func(item map[string]any) bool {
 			id := stringField(item, "chat_id")
 			if mode := stringField(item, "chat_mode"); mode != "" {
-				s.chatModes.put(consumer.AppUUID, id, mode)
+				s.chats.modes.Put(app.resourceKey(id), mode)
 			} else if read.template == chatListPath {
-				s.chatModes.put(consumer.AppUUID, id, "group")
+				s.chats.modes.Put(app.resourceKey(id), "group")
 			}
 			if !consumer.allowsChat(id) {
 				return true

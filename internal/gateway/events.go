@@ -217,6 +217,19 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 		u.mu.Unlock()
 		return
 	}
+	if kind == messageReceiveEvent {
+		message := objectField(event, "message")
+		if chatID := stringField(message, "chat_id"); chatIDPattern.MatchString(chatID) {
+			switch mode := stringField(message, "chat_type"); mode {
+			case "p2p", "group":
+				u.s.chats.rememberMessage(c.owner.a, message, chatID)
+				u.s.chats.modes.Put(c.owner.a.resourceKey(chatID), mode)
+				if threadID := stringField(message, "thread_id"); threadIDPattern.MatchString(threadID) {
+					u.s.chats.threads.Put(c.owner.a.resourceKey(threadID), chatID)
+				}
+			}
+		}
+	}
 	var registeredResponder bool
 	u.s.queueReceivedEvent(audit, payload, c.owner.botID)
 	type filteredDelivery struct {

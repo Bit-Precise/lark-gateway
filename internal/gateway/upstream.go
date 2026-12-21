@@ -106,7 +106,6 @@ func (u *upstreams) reconcile(a appRow) {
 	u.tokenMu.Lock()
 	delete(u.tokens, a.ID)
 	u.tokenMu.Unlock()
-	u.s.chatModes.clearApp(a.ID)
 	if a.Status == "deleted" {
 		return
 	}

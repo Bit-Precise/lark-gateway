@@ -55,9 +55,9 @@ func (s *Server) listAppChats(w http.ResponseWriter, r *http.Request, _ user) er
 		name := stringField(item, "name")
 		id := stringField(item, "chat_id")
 		if mode := stringField(item, "chat_mode"); mode != "" {
-			s.chatModes.put(app.ID, id, mode)
+			s.chats.modes.Put(app.resourceKey(id), mode)
 		} else {
-			s.chatModes.put(app.ID, id, "group")
+			s.chats.modes.Put(app.resourceKey(id), "group")
 		}
 		if !strings.Contains(strings.ToLower(name), search) && !strings.Contains(strings.ToLower(id), search) {
 			return true

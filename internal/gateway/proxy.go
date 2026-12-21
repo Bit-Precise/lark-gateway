@@ -191,7 +191,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if consumer.AllowedChats != nil && chatPlan.mode == chatAccessForward {
-		verifiedChat, denied := s.verifyChatForwardPlan(ctx, chatPlan, consumer, upstreamToken)
+		verifiedChat, denied := s.verifyChatForwardPlan(ctx, app, chatPlan, consumer, upstreamToken)
 		if denied != nil {
 			if denied == errUnavailable {
 				respondError(denied, "failed", "upstream_chat_read")
@@ -215,7 +215,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 	inserted = true
 	if consumer.AllowedChats != nil && chatPlan.mode == chatAccessInterceptRead {
-		verified, denied := s.executeChatRead(ctx, chatPlan.read, consumer, upstreamToken)
+		verified, denied := s.executeChatRead(ctx, app, chatPlan.read, consumer, upstreamToken)
 		upstreamStatus = verified.upstreamStatus
 		if verified.requestID != "" {
 			record["request_id"] = verified.requestID

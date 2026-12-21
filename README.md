@@ -77,6 +77,8 @@ Chart 使用单副本和 `Recreate` 策略。网关在 PostgreSQL 中保存应�
 
 启用白名单时，WebSocket 仅对 `im.message.receive_v1` 的群聊消息检查 `allowed_chat_ids`，单聊消息及其他事件类型继续按原有 `event_types` 和 `scopes` 投递，WebSocket 回包须关闭。删除名单中的群会同时收回该群的请求、实时群消息及消费者审计访问。受限消费者的审计视图显示不涉及群聊的记录，以及群归属仍在当前名单内的记录。
 
+群类型，以及 `message_id`、`thread_id` 到 `chat_id` 的归属，按飞书应用和凭据版本存入本地缓存。群类型缓存 5 分钟，消息和话题归属缓存 15 分钟。收到飞书消息或成功查询消息时可填充缓存。命中缓存可省去群归属预检的飞书请求，每次请求仍按消费者当前的群白名单校验。
+
 网关按 HTTP 方法、路径模板和消费者 scopes 授权，再携带真实应用的 tenant token 流式转发原始请求与响应。权限表优先采用飞书官方 CLI 目录声明的身份和操作 scopes，其余路由由飞书公开文档补充。`scopes` 满足任意一项即可，声明了 `requiredScopes` 的接口须同时满足该列表中的全部权限。字段权限取自飞书文档和 CLI 字段注解，由网关依据真实应用和消费者的 scopes 检查。资料未明确规定权限的业务请求在消费者凭据认证后透传，由飞书执行原生权限校验。凭据和应用授权接口由网关保留，仅支持用户身份的业务路由返回 403。[路由权限表](internal/gateway/feishu_permissions.json) · [飞书 CLI 目录](https://github.com/larksuite/cli/tree/ed1250820a5838b150a94488a8ecde50a0bdf009/internal/registry/catalog)
 
 本次同步后，`/open-apis/drive/v1/user/{subscription,remove_subscription,subscription_status}` 对应的消费者 scope 为 `docs:document.comment:read`。读取单封或批量读取邮件时，同时需要 `mail:user_mailbox.message:readonly` 以及邮件主题、地址和正文的读取权限。
