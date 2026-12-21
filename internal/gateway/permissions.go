@@ -4,25 +4,94 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
 )
 
 const employeeID = "contact:user.employee_id:readonly"
-const permissionSetVersion = "feishu-docs-2026-12-19+lark-cli-ed12508"
+const permissionSetVersion = "feishu-docs-2026-12-21+lark-cli-ed12508"
 
 type routeRule struct {
-	template    string
-	groups      [][]string
-	fields      []string
-	excluded    string
-	segments    []string
-	specificity string
+	template      string
+	groups        [][]string
+	fields        []string
+	requestFields []requestFieldRule
+	excluded      string
+	segments      []string
+	specificity   string
+}
+
+type requestFieldRule struct {
+	In       string   `json:"in"`
+	Name     string   `json:"name"`
+	Scope    string   `json:"scope"`
+	Value    string   `json:"value"`
+	Values   []string `json:"values"`
+	Default  string   `json:"default"`
+	Required bool     `json:"required"`
 }
 
 func hasFieldScopes(fields, consumer []string) bool {
 	return !slices.ContainsFunc(fields, func(field string) bool { return !slices.Contains(consumer, field) })
+}
+
+func (r *routeRule) checkRequestFields(req *http.Request, scopes []string) *apiError {
+	var query url.Values
+	var body map[string]any
+	for _, rule := range r.requestFields {
+		var applies bool
+		switch rule.In {
+		case "query":
+			if query == nil {
+				var err error
+				query, err = url.ParseQuery(req.URL.RawQuery)
+				if err != nil {
+					return errInvalid
+				}
+			}
+			value := rule.Default
+			switch param := query[rule.Name]; len(param) {
+			case 0:
+				if rule.Required {
+					return errInvalid
+				}
+			case 1:
+				value = param[0]
+				if value == "" {
+					return errInvalid
+				}
+			default:
+				return errInvalid
+			}
+			// For values absent from our snapshot, keep the field check and
+			// let Feishu decide whether it supports the value.
+			applies = value == rule.Value || !slices.Contains(rule.Values, value)
+		case "json":
+			if body == nil && req.Body != nil && req.Body != http.NoBody {
+				var err *apiError
+				body, err = readJSONBodyForPolicy(req)
+				if err != nil {
+					return err
+				}
+			}
+			for key := range body {
+				if !strings.EqualFold(key, rule.Name) {
+					continue
+				}
+				if applies {
+					return errInvalid
+				}
+				applies = true
+			}
+		}
+		if applies && !slices.Contains(scopes, rule.Scope) {
+			return errForbidden
+		}
+	}
+	return nil
 }
 
 func exposesDeniedFields(fields, granted, consumer []string) bool {
@@ -64,11 +133,12 @@ var openAPIRoutes, openAPIRouteCount = buildOpenAPIRoutes()
 
 func buildOpenAPIRoutes() (map[routeBucket][]routeRule, int) {
 	var catalog []struct {
-		Method   string
-		Path     string
-		Scopes   [][]string
-		Fields   []string
-		Excluded string
+		Method        string
+		Path          string
+		Scopes        [][]string
+		Fields        []string
+		RequestFields []requestFieldRule `json:"request_fields"`
+		Excluded      string
 	}
 	if err := json.Unmarshal(feishuPermissionJSON, &catalog); err != nil {
 		panic("load Feishu OpenAPI policy: " + err.Error())
@@ -76,7 +146,15 @@ func buildOpenAPIRoutes() (map[routeBucket][]routeRule, int) {
 	buckets := make(map[routeBucket][]routeRule)
 	allowed := 0
 	for _, row := range catalog {
-		entry := routeRule{template: row.Path, groups: row.Scopes, fields: row.Fields, excluded: row.Excluded}
+		entry := routeRule{template: row.Path, groups: row.Scopes, fields: row.Fields, requestFields: row.RequestFields, excluded: row.Excluded}
+		for _, field := range entry.requestFields {
+			if field.Name == "" || field.Scope == "" ||
+				(field.In == "query" && (!slices.Contains(field.Values, field.Value) ||
+					(!field.Required && !slices.Contains(field.Values, field.Default)))) ||
+				!amongst(field.In, "query", "json") {
+				panic("invalid Feishu request field permission: " + row.Method + " " + row.Path)
+			}
+		}
 		entry.segments = strings.Split(entry.template, "/")
 		if len(entry.segments) < 4 || entry.segments[1] != "open-apis" || strings.HasPrefix(entry.segments[2], "{") {
 			panic("invalid Feishu OpenAPI route: " + entry.template)

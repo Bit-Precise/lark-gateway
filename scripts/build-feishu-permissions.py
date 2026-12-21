@@ -19,12 +19,14 @@ CLI_SOURCE = f"https://github.com/larksuite/cli/blob/{CLI_REVISION}/"
 CLI_CATALOG = "internal/registry/catalog/"
 # The CLI checks this machine-readable export against `event list --json`.
 CLI_EVENT_LIST = "cmd/event/testdata/golden/list_json.golden"
-SDK_CHAT_SEARCH = "https://github.com/larksuite/oapi-sdk-go/blob/v3.14.0/service/im/v2/resource.go#L220-L235"
 OUTPUT = Path(__file__).resolve().parents[1] / "internal/gateway/feishu_permissions.json"
 EVENT_OUTPUT = OUTPUT.with_name("feishu_events.json")
 EVENT_ID = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
 FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 FIELD_PERMISSIONS = re.compile(r"字段权限要求|开通以下权限才能获取|权限后才会返回|仅在接收事件的机器人具备")
+QUERY_FIELD_CONDITION = re.compile(r"当值为\s*`([a-z][a-z0-9_]*)`(?:时)?[，,]\s*字段权限要求")
+QUERY_ENUM = re.compile(r"<br>\s*-\s*`?([a-z][a-z0-9_]*)`?\s*[：:]")
+QUERY_DEFAULT = re.compile(r"默认值\*\*\s*[：:]\s*`([a-z][a-z0-9_]*)`")
 JSON_EXAMPLE = re.compile(r"^\x60{3}[ \t]*(?:json|jsonc|javascript|js)?[ \t]*\r?\n(.*?)^\x60{3}[ \t]*\r?$", re.M | re.S)
 JSON_EXAMPLE_TRIVIA = re.compile(r'"(?:[^"\\]|\\.)*"|//[^\r\n]*|/\*.*?\*/|,(?=\s*[}\]])', re.S)
 LINK = r"https://open\.feishu\.cn/[^\s<>]+?\.{ext}(?=[)#\s]|$)"
@@ -35,6 +37,23 @@ ROW = re.compile(r"^\s*\|?\s*([^|]+?)\s*\|\s*(.*?)\s*\|?\s*$")
 RESPONSE = re.compile(r"(?m)^## (?:响应|SDK|返回|错误码)")
 AUTH = re.compile(r"(?:tenant|app|user)_access_token")
 METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+
+# These optional top-level search filters have their own scope. Any matching
+# permission independently documented on a response field is retained.
+JSON_SEARCH_FILTER_SCOPES = {
+    ("POST", "/open-apis/corehr/v1/offboardings/search"): {
+        "reasons": "corehr:employment.offboarding_reason.search:read",
+        "employee_reasons": "corehr:employment.offboarding_reason.search:read",
+    },
+    ("POST", "/open-apis/corehr/v2/employees/search"): {
+        "phone_number": "corehr:person.phone.search:read",
+        "phone_number_list": "corehr:person.phone.search:read",
+        "national_id_number_list": "corehr:person.national_id.search:read",
+    },
+    ("POST", "/open-apis/corehr/v2/probation/search"): {
+        "final_assessment_grade": "corehr:probation.grade.search:read",
+    },
+}
 
 # The batch-send document requires a sending scope and at least one target
 # scope. The target-specific check is performed by Feishu on the original body.
@@ -355,6 +374,53 @@ def event_from_doc(url, content, cli_events):
     return rule
 
 
+def route_field_permissions(content, route, fields_text):
+    fields = set(route.get("fields", ()))
+    documented = set(scope_codes(fields_text))
+    request_fields = []
+    json_filters = JSON_SEARCH_FILTER_SCOPES.get((route["method"], route["path"]), {})
+    heading = ""
+    for line in content.splitlines():
+        if line.startswith("#"):
+            heading = line.strip()
+        if "字段权限要求" not in line or line.lstrip("| ").startswith("字段权限要求"):
+            continue
+        conditional = list(QUERY_FIELD_CONDITION.finditer(line)) if heading == "### 查询参数" else []
+        columns = line.strip().strip("|").split("|", 3)
+        name = columns[0].strip().strip("`")
+        field_scopes = scope_codes(line.split("字段权限要求", 1)[1])
+        if conditional and len(columns) == 4 and FIELD_NAME.fullmatch(name):
+            triggers = {match[1] for match in conditional}
+            values = sorted(set(QUERY_ENUM.findall(columns[3])))
+            default = QUERY_DEFAULT.search(columns[3])
+            requirement = columns[2].strip()
+            required = requirement == "是"
+            if (len(triggers) == 1 and len(field_scopes) == 1 and triggers <= set(values) and
+                    (required or (requirement == "否" and default and default[1] in values))):
+                value, = triggers
+                rule = {"in": "query", "name": name, "value": value, "values": values, "scope": field_scopes[0]}
+                if required:
+                    rule["required"] = True
+                else:
+                    rule["default"] = default[1]
+                request_fields.append(rule)
+                continue
+        if (heading == "### 请求体" and len(columns) == 4 and columns[2].strip() == "否" and
+                len(field_scopes) == 1 and json_filters.get(name) == field_scopes[0]):
+            request_fields.append({"in": "json", "name": name, "scope": field_scopes[0]})
+            continue
+        fields.update(field_scopes)
+
+    # The overview repeats field scopes without their conditions. Keep the
+    # scope in fields when another row or the CLI response schema declares it.
+    fields.update(documented - {rule["scope"] for rule in request_fields})
+    route.pop("fields", None)
+    if fields:
+        route["fields"] = sorted(fields)
+    if request_fields:
+        route["request_fields"] = sorted(request_fields, key=lambda rule: (rule["in"], rule["name"], rule["scope"]))
+
+
 def route_from_doc(url, content, cli_routes):
     rows = table_rows(RESPONSE.split(content, maxsplit=1)[0])
     if "http url" not in rows or "http method" not in rows:
@@ -387,18 +453,10 @@ def route_from_doc(url, content, cli_routes):
         if (method, path) == ("POST", "/open-apis/message/v4/batch_send"):
             groups = BATCH_SEND_SCOPES
         fields_text = " ".join(rows.get("字段权限要求", ()))
-        inline_fields = [
-            line.split("字段权限要求", 1)[1]
-            for line in content.splitlines()
-            if "字段权限要求" in line and not line.lstrip("| ").startswith("字段权限要求")
-        ]
-        fields = set(scope_codes("\n".join([fields_text, *inline_fields])))
-        fields.update(route.get("fields", ()))
         excluded = None
         if groups:
             route["scopes"] = groups
-        if fields:
-            route["fields"] = sorted(fields)
+        route_field_permissions(content, route, fields_text)
     if excluded:
         route.pop("scopes", None)
         route.pop("fields", None)
@@ -527,13 +585,8 @@ def main():
             }:
                 raise RuntimeError(f"Conflicting policy for {key}: {existing} / {route}")
     routes = cli_routes | routes
-    # The SDK exposes v2 as the tenant-capable successor to v1 search. Use
-    # the documented v1 scope and field policy when the v2 docs have no entry.
-    v2_search = ("POST", "/open-apis/im/v2/chats/search")
-    if v2_search not in routes:
-        v1_search = routes[("GET", "/open-apis/im/v1/chats/search")]
-        routes[v2_search] = {"method": v2_search[0], "path": v2_search[1], "source": SDK_CHAT_SEARCH,
-                             "scopes": v1_search["scopes"], "fields": v1_search["fields"]}
+    if ("POST", "/open-apis/im/v2/chats/search") not in routes:
+        raise RuntimeError("Missing Feishu v2 chat search policy")
     events = cli_events | events
     add_cli_subscriptions(routes, cli_events)
     allowed = sum("excluded" not in route for route in routes.values())

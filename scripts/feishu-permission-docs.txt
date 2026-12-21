@@ -1,9 +1,10 @@
-# Official API pages from the Go SDK catalog that are absent from llms.txt.
+# Official API pages omitted from llms.txt and its module indexes.
 https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/application-v7/application-v7/application-config/patch.md
 https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/application-v7/application-v7/application-publish/create.md
 https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/application-v6/event/app_ticket-events.md
 https://open.feishu.cn/document/server-docs/docs/bitable-v1/app-table-record/get.md
 https://open.feishu.cn/document/server-docs/docs/bitable-v1/app-table-record/list.md
+https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/group/im-v2/chat/search.md
 https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/approval-v4/district/list.md
 https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/approval-v4/district/search.md
 https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/approval-v4/instance/add_cc.md
