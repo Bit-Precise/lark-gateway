@@ -28,8 +28,8 @@ func TestStaticChatAccess(t *testing.T) {
 				return
 			}
 			ok(map[string]any{"items": []map[string]string{
-				{"chat_id": "oc_alpha", "name": "Runtime Oncall", "avatar": "https://images.example.com/runtime.png"},
-				{"chat_id": "oc_omega", "name": "Runtime Test", "avatar": "https://images.example.com/test.png"},
+				{"chat_id": "oc_alpha", "name": "Runtime Oncall", "avatar": "https://images.example.com/runtime.png", "description": "网关告警和值班交接"},
+				{"chat_id": "oc_omega", "name": "Runtime Test", "avatar": "https://images.example.com/test.png", "description": ""},
 			}, "has_more": false})
 		case chatListPath + "/oc_alpha":
 			if r.URL.Query().Get("user_id_type") == "union_id" {
@@ -108,12 +108,15 @@ func TestStaticChatAccess(t *testing.T) {
 		t.Fatal(adminPage)
 	}
 	chat := adminPage["data"].([]any)[0].(map[string]any)
-	if chat["name"] != "Runtime Oncall" || chat["avatar_url"] != "https://images.example.com/runtime.png" {
+	if chat["name"] != "Runtime Oncall" || chat["avatar_url"] != "https://images.example.com/runtime.png" || chat["description"] != "网关告警和值班交接" {
 		t.Fatal(chat)
 	}
 	secondPage := call(t, g, "GET", options+"&page=2", "admin", "", 200)
 	if secondPage["total"] != float64(2) || secondPage["page"] != float64(2) || secondPage["data"].([]any)[0].(map[string]any)["chat_id"] != "oc_omega" {
 		t.Fatal(secondPage)
+	}
+	if _, ok := secondPage["data"].([]any)[0].(map[string]any)["description"]; ok {
+		t.Fatal("empty chat description should be omitted", secondPage)
 	}
 	outside := call(t, g, "GET", options+"&page=3", "admin", "", 200)
 	if outside["total"] != float64(2) || len(outside["data"].([]any)) != 0 {

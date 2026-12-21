@@ -553,7 +553,7 @@ export interface paths {
          * 全局管理员查询应用机器人已加入的群聊
          * @description 网关使用 `appId` 对应飞书应用的 `tenant_access_token`，逐页调用飞书
          *     [`GET /open-apis/im/v1/chats`](https://open.feishu.cn/document/server-docs/group/chat/list)，获取该机器人已加入的群。
-         *     按群名做不区分大小写的子串搜索，返回群 ID、群名和可用的头像 URL。
+         *     按群名做不区分大小写的子串搜索，返回群 ID、群名、群描述和头像 URL。
          *     先搜索再计算 total 和分页。页码超出结果范围时返回空 data 和当前 total。
          */
         get: operations["adminListAppChats"];
@@ -1153,6 +1153,8 @@ export interface components {
             name: string;
             /** Format: uri */
             avatar_url?: string;
+            /** @description 飞书返回的群描述。为空时省略。 */
+            description?: string;
         };
         /**
          * @description null 表示沿用 scope 授权。数组启用群聊只读限制，空数组表示零个群。
@@ -1335,7 +1337,8 @@ export interface components {
                  *         {
                  *           "chat_id": "oc_a0553eda9014c201e6969b478895c230",
                  *           "name": "网关值班群",
-                 *           "avatar_url": "https://example.com/avatars/chat.png"
+                 *           "avatar_url": "https://example.com/avatars/chat.png",
+                 *           "description": "网关告警和值班交接"
                  *         }
                  *       ],
                  *       "total": 1,

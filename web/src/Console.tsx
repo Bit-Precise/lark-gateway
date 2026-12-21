@@ -1028,7 +1028,9 @@ function ChatChoices({
   const result = query.trim() === search ? state : undefined
   const value = result?.value
   const chats = value?.data ?? []
-  const pageCount = value ? Math.max(1, Math.ceil(value.total / value.page_size)) : 1
+  const pageCount = value
+    ? Math.max(1, Math.ceil(value.total / value.page_size))
+    : 1
   const visible = new Map(chats.map((chat) => [chat.chat_id, chat]))
   const choices = [
     ...Array.from(new Set(selected))
@@ -1076,7 +1078,19 @@ function ChatChoices({
               <span className="wrap-anywhere">{chat.name || chat.chat_id}</span>
             </>
           ),
-          description: chat.name ? chat.chat_id : undefined,
+          description: chat.description ? (
+            <>
+              <span
+                className="line-clamp-2 whitespace-pre-line"
+                title={chat.description}
+              >
+                {chat.description}
+              </span>
+              {chat.name && <span className="block">{chat.chat_id}</span>}
+            </>
+          ) : chat.name ? (
+            chat.chat_id
+          ) : undefined,
         }))}
         onChange={(id, checked) => {
           const chat = visible.get(id)

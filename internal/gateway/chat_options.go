@@ -10,9 +10,10 @@ import (
 )
 
 type appChat struct {
-	ID     string `json:"chat_id"`
-	Name   string `json:"name"`
-	Avatar string `json:"avatar_url,omitempty"`
+	ID          string `json:"chat_id"`
+	Name        string `json:"name"`
+	Avatar      string `json:"avatar_url,omitempty"`
+	Description string `json:"description,omitempty"`
 }
 
 func (s *Server) listAppChats(w http.ResponseWriter, r *http.Request, _ user) error {
@@ -56,7 +57,7 @@ func (s *Server) listAppChats(w http.ResponseWriter, r *http.Request, _ user) er
 			return true
 		}
 		if out.Total/p.Size == p.Page-1 {
-			chat := appChat{ID: stringField(item, "chat_id"), Name: name}
+			chat := appChat{ID: stringField(item, "chat_id"), Name: name, Description: stringField(item, "description")}
 			avatar := stringField(item, "avatar")
 			if image, err := url.Parse(avatar); err == nil && image.Scheme == "https" && image.Hostname() != "" && image.User == nil {
 				chat.Avatar = avatar

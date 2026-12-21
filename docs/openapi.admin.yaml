@@ -422,7 +422,7 @@ paths:
       description: |
         网关使用 `appId` 对应飞书应用的 `tenant_access_token`，逐页调用飞书
         [`GET /open-apis/im/v1/chats`](https://open.feishu.cn/document/server-docs/group/chat/list)，获取该机器人已加入的群。
-        按群名做不区分大小写的子串搜索，返回群 ID、群名和可用的头像 URL。
+        按群名做不区分大小写的子串搜索，返回群 ID、群名、群描述和头像 URL。
         先搜索再计算 total 和分页。页码超出结果范围时返回空 data 和当前 total。
       security:
       - userOidc:
@@ -1369,6 +1369,7 @@ components:
             - chat_id: oc_a0553eda9014c201e6969b478895c230
               name: 网关值班群
               avatar_url: https://example.com/avatars/chat.png
+              description: 网关告警和值班交接
             total: 1
             page: 1
             page_size: 50
@@ -2016,6 +2017,9 @@ components:
         avatar_url:
           type: string
           format: uri
+        description:
+          type: string
+          description: 飞书返回的群描述。为空时省略。
     ConsumerOptions:
       type: object
       required:
