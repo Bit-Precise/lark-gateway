@@ -999,16 +999,15 @@ function ChatChoices({
 }) {
   const [query, setQuery] = useState("")
   const [search, setSearch] = useState("")
-  const [pages, setPages] = useState([""])
+  const [page, setPage] = useState(1)
   const [revision, setRevision] = useState(0)
   const [known, setKnown] = useState<Record<string, AppChat>>({})
-  const cursor = pages.at(-1)
   useEffect(() => {
     const next = query.trim()
     if (search === next) return
     const timer = window.setTimeout(() => {
       setSearch(next)
-      setPages([""])
+      setPage(1)
     }, 250)
     return () => window.clearTimeout(timer)
   }, [query, search])
@@ -1018,17 +1017,18 @@ function ChatChoices({
         path: { appId },
         query: {
           query: search || undefined,
+          page,
           page_size: 20,
-          page_token: cursor || undefined,
         },
         signal,
       }),
-    [api, appId, cursor, search]
+    [api, appId, page, search]
   )
   const state = useData(request, revision)
   const result = query.trim() === search ? state : undefined
-  const chats = result?.value?.items ?? []
-  const next = result?.value?.next_page_token
+  const value = result?.value
+  const chats = value?.data ?? []
+  const pageCount = value ? Math.max(1, Math.ceil(value.total / value.page_size)) : 1
   const visible = new Map(chats.map((chat) => [chat.chat_id, chat]))
   const choices = [
     ...Array.from(new Set(selected))
@@ -1085,18 +1085,17 @@ function ChatChoices({
         }}
       />
       <div className="flex items-center justify-between gap-2">
-        <FieldDescription>
-          已选择 {new Set(selected).size} 个群
-        </FieldDescription>
-        {(pages.length > 1 || next) && (
-          <div className="flex gap-2">
+        <FieldDescription>已选择 {new Set(selected).size} 个群</FieldDescription>
+        {(page > 1 || pageCount > 1) && (
+          <div className="flex items-center gap-2">
+            <FieldDescription>第 {page} / {pageCount} 页</FieldDescription>
             <Button
               type="button"
               variant="outline"
               size="icon-sm"
               aria-label="群聊上一页"
-              disabled={pages.length === 1}
-              onClick={() => setPages((value) => value.slice(0, -1))}
+              disabled={page === 1}
+              onClick={() => setPage(page - 1)}
             >
               <ChevronLeft />
             </Button>
@@ -1105,8 +1104,8 @@ function ChatChoices({
               variant="outline"
               size="icon-sm"
               aria-label="群聊下一页"
-              disabled={!next}
-              onClick={() => next && setPages((value) => [...value, next])}
+              disabled={page >= pageCount}
+              onClick={() => setPage(page + 1)}
             >
               <ChevronRight />
             </Button>

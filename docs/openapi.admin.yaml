@@ -419,48 +419,26 @@ paths:
       - Admin
       operationId: adminListAppChats
       summary: 全局管理员查询应用机器人已加入的群聊
-      description: 按群名做不区分大小写的子串搜索，返回群 ID、群名和可用的头像 URL。
+      description: |
+        按群名做不区分大小写的子串搜索，返回群 ID、群名和可用的头像 URL。
+        先搜索再计算 total 和分页。页码超出结果范围时返回空 data 和当前 total。
       security:
       - userOidc:
         - openid
       x-rbac: globalAdmin
       parameters:
       - $ref: '#/components/parameters/AppId'
-      - name: page_size
-        in: query
-        schema:
-          $ref: '#/components/schemas/PageSize'
-          default: 20
+      - $ref: '#/components/parameters/Page'
+      - $ref: '#/components/parameters/PageSize'
       - name: query
         in: query
         schema:
           type: string
           maxLength: 128
         description: 群名关键词。
-      - name: page_token
-        in: query
-        schema:
-          type: string
-        description: 同一应用和搜索关键词下，上页响应的 next_page_token。
       responses:
         '200':
-          description: 当前页群聊
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: false
-                required:
-                - items
-                - next_page_token
-                properties:
-                  items:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/AppChat'
-                  next_page_token:
-                    type: string
-                    description: 下一页游标，末页返回空字符串。
+          $ref: '#/components/responses/AppChatList'
         '400':
           $ref: '#/components/responses/GatewayBadRequest'
         '401':
@@ -1356,6 +1334,39 @@ components:
               allow_websocket_response: false
               allowed_chat_ids:
               - oc_a0553eda9014c201e6969b478895c230
+            total: 1
+            page: 1
+            page_size: 50
+    AppChatList:
+      description: 机器人已加入的群聊列表
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            type: object
+            required:
+            - data
+            - total
+            - page
+            - page_size
+            properties:
+              data:
+                type: array
+                items:
+                  $ref: '#/components/schemas/AppChat'
+              total:
+                $ref: '#/components/schemas/TotalCount'
+              page:
+                $ref: '#/components/schemas/Page'
+              page_size:
+                $ref: '#/components/schemas/PageSize'
+          example:
+            data:
+            - chat_id: oc_a0553eda9014c201e6969b478895c230
+              name: 网关值班群
+              avatar_url: https://example.com/avatars/chat.png
             total: 1
             page: 1
             page_size: 50

@@ -73,7 +73,7 @@ Chart 使用单副本和 `Recreate` 策略。网关在 PostgreSQL 中保存应�
 3. 将飞书 App ID、消费者的 App Secret 和网关域名配置为 botmux 的 `larkAppId`、`larkAppSecret` 和 `openApiBaseUrl`。同一进程中并用多个消费者时，为每个身份配置独立的 SDK token 缓存。
 4. 消费者按订阅接收飞书事件。网关校验消费者的 ACK 和同步回调响应后，只将回包发给飞书。
 
-全局管理员可在消费者配置中启用「仅允许读取指定群聊」，搜索并勾选该机器人已加入的群，也可以逐行填写 `oc_` 群 ID。群聊候选接口为 `GET /lark-gateway/api/v1/admin/apps/{appId}/chats`。消费者配置 API 使用 `allowed_chat_ids`，数组启用只读白名单，空数组授权零个群，`null` 沿用原有 scope 授权。白名单支持群列表、群详情、按群读取历史消息和按消息 ID 读取单条消息。查询还须满足原有 scope 校验和飞书应用权限。读取消息时，网关使用应用的群详情权限（如 `im:chat:read`）确认目标会话为群聊。群列表和历史消息使用网关返回的 `page_token` 翻页。
+全局管理员可在消费者配置中启用「仅允许读取指定群聊」，搜索并勾选该机器人已加入的群，也可以逐行填写 `oc_` 群 ID。群聊候选使用 `GET /lark-gateway/api/v1/admin/apps/{appId}/chats`，支持 `query`、`page` 和 `page_size`。消费者配置 API 使用 `allowed_chat_ids`，数组启用只读白名单，空数组授权零个群，`null` 沿用原有 scope 授权。白名单支持群列表、群详情、按群读取历史消息和按消息 ID 读取单条消息。查询还须满足原有 scope 校验和飞书应用权限。读取消息时，网关使用应用的群详情权限（如 `im:chat:read`）确认目标会话为群聊。消费者通过 `/open-apis/` 查群列表和历史消息时使用网关返回的 `page_token` 翻页。
 
 启用白名单的消费者可订阅名单内的 `im.message.receive_v1` 群消息，WebSocket 回包须关闭。删除名单中的群会同时收回该群的请求、实时事件及消费者审计访问。受限消费者的审计视图只显示能确认群归属且仍在名单内的记录。
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -22,13 +21,16 @@ func (s *Server) listAppChats(w http.ResponseWriter, r *http.Request, _ user) er
 		return errInvalid
 	}
 	for key, values := range query {
-		if !amongst(key, "query", "page_size", "page_token") || len(values) != 1 {
+		if !amongst(key, "query", "page", "page_size") || len(values) != 1 {
 			return errInvalid
 		}
 	}
-	pageSize := chatPageSize(query)
+	p, err := pageParams(r)
+	if err != nil {
+		return err
+	}
 	search := strings.ToLower(strings.TrimSpace(query.Get("query")))
-	if pageSize == 0 || !utf8.ValidString(search) || utf8.RuneCountInString(search) > 128 {
+	if !utf8.ValidString(search) || utf8.RuneCountInString(search) > 128 {
 		return errInvalid
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -45,27 +47,29 @@ func (s *Server) listAppChats(w http.ResponseWriter, r *http.Request, _ user) er
 		return errUnavailable
 	}
 	upstreamQuery := url.Values{"sort_type": {"ByCreateTimeAsc"}}
-	if cursor := query.Get("page_token"); cursor != "" {
-		upstreamQuery.Set("page_token", cursor)
-	}
-	read := chatRead{path: chatListPath, query: upstreamQuery, pageSize: pageSize}
-	subject := "admin-app:" + app.ID + ":" + strconv.Itoa(app.Version) + ":" + search
-	page, readErr := s.readJoinedChats(ctx, read, subject, token, 0, func(item map[string]any) bool {
-		return strings.Contains(strings.ToLower(stringField(item, "name")), search)
-	}, &chatReadResult{})
+	out := page[appChat]{Data: []appChat{}, pagination: p}
+	// Traverse all upstream pages so total counts every matching group even
+	// when the requested management page is empty.
+	readErr := s.walkJoinedChats(ctx, upstreamQuery, chatPageCursor{}, token, &chatReadResult{}, func(item map[string]any, _ chatPageCursor) bool {
+		name := stringField(item, "name")
+		if !strings.Contains(strings.ToLower(name), search) {
+			return true
+		}
+		if out.Total/p.Size == p.Page-1 {
+			chat := appChat{ID: stringField(item, "chat_id"), Name: name}
+			avatar := stringField(item, "avatar")
+			if image, err := url.Parse(avatar); err == nil && image.Scheme == "https" && image.Hostname() != "" && image.User == nil {
+				chat.Avatar = avatar
+			}
+			out.Data = append(out.Data, chat)
+		}
+		out.Total++
+		return true
+	})
 	if readErr != nil {
 		return readErr
 	}
-	chats := make([]appChat, 0, len(page.items))
-	for _, item := range page.items {
-		chat := appChat{ID: stringField(item, "chat_id"), Name: stringField(item, "name")}
-		avatar := stringField(item, "avatar")
-		if image, err := url.Parse(avatar); err == nil && image.Scheme == "https" && image.Hostname() != "" && image.User == nil {
-			chat.Avatar = avatar
-		}
-		chats = append(chats, chat)
-	}
 	noCache(w)
-	writeJSON(w, 200, map[string]any{"items": chats, "next_page_token": page.next})
+	writeJSON(w, 200, out)
 	return nil
 }

@@ -552,6 +552,7 @@ export interface paths {
         /**
          * 全局管理员查询应用机器人已加入的群聊
          * @description 按群名做不区分大小写的子串搜索，返回群 ID、群名和可用的头像 URL。
+         *     先搜索再计算 total 和分页。页码超出结果范围时返回空 data 和当前 total。
          */
         get: operations["adminListAppChats"];
         put?: never;
@@ -1317,6 +1318,35 @@ export interface components {
             };
             content: {
                 "application/json": components["schemas"]["ConsumerOptions"];
+            };
+        };
+        /** @description 机器人已加入的群聊列表 */
+        AppChatList: {
+            headers: {
+                "Cache-Control": components["headers"]["NoStore"];
+                [name: string]: unknown;
+            };
+            content: {
+                /**
+                 * @example {
+                 *       "data": [
+                 *         {
+                 *           "chat_id": "oc_a0553eda9014c201e6969b478895c230",
+                 *           "name": "网关值班群",
+                 *           "avatar_url": "https://example.com/avatars/chat.png"
+                 *         }
+                 *       ],
+                 *       "total": 1,
+                 *       "page": 1,
+                 *       "page_size": 50
+                 *     }
+                 */
+                "application/json": {
+                    data: components["schemas"]["AppChat"][];
+                    total: components["schemas"]["TotalCount"];
+                    page: components["schemas"]["Page"];
+                    page_size: components["schemas"]["PageSize"];
+                };
             };
         };
         /** @description 消费者列表 */
@@ -2569,11 +2599,14 @@ export interface operations {
     adminListAppChats: {
         parameters: {
             query?: {
-                page_size?: components["schemas"]["PageSize"];
+                /**
+                 * @description 从 1 开始，可直接指定页码。超出结果范围时返回空 data 和当前 total。
+                 *     无效分页参数返回 HTTP 400。
+                 */
+                page?: components["parameters"]["Page"];
+                page_size?: components["parameters"]["PageSize"];
                 /** @description 群名关键词。 */
                 query?: string;
-                /** @description 同一应用和搜索关键词下，上页响应的 next_page_token。 */
-                page_token?: string;
             };
             header?: never;
             path: {
@@ -2583,19 +2616,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description 当前页群聊 */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        items: components["schemas"]["AppChat"][];
-                        /** @description 下一页游标，末页返回空字符串。 */
-                        next_page_token: string;
-                    };
-                };
-            };
+            200: components["responses"]["AppChatList"];
             400: components["responses"]["GatewayBadRequest"];
             401: components["responses"]["GatewayUnauthenticated"];
             403: components["responses"]["GatewayForbidden"];

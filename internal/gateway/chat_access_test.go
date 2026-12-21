@@ -104,14 +104,27 @@ func TestStaticChatAccess(t *testing.T) {
 
 	options := appAdmin + "/chats?query=RUNTIME&page_size=1"
 	adminPage := call(t, g, "GET", options, "admin", "", 200)
-	selected(adminPage, "oc_alpha")
-	chat := adminPage["items"].([]any)[0].(map[string]any)
+	if adminPage["total"] != float64(2) || adminPage["page"] != float64(1) || adminPage["page_size"] != float64(1) {
+		t.Fatal(adminPage)
+	}
+	chat := adminPage["data"].([]any)[0].(map[string]any)
 	if chat["name"] != "Runtime Oncall" || chat["avatar_url"] != "https://images.example.com/runtime.png" {
 		t.Fatal(chat)
 	}
-	adminNext := "&page_token=" + url.QueryEscape(adminPage["next_page_token"].(string))
-	selected(call(t, g, "GET", options+adminNext, "admin", "", 200), "oc_omega")
-	call(t, g, "GET", appAdmin+"/chats?query=Other"+adminNext, "admin", "", 400)
+	secondPage := call(t, g, "GET", options+"&page=2", "admin", "", 200)
+	if secondPage["total"] != float64(2) || secondPage["page"] != float64(2) || secondPage["data"].([]any)[0].(map[string]any)["chat_id"] != "oc_omega" {
+		t.Fatal(secondPage)
+	}
+	outside := call(t, g, "GET", options+"&page=3", "admin", "", 200)
+	if outside["total"] != float64(2) || len(outside["data"].([]any)) != 0 {
+		t.Fatal(outside)
+	}
+	unfiltered := call(t, g, "GET", appAdmin+"/chats", "admin", "", 200)
+	if unfiltered["total"] != float64(3) || unfiltered["page_size"] != float64(50) {
+		t.Fatal(unfiltered)
+	}
+	call(t, g, "GET", options+"&page=0", "admin", "", 400)
+	call(t, g, "GET", options+"&page_token=obsolete", "admin", "", 400)
 	call(t, g, "GET", options, "maintainer", "", 403)
 	call(t, g, "GET", options, token, "", 401)
 	userMode := httptest.NewRequest("GET", options, nil)

@@ -256,85 +256,85 @@ func (s *Server) sealChatCursor(binding string, cursor chatPageCursor) string {
 }
 
 func (s *Server) listAllowedChats(ctx context.Context, read chatRead, consumer consumerView, token string, result *chatReadResult) *apiError {
-	page := joinedChatPage{items: []map[string]any{}}
-	if len(consumer.AllowedChats) > 0 || read.query.Get("page_token") != "" {
-		var err *apiError
-		page, err = s.readJoinedChats(ctx, read, chatConsumerBinding(consumer), token, len(consumer.AllowedChats),
-			func(item map[string]any) bool { return consumer.allowsChat(stringField(item, "chat_id")) }, result)
+	var cursor chatPageCursor
+	encoded := read.query.Get("page_token")
+	read.query.Del("page_token")
+	binding := chatCursorBinding(chatConsumerBinding(consumer), read)
+	if encoded != "" {
+		var ok bool
+		cursor, ok = s.openChatCursor(binding, encoded)
+		if !ok {
+			return errInvalid
+		}
+	}
+	items := make([]map[string]any, 0, min(read.pageSize, len(consumer.AllowedChats)))
+	var next string
+	if len(consumer.AllowedChats) > 0 {
+		err := s.walkJoinedChats(ctx, read.query, cursor, token, result, func(item map[string]any, position chatPageCursor) bool {
+			if !consumer.allowsChat(stringField(item, "chat_id")) {
+				return true
+			}
+			if len(items) == read.pageSize {
+				next = s.sealChatCursor(binding, position)
+				return false
+			}
+			items = append(items, item)
+			return len(items) < len(consumer.AllowedChats)
+		})
 		if err != nil {
 			return err
 		}
 	}
-	data := map[string]any{"items": page.items, "has_more": page.next != ""}
-	if page.next != "" {
-		data["page_token"] = page.next
+	data := map[string]any{"items": items, "has_more": next != ""}
+	if next != "" {
+		data["page_token"] = next
 	}
 	result.body = map[string]any{"code": 0, "msg": "success", "data": data}
 	return nil
 }
 
-type joinedChatPage struct {
-	items []map[string]any
-	next  string
-}
-
-func (s *Server) readJoinedChats(ctx context.Context, read chatRead, subject, token string, maxMatches int,
-	include func(map[string]any) bool, result *chatReadResult) (joinedChatPage, *apiError) {
-	joined := joinedChatPage{items: make([]map[string]any, 0, read.pageSize)}
-	var cursor chatPageCursor
-	encoded := read.query.Get("page_token")
-	read.query.Del("page_token")
-	read.query.Set("page_size", "100")
-	read.query.Set("types", "group")
-	binding := chatCursorBinding(subject, read)
-	if encoded != "" {
-		var ok bool
-		cursor, ok = s.openChatCursor(binding, encoded)
-		if !ok {
-			return joined, errInvalid
-		}
-	}
+func (s *Server) walkJoinedChats(ctx context.Context, query url.Values, cursor chatPageCursor, token string,
+	result *chatReadResult, visit func(map[string]any, chatPageCursor) bool) *apiError {
+	query.Set("page_size", "100")
+	query.Set("types", "group")
 	seenTokens := map[string]bool{}
 	seenChats := map[string]bool{}
 	for {
 		if seenTokens[cursor.Token] {
-			return joined, errUnavailable
+			return errUnavailable
 		}
 		seenTokens[cursor.Token] = true
 		if cursor.Token == "" {
-			read.query.Del("page_token")
+			query.Del("page_token")
 		} else {
-			read.query.Set("page_token", cursor.Token)
+			query.Set("page_token", cursor.Token)
 		}
-		if err := s.fetchChatRead(ctx, read.path, read.query, token, result); err != nil {
-			return joined, err
+		if err := s.fetchChatRead(ctx, chatListPath, query, token, result); err != nil {
+			return err
 		}
 		data := objectField(result.body, "data")
 		page, ok := data["items"].([]any)
 		more, valid := data["has_more"].(bool)
 		if (!ok && data["items"] != nil) || !valid || len(page) > 100 {
-			return joined, errUnavailable
+			return errUnavailable
 		}
 		for i := min(cursor.Offset, len(page)); i < len(page); i++ {
 			item, _ := page[i].(map[string]any)
 			id := stringField(item, "chat_id")
-			if !chatIDPattern.MatchString(id) || seenChats[id] || stringField(item, "chat_mode") == "p2p" || !include(item) {
+			if !chatIDPattern.MatchString(id) || seenChats[id] || stringField(item, "chat_mode") == "p2p" {
 				continue
 			}
-			if len(joined.items) == read.pageSize {
-				position := chatPageCursor{Token: cursor.Token, Offset: i}
-				joined.next = s.sealChatCursor(binding, position)
-				return joined, nil
-			}
 			seenChats[id] = true
-			joined.items = append(joined.items, item)
+			if !visit(item, chatPageCursor{Token: cursor.Token, Offset: i}) {
+				return nil
+			}
 		}
-		if !more || (maxMatches > 0 && len(joined.items) == maxMatches) {
-			return joined, nil
+		if !more {
+			return nil
 		}
 		pageToken := stringField(data, "page_token")
 		if pageToken == "" || len(pageToken) > 4096 {
-			return joined, errUnavailable
+			return errUnavailable
 		}
 		cursor = chatPageCursor{Token: pageToken}
 	}
