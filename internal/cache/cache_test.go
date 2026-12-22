@@ -27,6 +27,22 @@ func TestCacheExpiryAndEviction(t *testing.T) {
 	})
 }
 
+func TestCacheAdmission(t *testing.T) {
+	c := NewWithAdmission[string, int](2, time.Minute, func(value int) bool { return value <= 10 })
+	value, err := c.GetOrLoad(t.Context(), "key", func() (int, error) { return 20, nil })
+	if err != nil || value != 20 {
+		t.Fatalf("lookup got (%d, %v), want (20, nil)", value, err)
+	}
+	if _, ok := c.Get("key"); ok {
+		t.Fatal("unadmitted value was retained")
+	}
+	c.Put("key", 5)
+	c.Put("key", 20)
+	if _, ok := c.Get("key"); ok {
+		t.Fatal("superseded value was retained")
+	}
+}
+
 func TestConcurrentLookupsShareOnlySuccessfulResults(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := New[string, int](2, time.Minute)

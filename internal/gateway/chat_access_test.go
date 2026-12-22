@@ -20,12 +20,18 @@ const testChatTimeout = 8 * time.Second
 
 func TestStaticChatAccess(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
+	var listCalls, searchCalls atomic.Int32
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ok := func(data map[string]any) { writeJSON(w, 200, map[string]any{"code": 0, "data": data}) }
 		switch r.URL.Path {
 		case testTenantPath:
 			writeJSON(w, 200, map[string]any{"code": 0, "tenant_access_token": "mock-token", "expire": 7200})
 		case chatListPath, chatSearchPath:
+			if r.URL.Path == chatListPath {
+				listCalls.Add(1)
+			} else {
+				searchCalls.Add(1)
+			}
 			if r.URL.Query().Get("page_token") == "" {
 				ok(map[string]any{"items": []map[string]string{{"chat_id": "oc_beta", "name": "Other Group"}}, "has_more": true, "page_token": "upstream-chats"})
 				return
@@ -128,6 +134,9 @@ func TestStaticChatAccess(t *testing.T) {
 	if len(otherPage["items"].([]any)) != 0 || otherPage["has_more"] != false {
 		t.Fatal(otherPage)
 	}
+	if got := listCalls.Load(); got != 2 {
+		t.Fatalf("group list pagination and the other consumer should reuse two upstream pages, got %d calls", got)
+	}
 	call(t, g, "GET", chatListPath+"?page_token=upstream-chats", token, "", 400)
 	call(t, g, "GET", chatListPath+"?page_token=-1", token, "", 400)
 	selected(call(t, g, "GET", chatListPath, legacy, "", 200)["data"].(map[string]any), "oc_beta")
@@ -185,7 +194,13 @@ func TestStaticChatAccess(t *testing.T) {
 	if searchedNext["has_more"] != false {
 		t.Fatal(searchedNext)
 	}
+	if got := searchCalls.Load(); got != 2 {
+		t.Fatalf("v1 search pagination should reuse the upstream pages, got %d calls", got)
+	}
 	selected(call(t, g, "GET", chatSearchPath+"?query=Group", other, "", 200)["data"].(map[string]any), "oc_beta")
+	if got := searchCalls.Load(); got != 3 {
+		t.Fatalf("a different v1 search query should fetch its own page, got %d calls", got)
+	}
 	call(t, g, "GET", chatListPath+"/oc_alpha?user_id_type=user_id", token, "", 403)
 	call(t, g, "GET", chatListPath+"/oc_alpha?user_id_type=open_id", legacy, "", 200)
 	for _, reader := range []string{other, legacy} {
@@ -292,6 +307,7 @@ func TestStaticChatAccess(t *testing.T) {
 func TestChatSearchV2ScopesAndAllowlist(t *testing.T) {
 	const path = "/open-apis/im/v2/chats/search"
 	const search = `{"query":"Runtime","filter":{"chat_modes":["default","thread"]}}`
+	const otherSearch = `{"query":"Runtime","filter":{"chat_modes":["thread"]}}`
 	result := func(id, chatID, mode string) map[string]any {
 		return map[string]any{"id": id, "display_info": "Runtime " + chatID,
 			"meta_data": map[string]string{"chat_id": chatID, "chat_mode": mode}}
@@ -304,7 +320,7 @@ func TestChatSearchV2ScopesAndAllowlist(t *testing.T) {
 		case path:
 			searchCalls.Add(1)
 			body, err := io.ReadAll(r.Body)
-			if err != nil || string(body) != search || r.Method != http.MethodPost || r.URL.Query().Get("user_id_type") != "open_id" ||
+			if err != nil || !amongst(string(body), search, otherSearch) || r.Method != http.MethodPost || r.URL.Query().Get("user_id_type") != "open_id" ||
 				r.Header.Get("Authorization") != "Bearer mock-token" || r.Header.Get("Content-Type") != "application/json" {
 				t.Errorf("unexpected v2 search request: %s %s, body %q, error %v", r.Method, r.URL, body, err)
 			}
@@ -341,6 +357,7 @@ func TestChatSearchV2ScopesAndAllowlist(t *testing.T) {
 	}
 	scope := []string{"im:chat:read"}
 	restricted := add("restricted", []string{"oc_alpha", "oc_omega", "oc_absent"}, scope)
+	other := add("other filter", []string{"oc_omega"}, scope)
 	legacy := add("legacy", nil, scope)
 	noScope := add("missing search scope", []string{"oc_alpha"}, []string{"contact:user.employee_id:readonly"})
 	empty := add("empty allowlist", []string{}, scope)
@@ -378,6 +395,14 @@ func TestChatSearchV2ScopesAndAllowlist(t *testing.T) {
 	}
 	checkPage(restricted, "", "internal-2", 2, true)
 	checkPage(restricted, "1", "internal-3", 2, false)
+	checkPage(other, "", "internal-3", 1, false)
+	if got := searchCalls.Load(); got != 2 {
+		t.Fatalf("v2 search pagination and different allowlists should reuse two upstream pages, got %d calls", got)
+	}
+	call(t, g, "POST", target, restricted, otherSearch, 200)
+	if got := searchCalls.Load(); got != 4 {
+		t.Fatalf("a different v2 filter should fetch its own pages, got %d calls", got)
+	}
 	beforeEmpty := searchCalls.Load()
 	checkPage(empty, "", "", 0, false)
 	if searchCalls.Load() != beforeEmpty {

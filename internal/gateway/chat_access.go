@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"io"
 	"mime"
@@ -622,6 +623,7 @@ func boundedPageSize(query url.Values, defaultSize, maxSize int) int {
 
 type chatReadResult struct {
 	body              map[string]any
+	bodyBytes         int
 	chatID, requestID string
 	upstreamStatus    int
 	feishuCode        int64
@@ -703,6 +705,7 @@ func (s *Server) fetchChatRead(ctx context.Context, read chatRead, token string,
 		return errUnavailable
 	}
 	result.body = body
+	result.bodyBytes = len(raw)
 	return nil
 }
 
@@ -1028,7 +1031,7 @@ func (s *Server) listAllowedChats(ctx context.Context, app appRow, read chatRead
 	matched := 0
 	withTotal := read.template == chatSearchV2Path
 	if len(consumer.AllowedChats) > 0 && (withTotal || offset < len(consumer.AllowedChats)) {
-		err := s.walkChatPages(ctx, read, token, result, func(item map[string]any, id, mode string) bool {
+		err := s.walkChatPages(ctx, &app, read, token, result, func(item map[string]any, id, mode string) bool {
 			if mode != "" {
 				s.chats.modes.Put(app.resourceKey(id), mode)
 			} else if read.template == chatListPath {
@@ -1052,7 +1055,7 @@ func (s *Server) listAllowedChats(ctx context.Context, app appRow, read chatRead
 			return matched < len(consumer.AllowedChats)
 		})
 		if err != nil {
-			return mapUpstreamChatError(read.template, *result)
+			return err
 		}
 	}
 	data := map[string]any{"items": items, "has_more": next != ""}
@@ -1068,10 +1071,45 @@ func (s *Server) listAllowedChats(ctx context.Context, app appRow, read chatRead
 
 func (s *Server) walkJoinedChats(ctx context.Context, query url.Values, token string,
 	result *chatReadResult, visit func(item map[string]any, id, mode string) bool) *apiError {
-	return s.walkChatPages(ctx, chatRead{path: chatListPath, query: query}, token, result, visit)
+	return s.walkChatPages(ctx, nil, chatRead{path: chatListPath, query: query}, token, result, visit)
 }
 
-func (s *Server) walkChatPages(ctx context.Context, read chatRead, token string,
+func (s *Server) fetchChatPage(ctx context.Context, read chatRead, token string, result *chatReadResult) (chatPage, *apiError) {
+	if err := s.fetchChatRead(ctx, read, token, result); err != nil {
+		return chatPage{}, err
+	}
+	data := objectField(result.body, "data")
+	items, ok := data["items"].([]any)
+	more, valid := data["has_more"].(bool)
+	if (!ok && data["items"] != nil) || !valid || len(items) > 100 {
+		return chatPage{}, errUnavailable
+	}
+	return chatPage{items: items, next: stringField(data, "page_token"), hasMore: more, bodyBytes: result.bodyBytes}, nil
+}
+
+func (s *Server) cachedChatPage(ctx context.Context, key chatPageKey, read chatRead, token string, result *chatReadResult) (chatPage, *apiError) {
+	page, err := s.chats.pages.GetOrLoad(ctx, key, func() (chatPage, error) {
+		// Only the request that fetches a page records upstream audit metadata.
+		var upstream chatReadResult
+		page, failure := s.fetchChatPage(ctx, read, token, &upstream)
+		if upstream.upstreamStatus != 0 {
+			result.upstreamStatus, result.requestID = upstream.upstreamStatus, upstream.requestID
+		}
+		if failure != nil {
+			return chatPage{}, mapUpstreamChatError(read.template, upstream)
+		}
+		return page, nil
+	})
+	if err == nil {
+		return page, nil
+	}
+	if failure, ok := err.(*apiError); ok {
+		return chatPage{}, failure
+	}
+	return chatPage{}, errUnavailable
+}
+
+func (s *Server) walkChatPages(ctx context.Context, app *appRow, read chatRead, token string,
 	result *chatReadResult, visit func(item map[string]any, id, mode string) bool) *apiError {
 	query := read.query
 	if read.path == chatSearchV2Path {
@@ -1083,6 +1121,11 @@ func (s *Server) walkChatPages(ctx context.Context, read chatRead, token string,
 	}
 	if read.path == chatListPath {
 		query.Set("types", "group")
+	}
+	var cacheKey chatPageKey
+	if app != nil {
+		cacheKey.endpoint = app.resourceKey(read.path)
+		cacheKey.bodyHash = sha256.Sum256(read.body)
 	}
 	seenTokens := map[string]bool{}
 	seenChats := map[string]bool{}
@@ -1097,16 +1140,18 @@ func (s *Server) walkChatPages(ctx context.Context, read chatRead, token string,
 		} else {
 			query.Set("page_token", pageToken)
 		}
-		if err := s.fetchChatRead(ctx, read, token, result); err != nil {
+		var page chatPage
+		var err *apiError
+		if app == nil {
+			page, err = s.fetchChatPage(ctx, read, token, result)
+		} else {
+			cacheKey.query = query.Encode()
+			page, err = s.cachedChatPage(ctx, cacheKey, read, token, result)
+		}
+		if err != nil {
 			return err
 		}
-		data := objectField(result.body, "data")
-		page, ok := data["items"].([]any)
-		more, valid := data["has_more"].(bool)
-		if (!ok && data["items"] != nil) || !valid || len(page) > 100 {
-			return errUnavailable
-		}
-		for _, value := range page {
+		for _, value := range page.items {
 			item, _ := value.(map[string]any)
 			metadata := item
 			if read.path == chatSearchV2Path {
@@ -1127,10 +1172,10 @@ func (s *Server) walkChatPages(ctx context.Context, read chatRead, token string,
 				return nil
 			}
 		}
-		if !more {
+		if !page.hasMore {
 			return nil
 		}
-		pageToken = stringField(data, "page_token")
+		pageToken = page.next
 		if pageToken == "" || len(pageToken) > 4096 {
 			return errUnavailable
 		}
