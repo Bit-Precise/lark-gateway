@@ -168,12 +168,16 @@ func (u *upstreams) disconnectAllLocked(a *appRuntime) {
 	}
 }
 
-func (u *upstreams) revokeConsumer(appID, consumerID string) {
+func (u *upstreams) invalidateConsumer(appID, consumerID string, disconnect bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if app := u.apps[appID]; app != nil {
 		if client := app.clients[consumerID]; client != nil {
-			u.dropLocked(app, client)
+			if disconnect {
+				u.dropLocked(app, client)
+			} else {
+				client.responsePolicyVersion.Add(1)
+			}
 		}
 	}
 	for ticket := range u.ticketsByConsumer[consumerID] {

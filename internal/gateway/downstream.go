@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -29,14 +30,15 @@ type socketView struct {
 }
 
 type downstream struct {
-	u          *upstreams
-	generation *upstreamConnection
-	consumer   consumerView
-	meta       connectionView
-	ws         *websocket.Conn
-	ctx        context.Context
-	cancel     context.CancelFunc
-	out        chan outbound
+	u                     *upstreams
+	generation            *upstreamConnection
+	consumer              consumerView
+	meta                  connectionView
+	ws                    *websocket.Conn
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	out                   chan outbound
+	responsePolicyVersion atomic.Uint64
 }
 
 type outbound struct {

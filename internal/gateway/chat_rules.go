@@ -98,9 +98,7 @@ func (s *Server) queueChatRuleJob(ev auditEvent, chatID string, consumers []cons
 		key = "transport:" + ev.messageID
 	}
 	job := chatRuleJob{appUUID: ev.app.ID, eventKey: key, chatID: chatID, consumers: jsonText(candidates), credentialVersion: ev.app.Version}
-	select {
-	case s.chatRuleQueue <- job:
-	default:
+	if !s.chatRuleQueue.TrySubmit(s.ctx, job) && s.ctx.Err() == nil {
 		slog.Error("chat rule queue full", "app_uuid", job.appUUID, "event_key", job.eventKey, "chat_id", job.chatID)
 	}
 }
@@ -110,19 +108,8 @@ type chatRuleJob struct {
 	credentialVersion, attempts          int
 }
 
-func (s *Server) persistChatRuleJobs() {
-	for s.ctx.Err() == nil {
-		select {
-		case <-s.ctx.Done():
-			return
-		case job := <-s.chatRuleQueue:
-			s.persistChatRuleJob(job)
-		}
-	}
-}
-
-func (s *Server) persistChatRuleJob(job chatRuleJob) {
-	ctx, cancel := context.WithTimeout(s.ctx, 250*time.Millisecond)
+func (s *Server) persistChatRuleJob(ctx context.Context, job chatRuleJob) {
+	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer cancel()
 	_, err := s.db.ExecContext(ctx, `INSERT INTO chat_rule_jobs(app_uuid,event_key,chat_id,credential_version,consumers,available_at)
 	 VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`,
