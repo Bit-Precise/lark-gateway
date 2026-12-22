@@ -16,6 +16,7 @@ type Cache[K comparable, V any] struct {
 	loads   map[K]*lookup[V]
 	limit   int
 	ttl     time.Duration
+	admit   func(V) bool
 }
 
 type entry[K comparable, V any] struct {
@@ -38,6 +39,14 @@ func New[K comparable, V any](limit int, ttl time.Duration) *Cache[K, V] {
 		limit:   limit,
 		ttl:     ttl,
 	}
+}
+
+// NewWithAdmission restricts which values the cache retains. An unadmitted
+// result is still returned to every caller waiting on the same lookup.
+func NewWithAdmission[K comparable, V any](limit int, ttl time.Duration, admit func(V) bool) *Cache[K, V] {
+	c := New[K, V](limit, ttl)
+	c.admit = admit
+	return c
 }
 
 func (c *Cache[K, V]) Get(key K) (V, bool) {
@@ -66,6 +75,12 @@ func (c *Cache[K, V]) Put(key K, value V) {
 }
 
 func (c *Cache[K, V]) put(key K, value V) {
+	if c.admit != nil && !c.admit(value) {
+		if element := c.entries[key]; element != nil {
+			c.remove(element)
+		}
+		return
+	}
 	item := entry[K, V]{key: key, value: value, expires: time.Now().Add(c.ttl)}
 	if element := c.entries[key]; element != nil {
 		element.Value = item
