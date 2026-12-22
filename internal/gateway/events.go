@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"io"
 	"slices"
@@ -207,17 +206,6 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 		c.localACK(u, d, 500, "policy_unavailable")
 		return
 	}
-	if kind == botAddedEvent && f.get("type") == "event" {
-		if id := stringField(event, "chat_id"); chatIDPattern.MatchString(id) {
-			ctx, cancel := context.WithDeadline(c.ctx, d.deadline.Add(-100*time.Millisecond))
-			err := u.s.queueChatRuleJob(ctx, audit, id, consumers)
-			cancel()
-			if err != nil {
-				c.localACK(u, d, 500, "policy_unavailable")
-				return
-			}
-		}
-	}
 	u.mu.Lock()
 	if u.apps[c.owner.a.ID] != c.owner || c.owner.connection != c {
 		u.mu.Unlock()
@@ -337,6 +325,11 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 			c.localACK(u, d, 500, "no_available_responder")
 		} else {
 			c.localACK(u, d, 200, "")
+		}
+	}
+	if kind == botAddedEvent && f.get("type") == "event" {
+		if id := stringField(event, "chat_id"); chatIDPattern.MatchString(id) {
+			u.s.queueChatRuleJob(audit, id, consumers)
 		}
 	}
 }

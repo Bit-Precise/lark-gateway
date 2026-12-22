@@ -82,9 +82,8 @@ func (c consumerView) canAddChatByRule(chatID string) bool {
 		c.AllowedChats != nil && !c.allowsChat(chatID) && c.AllowedChatRules.hasEnabledRule()
 }
 
-// Persist work before ACKing the event. A retry of the same Feishu event must
-// not re-add a chat that was removed after the first evaluation.
-func (s *Server) queueChatRuleJob(ctx context.Context, ev auditEvent, chatID string, consumers []consumerView) error {
+// Capture the policy used for the event. Persistence runs independently of delivery and ACKs.
+func (s *Server) queueChatRuleJob(ev auditEvent, chatID string, consumers []consumerView) {
 	candidates := make(map[string]string)
 	for _, consumer := range consumers {
 		if consumer.canAddChatByRule(chatID) {
@@ -92,26 +91,52 @@ func (s *Server) queueChatRuleJob(ctx context.Context, ev auditEvent, chatID str
 		}
 	}
 	if len(candidates) == 0 {
-		return nil
+		return
 	}
 	key := "event:" + ev.eventID
 	if ev.eventID == "" || len(ev.eventID) > 256 {
 		key = "transport:" + ev.messageID
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO chat_rule_jobs(app_uuid,event_key,chat_id,credential_version,consumers,available_at)
-	 VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, ev.app.ID, key, chatID, ev.app.Version, jsonText(candidates), time.Now().Unix())
-	if err == nil {
-		select {
-		case s.chatRuleWake <- struct{}{}:
-		default:
-		}
+	job := chatRuleJob{appUUID: ev.app.ID, eventKey: key, chatID: chatID, consumers: jsonText(candidates), credentialVersion: ev.app.Version}
+	select {
+	case s.chatRuleQueue <- job:
+	default:
+		slog.Error("chat rule queue full", "app_uuid", job.appUUID, "event_key", job.eventKey, "chat_id", job.chatID)
 	}
-	return err
 }
 
 type chatRuleJob struct {
 	appUUID, eventKey, chatID, consumers string
 	credentialVersion, attempts          int
+}
+
+func (s *Server) persistChatRuleJobs() {
+	for s.ctx.Err() == nil {
+		select {
+		case <-s.ctx.Done():
+			return
+		case job := <-s.chatRuleQueue:
+			s.persistChatRuleJob(job)
+		}
+	}
+}
+
+func (s *Server) persistChatRuleJob(job chatRuleJob) {
+	ctx, cancel := context.WithTimeout(s.ctx, 250*time.Millisecond)
+	defer cancel()
+	_, err := s.db.ExecContext(ctx, `INSERT INTO chat_rule_jobs(app_uuid,event_key,chat_id,credential_version,consumers,available_at)
+	 VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`,
+		job.appUUID, job.eventKey, job.chatID, job.credentialVersion, job.consumers, time.Now().Unix())
+	if err != nil {
+		if s.ctx.Err() == nil {
+			slog.Error("could not persist chat rule job", "app_uuid", job.appUUID, "event_key", job.eventKey, "chat_id", job.chatID, "error", err)
+		}
+		return
+	}
+	select {
+	case s.chatRuleWake <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Server) runChatRules() {

@@ -77,7 +77,7 @@ Chart 使用单副本和 `Recreate` 策略。网关在 PostgreSQL 中保存应�
 
 启用白名单时，WebSocket 仅对 `im.message.receive_v1` 的群聊消息检查 `allowed_chat_ids`，单聊消息及其他事件类型继续按原有 `event_types` 和 `scopes` 投递，WebSocket 回包须关闭。删除名单中的群会同时收回该群的请求、实时群消息及消费者审计访问。受限消费者的审计视图显示不涉及群聊的记录，以及群归属仍在当前名单内的记录。
 
-管理控制台和消费者配置 API 支持 `allowed_chat_rules`。网关收到 `im.chat.member.bot.added_v1` 后，按 `event.chat_id` 查询该群的机器人列表，再评估同一应用下启用白名单的消费者。条件 `bot_member_open_ids` + `contains` 匹配飞书返回的机器人 Open ID。每条规则的所有条件均须满足，匹配任意一条启用规则即去重追加群 ID。纯追加保持消费者 WebSocket 在线。规则停用后，已追加的群仍可在配置中手动移除。飞书应用须订阅机器人进群事件，并具备群机器人列表读取权限，例如 `im:chat.members:read`。规则在进群事件到达时触发。
+管理控制台和消费者配置 API 支持 `allowed_chat_rules`。网关收到 `im.chat.member.bot.added_v1` 后，按 `event.chat_id` 查询该群的机器人列表，再评估同一应用下启用白名单的消费者。条件 `bot_member_open_ids` + `contains` 匹配飞书返回的机器人 Open ID。每条规则的所有条件均须满足，匹配任意一条启用规则即去重追加群 ID。纯追加保持消费者 WebSocket 在线。规则停用后，已追加的群仍可在配置中手动移除。飞书应用须订阅机器人进群事件，并具备群机器人列表读取权限，例如 `im:chat.members:read`。规则任务在后台写入一次，事件投递和回包独立进行。队列已满或写入失败时，网关记录错误，该次入群可能需要手动授权。尚未写入的任务可能在网关退出时丢失。
 
 群类型，以及 `message_id`、`thread_id` 到 `chat_id` 的归属，按飞书应用和凭据版本存入本地缓存。群类型缓存 5 分钟，消息和话题归属缓存 15 分钟。收到飞书消息或成功查询消息时可填充缓存。命中缓存可省去群归属预检的飞书请求，每次请求仍按消费者当前的群白名单校验。
 
