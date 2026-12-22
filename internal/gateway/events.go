@@ -11,9 +11,12 @@ import (
 )
 
 const (
-	ackWindow            = 3 * time.Second
-	reactionLookupLimit  = time.Second
-	reasonFieldsRedacted = "fields_redacted"
+	ackWindow                   = 3 * time.Second
+	reactionLookupLimit         = time.Second
+	reactionWorkers             = 10
+	reactionQueueSize           = 4
+	reasonFieldsRedacted        = "fields_redacted"
+	reasonConsumerPolicyChanged = "consumer_policy_changed"
 )
 
 type fragments struct {
@@ -26,12 +29,26 @@ type fragments struct {
 }
 
 type delivery struct {
-	event     auditEvent
-	frame     frame
-	deadline  time.Time
-	timer     *time.Timer
-	responder *downstream
-	delivered chan struct{}
+	event                  auditEvent
+	frame                  frame
+	deadline               time.Time
+	timer                  *time.Timer
+	responder              *downstream
+	responderPolicyVersion uint64
+	delivered              chan struct{}
+}
+
+type receivedEvent struct {
+	delivery *delivery
+	group    *fragments
+	payload  []byte
+	envelope map[string]any
+}
+
+type reactionJob struct {
+	connection *upstreamConnection
+	event      receivedEvent
+	messageID  string
 }
 
 func decodeJSON(data []byte, out any) error {
@@ -164,51 +181,66 @@ func (e eventChatScope) allowedFor(c consumerView) bool {
 	return e.chatID != "" && c.allowsChat(e.chatID)
 }
 
-func (s *Server) resolveReactionChatScope(ctx context.Context, app appRow, kind string, event map[string]any, deadline time.Time) eventChatScope {
-	unknown := eventChatScope{restricted: true}
-	messageID := stringField(event, "message_id")
-	if !messageIDPattern.MatchString(messageID) {
-		return unknown
+func (s *Server) cachedReactionChat(app appRow, messageID string) (chatID, mode string) {
+	if id, ok := s.chats.messages.Get(app.resourceKey(messageID)); ok {
+		chatID = id
+		mode, _ = s.chats.modes.Get(app.resourceKey(chatID))
 	}
-	chatID, hasChat := s.chats.messages.Get(app.resourceKey(messageID))
-	mode, hasMode := s.chats.modes.Get(app.resourceKey(chatID))
-	if !hasChat || !hasMode {
-		// Leave time to enqueue the event and write the upstream ACK. The
-		// caller does not hold the event or consumer policy locks here.
-		ctx, cancel := context.WithDeadline(ctx, time.Now().Add(reactionLookupLimit))
-		defer cancel()
-		ctx, cancelACK := context.WithDeadline(ctx, deadline.Add(-200*time.Millisecond))
-		defer cancelACK()
-		var needed bool
-		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM consumers
- WHERE app_uuid=$1 AND status='enabled' AND allowed_chat_ids<>'null' AND event_types::jsonb ? $2)`, app.ID, kind).
-			Scan(&needed); err != nil || !needed {
-			return unknown
-		}
-		token, err := s.upstream.accessToken(ctx, app)
-		if err != nil {
-			return unknown
-		}
-		if !hasChat {
-			var failure *apiError
-			chatID, failure = s.lookupMessageChatID(ctx, app, messageID, token)
-			if failure != nil {
-				return unknown
-			}
-		}
-		var failure *apiError
-		mode, failure = s.lookupChatMode(ctx, app, chatID, token)
-		if failure != nil {
-			return unknown
-		}
-	}
+	return chatID, mode
+}
+
+func reactionChatScope(chatID, mode string) eventChatScope {
 	if mode == "p2p" {
 		return eventChatScope{}
 	}
 	if isGroupChatMode(mode) && chatIDPattern.MatchString(chatID) {
 		return eventChatScope{restricted: true, chatID: chatID}
 	}
-	return unknown
+	return eventChatScope{restricted: true}
+}
+
+func (s *Server) resolveReactionChatScope(ctx context.Context, app appRow, kind, messageID string, deadline time.Time) eventChatScope {
+	chatID, mode := s.cachedReactionChat(app, messageID)
+	if mode != "" {
+		return reactionChatScope(chatID, mode)
+	}
+	unknown := eventChatScope{restricted: true}
+	// Reserve time for delivery and the ACK using the original frame deadline.
+	ctx, cancel := context.WithTimeout(ctx, min(reactionLookupLimit, time.Until(deadline.Add(-200*time.Millisecond))))
+	defer cancel()
+	if ctx.Err() != nil {
+		return unknown
+	}
+	var needed bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM consumers
+ WHERE app_uuid=$1 AND status='enabled' AND allowed_chat_ids<>'null' AND event_types::jsonb ? $2)`, app.ID, kind).
+		Scan(&needed); err != nil || !needed {
+		return unknown
+	}
+	token, err := s.upstream.accessToken(ctx, app)
+	if err != nil {
+		return unknown
+	}
+	if chatID == "" {
+		var failure *apiError
+		chatID, failure = s.lookupMessageChatID(ctx, app, messageID, token)
+		if failure != nil {
+			return unknown
+		}
+	}
+	mode, failure := s.lookupChatMode(ctx, app, chatID, token)
+	if failure != nil {
+		return unknown
+	}
+	return reactionChatScope(chatID, mode)
+}
+
+func (s *Server) processReaction(ctx context.Context, job reactionJob) {
+	d := job.event.delivery
+	ctx, cancel := context.WithDeadline(ctx, d.deadline)
+	defer cancel()
+	scope := s.resolveReactionChatScope(ctx, d.event.app, d.event.eventType, job.messageID, d.deadline)
+	job.connection.deliver(ctx, s.upstream, job.event, scope)
 }
 
 func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
@@ -247,31 +279,56 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 	if eventID == "" {
 		eventID = stringField(envelope, "uuid")
 	}
-	rule := eventScopeRules[kind]
 	deadline := group.first.Add(ackWindow - 70*time.Millisecond)
 	if !time.Now().Before(deadline) {
 		return
 	}
-	chatScope := resolveEventChatScope(kind, event)
-	reaction := isMessageReactionEvent(kind)
-	if reaction {
-		chatScope = u.s.resolveReactionChatScope(c.ctx, c.owner.a, kind, event, deadline)
-	}
 	audit := auditEvent{app: c.owner.a, id: newID(), eventType: kind, eventID: eventID,
-		messageID: f.get("message_id"), traceID: f.get("trace_id"), chatID: chatScope.chatID,
-		directChat: reaction && !chatScope.restricted}
+		messageID: f.get("message_id"), traceID: f.get("trace_id")}
 	d := &delivery{event: audit, frame: f, deadline: deadline, delivered: make(chan struct{})}
-	// Read current configurations while administration is excluded, so a
-	// newly revoked connection cannot be queued a frame with its old policy.
+	received := receivedEvent{delivery: d, group: group, payload: payload, envelope: envelope}
+	chatScope := resolveEventChatScope(kind, event)
+	if isMessageReactionEvent(kind) {
+		messageID := stringField(event, "message_id")
+		if messageIDPattern.MatchString(messageID) {
+			chatID, mode := u.s.cachedReactionChat(c.owner.a, messageID)
+			if mode != "" {
+				chatScope = reactionChatScope(chatID, mode)
+			} else if u.s.reactionQueue.TrySubmit(c.ctx, reactionJob{connection: c, event: received, messageID: messageID}) {
+				return
+			}
+		}
+	}
+	c.deliver(c.ctx, u, received, chatScope)
+}
+
+func (c *upstreamConnection) deliver(ctx context.Context, u *upstreams, received receivedEvent, chatScope eventChatScope) {
+	d := received.delivery
+	if ctx.Err() != nil {
+		return
+	}
+	kind := d.event.eventType
+	d.event.chatID = chatScope.chatID
+	d.event.directChat = isMessageReactionEvent(kind) && !chatScope.restricted
+	audit := d.event
+	rule := eventScopeRules[kind]
+	event := objectField(received.envelope, "event")
+	// Authorize and enqueue under the same lock used to publish updates.
+	// An event already queued keeps the payload authorized at that point.
 	u.s.policyMu.Lock()
 	defer u.s.policyMu.Unlock()
-	consumers, err := records(c.ctx, u.s.db, "SELECT "+consumerColumns+consumerJoin+"WHERE c.app_uuid=$1 AND c.status<>'deleted'", []any{c.owner.a.ID}, scanConsumer)
+	if ctx.Err() != nil {
+		return
+	}
+	consumers, err := records(ctx, u.s.db, "SELECT "+consumerColumns+consumerJoin+"WHERE c.app_uuid=$1 AND c.status<>'deleted'", []any{c.owner.a.ID}, scanConsumer)
 	if err != nil {
-		c.localACK(u, d, 500, "policy_unavailable")
+		if ctx.Err() == nil {
+			c.localACK(u, d, 500, "policy_unavailable")
+		}
 		return
 	}
 	u.mu.Lock()
-	if u.apps[c.owner.a.ID] != c.owner || c.owner.connection != c {
+	if u.apps[c.owner.a.ID] != c.owner || c.owner.connection != c || ctx.Err() != nil {
 		u.mu.Unlock()
 		return
 	}
@@ -295,7 +352,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 		}
 	}
 	var registeredResponder bool
-	u.s.queueReceivedEvent(audit, payload, c.owner.botID)
+	u.s.queueReceivedEvent(audit, received.payload, c.owner.botID)
 	type filteredDelivery struct {
 		frames         [][]byte
 		redactedFields []string
@@ -329,7 +386,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 			u.s.queueEvent(audit, consumer.ID, auditDownTX, "skipped", reason, "", 0)
 			continue
 		}
-		filtered, redactedFields, err := filterEventPayload(consumer.Scopes, rule, envelope)
+		filtered, redactedFields, err := filterEventPayload(consumer.Scopes, rule, received.envelope)
 		if err != nil {
 			u.s.queueEvent(audit, consumer.ID, auditDownTX, "failed", "event_encoding", "", 0)
 			continue
@@ -338,7 +395,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 			payloadKey := string(filtered)
 			frames := framesByPayload[payloadKey]
 			if frames == nil {
-				frames = group.withPayload(filtered)
+				frames = received.group.withPayload(filtered)
 				framesByPayload[payloadKey] = frames
 			}
 			filteredByConsumer[down] = filteredDelivery{frames: frames, redactedFields: redactedFields}
@@ -346,6 +403,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 		recipients = append(recipients, down)
 		if consumer.AllowResponse {
 			d.responder = down
+			d.responderPolicyVersion = down.responsePolicyVersion.Load()
 		}
 	}
 	if d.responder != nil {
@@ -362,7 +420,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 		isResponder := down == d.responder
 		consumer := down.consumer.ID
 		filtered, wasRedacted := filteredByConsumer[down]
-		frames := group.wire
+		frames := received.group.wire
 		entry := eventAuditEntry{event: audit, consumer: consumer, stage: auditDownTX, result: auditTransmitted}
 		if wasRedacted {
 			frames = filtered.frames
@@ -391,7 +449,7 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 			c.localACK(u, d, 200, "")
 		}
 	}
-	if kind == botAddedEvent && f.get("type") == "event" {
+	if kind == botAddedEvent && d.frame.get("type") == "event" {
 		if id := stringField(event, "chat_id"); chatIDPattern.MatchString(id) {
 			u.s.queueChatRuleJob(audit, id, consumers)
 		}
@@ -446,6 +504,10 @@ func (c *upstreamConnection) reply(u *upstreams, down *downstream, f frame, wire
 		u.s.queueEvent(d.event, down.consumer.ID, auditDownRX, "rejected", "unexpected_response", "", result.Code)
 		return
 	}
+	if down.responsePolicyVersion.Load() != d.responderPolicyVersion {
+		u.s.queueEvent(d.event, down.consumer.ID, auditDownRX, "rejected", reasonConsumerPolicyChanged, "", result.Code)
+		return
+	}
 	select {
 	case <-d.delivered:
 	case <-down.ctx.Done():
@@ -458,6 +520,10 @@ func (c *upstreamConnection) reply(u *upstreams, down *downstream, f frame, wire
 	u.mu.Lock()
 	current := c.owner.clients[down.consumer.ID] == down && c.owner.connection == c && down.ctx.Err() == nil
 	u.mu.Unlock()
+	if down.responsePolicyVersion.Load() != d.responderPolicyVersion {
+		u.s.queueEvent(d.event, down.consumer.ID, auditDownRX, "rejected", reasonConsumerPolicyChanged, "", result.Code)
+		return
+	}
 	if !current || !time.Now().Before(d.deadline) || !c.removeDelivery(id, d) {
 		return
 	}

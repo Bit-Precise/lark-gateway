@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/Bit-Precise/lark-gateway"
+	"github.com/Bit-Precise/lark-gateway/internal/workqueue"
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/google/uuid"
 )
@@ -46,7 +47,8 @@ type Server struct {
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
 	eventAudit    chan eventAuditEntry
-	chatRuleQueue chan chatRuleJob
+	chatRuleQueue *workqueue.Queue[chatRuleJob]
+	reactionQueue *workqueue.Queue[reactionJob]
 	chatRuleWake  chan struct{}
 	eventRawBytes atomic.Int64
 	policyMu      sync.Mutex // Serializes persisted consumer changes and runtime connection changes.
@@ -89,9 +91,10 @@ func newServer(parent context.Context, c Config, client *http.Client, transport 
 	s := &Server{config: c, db: db, client: client, transport: transport, ctx: ctx, cancel: cancel,
 		routes: http.NewServeMux(), limits: newCredentialLimits(), chats: newChatCache()}
 	s.eventAudit = make(chan eventAuditEntry, 8192)
-	s.chatRuleQueue = make(chan chatRuleJob, 256)
 	s.chatRuleWake = make(chan struct{}, 1)
 	s.upstream = newUpstreams(s)
+	s.chatRuleQueue = workqueue.New(ctx, 1, 256, s.persistChatRuleJob)
+	s.reactionQueue = workqueue.New(ctx, reactionWorkers, reactionQueueSize, s.processReaction)
 	if err := s.upstream.load(); err != nil {
 		s.Close()
 		return nil, err
@@ -123,7 +126,6 @@ func newServer(parent context.Context, c Config, client *http.Client, transport 
 	s.management()
 	slog.Info("loaded Feishu OpenAPI permissions", "version", permissionSetVersion, "routes", openAPIRouteCount, "event_types", supportedEventTypeCount)
 	s.wg.Go(s.writeEventAudit)
-	s.wg.Go(s.persistChatRuleJobs)
 	s.wg.Go(s.runChatRules)
 	s.wg.Go(s.maintenance)
 	return s, nil
@@ -138,6 +140,8 @@ func (s *Server) Close() error {
 	s.policyMu.Lock()
 	s.policyMu.Unlock()
 	s.upstream.close()
+	s.reactionQueue.Close()
+	s.chatRuleQueue.Close()
 	close(s.eventAudit)
 	s.wg.Wait()
 	s.transport.CloseIdleConnections()

@@ -205,45 +205,53 @@ func (s *Server) updateConsumer(w http.ResponseWriter, r *http.Request, u user) 
 	if err := decode(w, r, &input); err != nil {
 		return err
 	}
+	c, err := s.saveConsumerUpdate(r, u, input)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, 200, c)
+	return nil
+}
+
+func (s *Server) saveConsumerUpdate(r *http.Request, u user, input consumerChanges) (consumerView, error) {
 	ctx := r.Context()
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return consumerView{}, err
 	}
 	defer tx.Rollback()
 	c, err := authorizedConsumer(r, tx, u, false, false)
 	if err != nil {
-		return err
+		return consumerView{}, err
 	}
 	previous := c
 	if err := input.apply(&c, false); err != nil {
-		return err
+		return consumerView{}, err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE consumers SET name=$1,status=$2,allow_response=$3,event_types=$4,scopes=$5,allowed_chat_ids=$6,allowed_chat_rules=$7 WHERE id=$8`,
 		c.Name, c.Status, c.AllowResponse, jsonText(c.EventTypes), jsonText(c.Scopes), jsonText(c.AllowedChats), jsonText(c.AllowedChatRules), c.ID)
 	if isUnique(err) {
-		return errUplink
+		return consumerView{}, errUplink
 	}
 	if err != nil {
-		return err
+		return consumerView{}, err
 	}
 	if c.Status == "disabled" && previous.Status != "disabled" {
 		if err := revokeTokens(ctx, tx, c.ID); err != nil {
-			return err
+			return consumerView{}, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return consumerView{}, err
 	}
 	if previous.Status != c.Status || previous.AllowResponse != c.AllowResponse || !slices.Equal(previous.EventTypes, c.EventTypes) ||
 		!slices.Equal(previous.Scopes, c.Scopes) || (previous.AllowedChats == nil) != (c.AllowedChats == nil) ||
 		!slices.Equal(previous.AllowedChats, c.AllowedChats) {
-		s.upstream.revokeConsumer(c.AppUUID, c.ID)
+		s.upstream.invalidateConsumer(c.AppUUID, c.ID, previous.Status != c.Status)
 	}
-	writeJSON(w, 200, c)
-	return nil
+	return c, nil
 }
 
 func revokeTokens(ctx context.Context, tx *sql.Tx, id string) error {
@@ -283,7 +291,7 @@ func (s *Server) changeConsumerSecret(w http.ResponseWriter, r *http.Request, u 
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.upstream.revokeConsumer(c.AppUUID, c.ID)
+	s.upstream.invalidateConsumer(c.AppUUID, c.ID, true)
 	if remove {
 		writeJSON(w, 204, nil)
 	} else {

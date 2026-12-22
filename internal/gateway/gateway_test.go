@@ -16,6 +16,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -774,6 +775,112 @@ func TestWebSocketFramesAndRevocation(t *testing.T) {
 	}
 	if disabled := call(t, g, "GET", api+"/admin"+path, "admin", "", 200); disabled["state"] != "disabled" || disabled["connection"] != nil {
 		t.Fatal("disabled consumer still has an active connection", disabled)
+	}
+}
+
+func TestConsumerUpdateKeepsSocketAndQueuedEvents(t *testing.T) {
+	g, upstream, ctx := startChatRuleTest(t, http.NotFound)
+	id, secret := addConsumer(t, g, `{"consumer_name":"live policy","event_types":["example.before","im.message.receive_v1"],"scopes":["im:message.group_msg"],"allow_websocket_response":true}`, 201)
+	client := connectChatRuleSubscriber(t, g, ctx, secret)
+	read := func(ws *websocket.Conn, id string) frame {
+		t.Helper()
+		_, wire, err := ws.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := decodeFrame(wire)
+		if err != nil || f.get("message_id") != id {
+			t.Fatalf("expected %s, got %s: %v", id, f.get("message_id"), err)
+		}
+		return f
+	}
+	wait := func(ready func() bool) {
+		t.Helper()
+		for !ready() {
+			select {
+			case <-ctx.Done():
+				t.Fatal("condition did not become true")
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	audited := func(id, stage, reason string) bool {
+		t.Helper()
+		var exists bool
+		err := g.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM event_audit
+ WHERE data->>'event_id'=$1 AND data->>'stage'=$2 AND COALESCE(data->>'reason_code','')=$3)`, id, stage, reason).Scan(&exists)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return exists
+	}
+	sendChatRuleEvent(t, ctx, upstream, "pending-response", "pending-response", "example.before", nil)
+	staleACK := read(client, "pending-response")
+	staleACK.payload = []byte(`{"code":200}`)
+	staleACK.headers = append(staleACK.headers, header{"biz_rt", "1"})
+
+	app, err := lookupApp(ctx, g.db, testApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.upstream.mu.Lock()
+	down := g.upstream.apps[app.ID].clients[id]
+	g.upstream.mu.Unlock()
+	// Occupy the socket writer until after the policy update has completed.
+	writer, err := down.ws.Writer(ctx, websocket.MessageBinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resume := sync.OnceValue(writer.Close)
+	defer resume()
+	sendChatRuleEvent(t, ctx, upstream, "queued-event", "queued-event", "example.before", nil)
+	wait(func() bool { return audited("queued-event", auditUpRX, "") })
+
+	path := api + "/admin/apps/" + testApp + "/consumers/" + id
+	call(t, g, "PATCH", path, "admin", `{
+		"event_types":["example.after","im.message.receive_v1"],
+		"scopes":["im:message.p2p_msg:readonly"],
+		"allow_websocket_response":false
+	}`, 200)
+	if err := resume(); err != nil {
+		t.Fatal(err)
+	}
+	// Closing the manually acquired writer emits an empty binary message.
+	if _, wire, err := client.Read(ctx); err != nil || len(wire) != 0 {
+		t.Fatalf("expected empty message from test writer, got %x: %v", wire, err)
+	}
+	read(client, "queued-event")
+	if err := client.Write(ctx, websocket.MessageBinary, staleACK.bytes()); err != nil {
+		t.Fatal(err)
+	}
+	wait(func() bool { return audited("pending-response", auditDownRX, reasonConsumerPolicyChanged) })
+
+	sendChatRuleEvent(t, ctx, upstream, "old-subscription", "old-subscription", "example.before", nil)
+	sendChatRuleEvent(t, ctx, upstream, "old-scope", "old-scope", messageReceiveEvent, map[string]any{
+		"sender":  map[string]string{"sender_type": "user"},
+		"message": map[string]string{"chat_type": "group", "chat_id": "oc_alpha"},
+	})
+	sendChatRuleEvent(t, ctx, upstream, "new-subscription", "new-subscription", "example.after", nil)
+	read(client, "new-subscription")
+	for _, id := range []string{"old-subscription", "old-scope", "new-subscription"} {
+		if ack := read(upstream, id); ack.get("biz_rt") == "" || string(ack.payload) != `{"code":200}` {
+			t.Fatalf("expected local ACK for %s, got %s", id, ack.payload)
+		}
+	}
+	call(t, g, "PATCH", path, "admin", `{"allow_websocket_response":true}`, 200)
+	sendChatRuleEvent(t, ctx, upstream, "new-response", "new-response", "example.after", nil)
+	currentACK := read(client, "new-response")
+	currentACK.payload = []byte(`{"code":200}`)
+	currentACK.headers = append(currentACK.headers, header{"biz_rt", "5"})
+	if err := client.Write(ctx, websocket.MessageBinary, currentACK.bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if ack := read(upstream, "new-response"); !bytes.Equal(ack.bytes(), currentACK.bytes()) {
+		t.Fatalf("response was not forwarded after the policy update: %s", ack.payload)
+	}
+	call(t, g, "PATCH", path, "admin", `{"status":"disabled"}`, 200)
+	if _, _, err := client.Read(ctx); err == nil || ctx.Err() != nil {
+		t.Fatal("disabled consumer still has an active WebSocket")
 	}
 }
 

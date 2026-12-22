@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Bit-Precise/lark-gateway/internal/workqueue"
 	"github.com/coder/websocket"
 )
 
@@ -660,6 +661,22 @@ func TestStaticChatEventsAndAudit(t *testing.T) {
 	send("marker", "example.event", "", "")
 	read(firstWS, "marker")
 	read(otherWS, "marker")
+	for {
+		var skipped bool
+		err := g.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM event_audit
+ WHERE consumer_id=$1 AND data->>'event_id'='reaction-unresolved' AND data->>'reason_code'=$2)`, first, chatScopeDenied).Scan(&skipped)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if skipped {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("unresolved reaction was not skipped")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 	if messageLookups.Load() != 3 || chatLookups.Load() != 1 {
 		t.Fatal("failed lookup should skip the reaction and malformed IDs should not reach Feishu")
 	}
@@ -703,9 +720,9 @@ func TestStaticChatEventsAndAudit(t *testing.T) {
 	call(t, g, "GET", path+"/events/reaction-cold", "maintainer", "", 404)
 	admin := api + "/admin/apps/" + testApp + "/consumers/" + first
 	call(t, g, "PATCH", admin, "admin", `{"allowed_chat_ids":[]}`, 200)
-	if _, _, err := firstWS.Read(ctx); err == nil || ctx.Err() != nil {
-		t.Fatal("revoked WebSocket was not disconnected")
-	}
+	send("revoked-group", messageReceiveEvent, "oc_alpha", "group")
+	send("after-update", "example.event", "", "")
+	read(firstWS, "after-update")
 	call(t, g, "GET", path+"/events/alpha", "maintainer", "", 404)
 	call(t, g, "GET", path+"/events/alpha-im.message.recalled_v1", "maintainer", "", 404)
 	call(t, g, "GET", path+"/events/reaction-cached", "maintainer", "", 404)
@@ -713,6 +730,132 @@ func TestStaticChatEventsAndAudit(t *testing.T) {
 	call(t, g, "GET", path+"/events/p2p", "maintainer", "", 200)
 	call(t, g, "GET", path+"/events/unknown", "maintainer", "", 200)
 	call(t, g, "GET", api+"/admin/events/alpha", "admin", "", 200)
+}
+
+func TestReactionLookupKeepsReadingAndUsesCurrentAllowlist(t *testing.T) {
+	const reactionAdded = "im.message.reaction.created_v1"
+	started, release := make(chan struct{}), make(chan struct{})
+	g, upstream, ctx := startChatRuleTest(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != messageListPath+"/om_slow" {
+			http.NotFound(w, r)
+			return
+		}
+		close(started)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{
+			"items": []map[string]string{{"message_id": "om_slow", "chat_id": "oc_alpha"}},
+		}})
+	})
+	newSubscriber := func(name string) (string, string) {
+		t.Helper()
+		return addConsumer(t, g, jsonText(map[string]any{
+			"consumer_name": name, "allowed_chat_ids": []string{"oc_alpha"},
+			"event_types": []string{messageReceiveEvent, reactionAdded},
+			"scopes":      []string{"im:message.group_msg", "im:message.reactions:read"},
+		}), 201)
+	}
+	currentID, currentSecret := newSubscriber("current")
+	_, otherSecret := newSubscriber("other")
+	current := connectChatRuleSubscriber(t, g, ctx, currentSecret)
+	other := connectChatRuleSubscriber(t, g, ctx, otherSecret)
+	read := func(ws *websocket.Conn, want string) frame {
+		t.Helper()
+		_, wire, err := ws.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := decodeFrame(wire)
+		if err != nil || f.get("message_id") != want {
+			t.Fatalf("expected %s, got %s: %v", want, f.get("message_id"), err)
+		}
+		return f
+	}
+	readACK := func(want string) {
+		t.Helper()
+		f := read(upstream, want)
+		if f.get("biz_rt") == "" || string(f.payload) != `{"code":200}` {
+			t.Fatalf("invalid ACK for %s: %s", want, f.payload)
+		}
+	}
+	sendMessage := func(id, chat string) {
+		t.Helper()
+		sendChatRuleEvent(t, ctx, upstream, id, id, messageReceiveEvent, map[string]any{
+			"sender":  map[string]string{"sender_type": "user"},
+			"message": map[string]string{"chat_type": "group", "chat_id": chat, "message_id": "om_" + id},
+		})
+	}
+	sendChatRuleEvent(t, ctx, upstream, "slow", "slow", reactionAdded, map[string]any{"message_id": "om_slow"})
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("Feishu lookup did not start")
+	}
+	sendMessage("ordinary", "oc_alpha")
+	readACK("ordinary")
+	read(current, "ordinary")
+	read(other, "ordinary")
+
+	admin := api + "/admin/apps/" + testApp + "/consumers/" + currentID
+	call(t, g, "PATCH", admin, "admin", `{"allowed_chat_ids":["oc_beta"]}`, 200)
+	close(release)
+	readACK("slow")
+	read(other, "slow")
+	sendMessage("marker", "oc_beta")
+	read(current, "marker")
+}
+
+func TestReactionQueueFullSkipsRestrictedConsumers(t *testing.T) {
+	const reactionAdded = "im.message.reaction.created_v1"
+	g, upstream, ctx := startChatRuleTest(t, http.NotFound)
+	// Fill the reaction queue without relying on HTTP request timing.
+	g.reactionQueue.Close()
+	started := make(chan struct{})
+	g.reactionQueue = workqueue.New(g.ctx, 1, 1, func(ctx context.Context, _ reactionJob) {
+		close(started)
+		<-ctx.Done()
+	})
+	if !g.reactionQueue.TrySubmit(ctx, reactionJob{}) {
+		t.Fatal("could not occupy the reaction worker")
+	}
+	<-started
+	if !g.reactionQueue.TrySubmit(ctx, reactionJob{}) {
+		t.Fatal("could not fill the reaction queue")
+	}
+	newSubscriber := func(name string, chats []string) *websocket.Conn {
+		t.Helper()
+		_, secret := addConsumer(t, g, jsonText(map[string]any{
+			"consumer_name": name, "allowed_chat_ids": chats,
+			"event_types": []string{reactionAdded, "example.event"},
+			"scopes":      []string{"im:message.reactions:read"},
+		}), 201)
+		return connectChatRuleSubscriber(t, g, ctx, secret)
+	}
+	restricted := newSubscriber("restricted", []string{"oc_alpha"})
+	unrestricted := newSubscriber("unrestricted", nil)
+	sendChatRuleEvent(t, ctx, upstream, "overflow", "overflow", reactionAdded, map[string]any{"message_id": "om_overflow"})
+	sendChatRuleEvent(t, ctx, upstream, "marker", "marker", "example.event", nil)
+	read := func(ws *websocket.Conn, want string) frame {
+		t.Helper()
+		_, wire, err := ws.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := decodeFrame(wire)
+		if err != nil || f.get("message_id") != want {
+			t.Fatalf("expected %s, got %s: %v", want, f.get("message_id"), err)
+		}
+		return f
+	}
+	if ack := read(upstream, "overflow"); string(ack.payload) != `{"code":200}` {
+		t.Fatalf("invalid overflow ACK: %s", ack.payload)
+	}
+	read(unrestricted, "overflow")
+	read(unrestricted, "marker")
+	read(restricted, "marker")
 }
 
 func TestChatReadUnitValidationAndUpstreamMapping(t *testing.T) {

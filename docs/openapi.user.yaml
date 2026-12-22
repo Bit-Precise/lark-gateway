@@ -391,8 +391,10 @@ paths:
       description: |
         consumer_name 可以修改。路径中的 consumerId 始终使用创建时分配的 UUID。
         提供的数组整组替换。切换允许上行的消费者时，先关闭原消费者的 allow_websocket_response，
-        再为目标消费者开启。WebSocket 授权变化后，关闭此消费者现有连接并撤销未兑换
-        的 ticket。将 status 设为 disabled 时，也会撤销该消费者的 token。
+        再为目标消费者开启。更新事件订阅、scopes、回包开关或群白名单后，现有 WebSocket
+        继续使用。已经获准入队的事件继续发送，之后入队的事件按新配置鉴权。
+        旧配置下未处理的回包失效，未兑换的 ticket 被撤销。
+        将 status 设为 disabled 时，关闭连接并撤销该消费者的 token。
         HTTP 调用使用更新后的 scopes。
         已经提交给飞书的请求可能继续执行。
       security:
@@ -1392,8 +1394,8 @@ components:
           - $.event.sender.sender_id.user_id
         reason_code:
           type: string
-          description: 由网关生成的原因码。投递成功但省略了字段时为 fields_redacted，跳过或失败时可能为 scope_denied、chat_scope_denied、consumer_offline
-            或 ack_timeout。
+          description: 由网关生成的原因码。投递时省略字段为 fields_redacted，拒绝旧配置下的回包时为 consumer_policy_changed。其他原因包括 scope_denied、chat_scope_denied、consumer_offline
+            和 ack_timeout。
     EventAuditResult:
       type: string
       enum:
