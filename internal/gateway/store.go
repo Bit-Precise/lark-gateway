@@ -46,8 +46,16 @@ CREATE TABLE IF NOT EXISTS consumers (
 	event_types TEXT NOT NULL, scopes TEXT NOT NULL, deleted_at TEXT
 );
 ALTER TABLE consumers ADD COLUMN IF NOT EXISTS allowed_chat_ids TEXT NOT NULL DEFAULT 'null';
+ALTER TABLE consumers ADD COLUMN IF NOT EXISTS allowed_chat_rules TEXT NOT NULL DEFAULT '[]';
 CREATE INDEX IF NOT EXISTS consumers_app ON consumers(app_uuid,id);
 CREATE UNIQUE INDEX IF NOT EXISTS consumer_response ON consumers(app_uuid) WHERE allow_response AND status <> 'deleted';
+CREATE TABLE IF NOT EXISTS chat_rule_jobs (
+	app_uuid TEXT NOT NULL REFERENCES apps(id), event_key TEXT NOT NULL, chat_id TEXT NOT NULL,
+	credential_version INTEGER NOT NULL, consumers TEXT NOT NULL,
+	available_at BIGINT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, completed_at BIGINT,
+	PRIMARY KEY (app_uuid,event_key)
+);
+CREATE INDEX IF NOT EXISTS chat_rule_jobs_pending ON chat_rule_jobs(available_at) WHERE completed_at IS NULL;
 CREATE TABLE IF NOT EXISTS members (
 	id TEXT PRIMARY KEY, consumer_id TEXT NOT NULL REFERENCES consumers(id), user_id TEXT NOT NULL REFERENCES users(id),
 	role TEXT NOT NULL CHECK(role IN ('maintainer','developer')), deleted_at TEXT
@@ -205,17 +213,18 @@ type appRow struct {
 }
 
 type consumerRow struct {
-	ID            string   `json:"consumer_id"`
-	AppUUID       string   `json:"-"`
-	AppID         string   `json:"app_id"`
-	AppStatus     string   `json:"-"`
-	Name          string   `json:"consumer_name"`
-	Status        string   `json:"status"`
-	Version       int      `json:"credential_version"`
-	AllowResponse bool     `json:"allow_websocket_response"`
-	EventTypes    []string `json:"event_types"`
-	Scopes        []string `json:"scopes"`
-	AllowedChats  []string `json:"allowed_chat_ids"`
+	ID               string           `json:"consumer_id"`
+	AppUUID          string           `json:"-"`
+	AppID            string           `json:"app_id"`
+	AppStatus        string           `json:"-"`
+	Name             string           `json:"consumer_name"`
+	Status           string           `json:"status"`
+	Version          int              `json:"credential_version"`
+	AllowResponse    bool             `json:"allow_websocket_response"`
+	EventTypes       []string         `json:"event_types"`
+	Scopes           []string         `json:"scopes"`
+	AllowedChats     []string         `json:"allowed_chat_ids"`
+	AllowedChatRules allowedChatRules `json:"allowed_chat_rules"`
 }
 
 type consumerView struct {
@@ -242,13 +251,13 @@ func lookupApp(ctx context.Context, db queryer, id string) (appRow, error) {
 	return scanApp(db.QueryRowContext(ctx, `SELECT `+appColumns+` FROM apps a WHERE a.app_id=$1`, id))
 }
 
-const consumerColumns = `c.id,c.app_uuid,a.app_id,a.status,c.name,c.status,c.version,c.allow_response,c.event_types,c.scopes,c.allowed_chat_ids,c.deleted_at`
+const consumerColumns = `c.id,c.app_uuid,a.app_id,a.status,c.name,c.status,c.version,c.allow_response,c.event_types,c.scopes,c.allowed_chat_ids,c.allowed_chat_rules,c.deleted_at`
 const consumerJoin = ` FROM consumers c JOIN apps a ON a.id=c.app_uuid `
 
 func scanConsumer(row scanner) (consumerView, error) {
 	var c consumerView
-	var events, scopes, chats string
-	err := row.Scan(&c.ID, &c.AppUUID, &c.AppID, &c.AppStatus, &c.Name, &c.Status, &c.Version, &c.AllowResponse, &events, &scopes, &chats, &c.DeletedAt)
+	var events, scopes, chats, rules string
+	err := row.Scan(&c.ID, &c.AppUUID, &c.AppID, &c.AppStatus, &c.Name, &c.Status, &c.Version, &c.AllowResponse, &events, &scopes, &chats, &rules, &c.DeletedAt)
 	if err != nil {
 		return c, err
 	}
@@ -258,8 +267,10 @@ func scanConsumer(row scanner) (consumerView, error) {
 	if err := json.Unmarshal([]byte(scopes), &c.Scopes); err != nil {
 		return c, err
 	}
-	err = json.Unmarshal([]byte(chats), &c.AllowedChats)
-	return c, err
+	if err := json.Unmarshal([]byte(chats), &c.AllowedChats); err != nil {
+		return c, err
+	}
+	return c, json.Unmarshal([]byte(rules), &c.AllowedChatRules)
 }
 
 func lookupConsumer(ctx context.Context, db queryer, app, consumer string) (consumerView, error) {

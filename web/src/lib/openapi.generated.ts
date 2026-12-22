@@ -1161,11 +1161,41 @@ export interface components {
          *     启用时 allow_websocket_response 须为 false。更新时数组整组替换，省略字段保留原值。
          */
         AllowedChatIds: components["schemas"]["ChatId"][] | null;
+        /**
+         * @description 同一规则的所有条件均须满足，任意一条启用的规则匹配即可追加群 ID。
+         *     网关收到所属应用的 im.chat.member.bot.added_v1 后，读取 event.chat_id，再查询该群当前的机器人列表。
+         *     该事件也可能由其他机器人进群触发。网关使用飞书应用身份读取群机器人列表。
+         *     启用规则时 allowed_chat_ids 必须是数组。更新时省略字段保留原规则，传数组整组替换，传空数组清空。
+         *     停用或清空规则后，已经添加的群仍保留在 allowed_chat_ids 中。
+         * @default []
+         */
+        AllowedChatRules: components["schemas"]["AllowedChatRule"][];
+        AllowedChatRule: {
+            name: string;
+            enabled: boolean;
+            conditions: components["schemas"]["ChatRuleCondition"][];
+        };
+        /**
+         * @example {
+         *       "field": "bot_member_open_ids",
+         *       "operator": "contains",
+         *       "value": "ou_a0553eda9014c201e6969b478895c230"
+         *     }
+         */
+        ChatRuleCondition: {
+            /** @constant */
+            field: "bot_member_open_ids";
+            /** @constant */
+            operator: "contains";
+            /** @description 飞书群机器人列表返回的 bot_id。 */
+            value: string;
+        };
         ConsumerPolicy: {
             /** @default false */
             allow_websocket_response?: components["schemas"]["AllowWebSocketResponse"];
             scopes: components["schemas"]["Scopes"];
             allowed_chat_ids?: components["schemas"]["AllowedChatIds"];
+            allowed_chat_rules?: components["schemas"]["AllowedChatRules"];
         };
         CreateConsumer: components["schemas"]["ConsumerPolicy"] & {
             consumer_name: components["schemas"]["ConsumerName"];
@@ -1182,6 +1212,7 @@ export interface components {
             allow_websocket_response?: components["schemas"]["AllowWebSocketResponse"];
             scopes?: components["schemas"]["Scopes"];
             allowed_chat_ids?: components["schemas"]["AllowedChatIds"];
+            allowed_chat_rules?: components["schemas"]["AllowedChatRules"];
         };
         Consumer: components["schemas"]["ConsumerPolicy"] & {
             app_id: components["schemas"]["AppId"];

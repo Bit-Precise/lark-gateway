@@ -31,6 +31,7 @@ import {
   Users,
 } from "lucide-react"
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom"
+import type { components } from "@/lib/openapi.generated"
 import { DateTimeFilter } from "@/components/date-time-filter"
 import { useTheme } from "@/components/theme-provider"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -1122,6 +1123,158 @@ function ChatChoices({
   )
 }
 
+type ChatRule = components["schemas"]["AllowedChatRule"]
+
+function ChatRulesEditor({ initial }: { initial: ChatRule[] }) {
+  const nextRule = useRef(initial.length)
+  const [rules, setRules] = useState(() =>
+    initial.map((rule, id) => ({ id, rule }))
+  )
+  const fieldSetId = useId()
+  function updateRule(id: number, change: (rule: ChatRule) => ChatRule) {
+    setRules((value) =>
+      value.map((entry) =>
+        entry.id === id ? { id, rule: change(entry.rule) } : entry
+      )
+    )
+  }
+  const newCondition = (): ChatRule["conditions"][number] => ({
+    field: "bot_member_open_ids",
+    operator: "contains",
+    value: "",
+  })
+
+  return (
+    <FieldSet className="gap-3">
+      <FieldLegend variant="label">入群自动授权规则</FieldLegend>
+      <FieldDescription>
+        收到机器人进群事件时检查该群。满足任意一条启用规则的全部条件后，自动加入白名单。
+      </FieldDescription>
+      <input
+        type="hidden"
+        name="allowed_chat_rules"
+        value={JSON.stringify(rules.map(({ rule }) => rule))}
+      />
+      {rules.map(({ id, rule }) => {
+        const key = fieldSetId + "-" + id
+        return (
+          <div key={id} className="grid gap-3 rounded-md border p-3">
+            <Field>
+              <FieldLabel htmlFor={key + "-name"}>规则名称</FieldLabel>
+              <Input
+                id={key + "-name"}
+                value={rule.name}
+                required
+                maxLength={128}
+                onChange={(event) => {
+                  const name = event.target.value
+                  updateRule(id, (value) => ({ ...value, name }))
+                }}
+              />
+            </Field>
+            <Field orientation="horizontal">
+              <Switch
+                id={key + "-enabled"}
+                checked={rule.enabled}
+                onCheckedChange={(enabled) =>
+                  updateRule(id, (value) => ({ ...value, enabled }))
+                }
+              />
+              <FieldLabel htmlFor={key + "-enabled"}>启用</FieldLabel>
+            </Field>
+            {rule.conditions.map((condition, index) => (
+              <Field key={index}>
+                <FieldLabel htmlFor={key + "-bot-" + index}>
+                  群内机器人 Open ID
+                </FieldLabel>
+                <div className="flex gap-2">
+                  <Input
+                    id={key + "-bot-" + index}
+                    value={condition.value}
+                    placeholder="ou_…"
+                    pattern="ou_[A-Za-z0-9_\-]{1,128}"
+                    required
+                    onChange={(event) => {
+                      const botID = event.target.value
+                      updateRule(id, (value) => ({
+                        ...value,
+                        conditions: value.conditions.map((item, i) =>
+                          i === index ? { ...item, value: botID } : item
+                        ),
+                      }))
+                    }}
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={rule.conditions.length === 1}
+                    onClick={() =>
+                      updateRule(id, (value) => ({
+                        ...value,
+                        conditions: value.conditions.filter(
+                          (_, i) => i !== index
+                        ),
+                      }))
+                    }
+                  >
+                    移除条件
+                  </Button>
+                </div>
+              </Field>
+            ))}
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={rule.conditions.length >= 16}
+                onClick={() =>
+                  updateRule(id, (value) => ({
+                    ...value,
+                    conditions: [...value.conditions, newCondition()],
+                  }))
+                }
+              >
+                添加条件
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() =>
+                  setRules((value) => value.filter((entry) => entry.id !== id))
+                }
+              >
+                移除规则
+              </Button>
+            </div>
+          </div>
+        )
+      })}
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        className="self-start"
+        disabled={rules.length >= 32}
+        onClick={() => {
+          const id = nextRule.current++
+          setRules((value) => [
+            ...value,
+            {
+              id,
+              rule: { name: "", enabled: true, conditions: [newCondition()] },
+            },
+          ])
+        }}
+      >
+        <Plus /> 添加规则
+      </Button>
+    </FieldSet>
+  )
+}
+
 function ConsumerChatAccess({
   api,
   appId,
@@ -1165,6 +1318,7 @@ function ConsumerChatAccess({
           ))}
         </>
       )}
+      <ChatRulesEditor initial={consumer?.allowed_chat_rules ?? []} />
       <Field orientation="horizontal" hidden={restricted}>
         <Switch
           name="respond"
@@ -1177,21 +1331,32 @@ function ConsumerChatAccess({
   )
 }
 
-function consumerPolicy(data: FormData) {
+function consumerPolicy(data: FormData, consumer?: Consumer) {
   const name = String(data.get("name") ?? "")
   if (!name.trim() || Array.from(name).length > 128) {
     throw new Error("消费者名称须包含非空白字符，且最多 128 个字符。")
   }
   const restricted = data.get("restrict_chats") === "on"
+  const rules = JSON.parse(
+    String(data.get("allowed_chat_rules") ?? "[]")
+  ) as ChatRule[]
+  if (!restricted && rules.some((rule) => rule.enabled)) {
+    throw new Error("请先开启群聊白名单，再启用入群自动授权规则。")
+  }
+  const chatIDs = restricted
+    ? data.getAll("allowed_chat_ids").map(String)
+    : null
+  const chatIDsChanged =
+    !consumer ||
+    JSON.stringify(chatIDs) !== JSON.stringify(consumer.allowed_chat_ids)
   return {
     consumer_name: name,
     status: selectedStatus(data),
     scopes: data.getAll("scopes").map(String),
     event_types: data.getAll("events").map(String),
     allow_websocket_response: !restricted && data.get("respond") === "on",
-    allowed_chat_ids: restricted
-      ? data.getAll("allowed_chat_ids").map(String)
-      : null,
+    ...(chatIDsChanged ? { allowed_chat_ids: chatIDs } : {}),
+    allowed_chat_rules: rules,
   }
 }
 
@@ -2427,7 +2592,7 @@ export default function Console({
       run: async (data) => {
         await api("adminUpdateConsumer", {
           path: { appId: consumer.app_id, consumerId: consumer.consumer_id },
-          body: consumerPolicy(data),
+          body: consumerPolicy(data, consumer),
         })
         return undefined
       },
@@ -2730,6 +2895,19 @@ export default function Console({
                         ? "按飞书 scopes 授权"
                         : currentConsumer.allowed_chat_ids.join("、") ||
                           "允许访问零个群"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">
+                      入群自动授权规则
+                    </div>
+                    <div className="wrap-anywhere">
+                      {currentConsumer.allowed_chat_rules
+                        ?.map(
+                          (rule) =>
+                            rule.name + (rule.enabled ? "" : "（已停用）")
+                        )
+                        .join("、") || "—"}
                     </div>
                   </div>
                 </CardContent>

@@ -298,6 +298,9 @@ func (s *Server) maintenance() {
 				slog.Error("prune audit", "table", table)
 			}
 		}
+		if _, err := s.db.ExecContext(s.ctx, "DELETE FROM chat_rule_jobs WHERE completed_at<$1", limit/int64(time.Second)); err != nil && s.ctx.Err() == nil {
+			slog.Error("prune completed chat rule jobs")
+		}
 		s.db.ExecContext(s.ctx, "DELETE FROM tenant_tokens WHERE expires<=$1", time.Now().Unix())
 		s.db.ExecContext(s.ctx, "DELETE FROM browser_sessions WHERE expires<=$1", time.Now().Unix())
 		select {
