@@ -503,9 +503,36 @@ func TestBatchMessageRead(t *testing.T) {
 }
 
 func TestStaticChatEventsAndAudit(t *testing.T) {
+	const reactionAdded = "im.message.reaction.created_v1"
+	const reactionRemoved = "im.message.reaction.deleted_v1"
+	directChatEvents := []string{
+		"im.chat.updated_v1", "im.chat.disbanded_v1",
+		botAddedEvent, "im.chat.member.bot.deleted_v1",
+		"im.chat.member.user.added_v1", "im.chat.member.user.deleted_v1", "im.chat.member.user.withdrawn_v1",
+		"im.message.recalled_v1",
+	}
 	peer := make(chan *websocket.Conn, 1)
+	var messageLookups, chatLookups atomic.Int32
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case testTenantPath:
+			writeJSON(w, 200, map[string]any{"code": 0, "tenant_access_token": "mock-token", "expire": 7200})
+		case messageListPath + "/om_old", messageListPath + "/om_private":
+			messageLookups.Add(1)
+			id := strings.TrimPrefix(r.URL.Path, messageListPath+"/")
+			chatID := "oc_beta"
+			if id == "om_private" {
+				chatID = "oc_direct"
+			}
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{
+				"items": []map[string]string{{"message_id": id, "chat_id": chatID}},
+			}})
+		case messageListPath + "/om_missing":
+			messageLookups.Add(1)
+			writeJSON(w, 200, map[string]any{"code": 230002})
+		case chatListPath + "/oc_direct":
+			chatLookups.Add(1)
+			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]string{"chat_mode": "p2p"}})
 		case "/callback/ws/endpoint":
 			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{
 				"URL": "ws://" + r.Host + "/socket?device_id=upstream&service_id=1001", "ClientConfig": clientConfig{30, -1, 5, 3},
@@ -540,7 +567,8 @@ func TestStaticChatEventsAndAudit(t *testing.T) {
 	add := func(chat string) (string, *websocket.Conn) {
 		t.Helper()
 		id, secret := addConsumer(t, g, jsonText(map[string]any{"consumer_name": chat,
-			"event_types": []string{messageReceiveEvent, "example.event"}, "scopes": []string{"im:message.group_msg", "im:message.p2p_msg"},
+			"event_types":      append([]string{messageReceiveEvent, "example.event", reactionAdded, reactionRemoved}, directChatEvents...),
+			"scopes":           []string{"im:message.group_msg", "im:message.p2p_msg", "im:message:readonly", "im:chat"},
 			"allowed_chat_ids": []string{chat}, "maintainer_user_ids": []string{maintainer}}), 201)
 		for {
 			info := call(t, g, "POST", "/callback/ws/endpoint", "", jsonText(map[string]string{"AppID": testApp, "AppSecret": secret}), 200)
@@ -564,11 +592,17 @@ func TestStaticChatEventsAndAudit(t *testing.T) {
 	_, otherWS := add("oc_beta")
 	send := func(id, kind, chat, chatType string) {
 		t.Helper()
+		event := map[string]any{"chat_id": chat, "message_id": "om_recalled"}
+		if kind == messageReceiveEvent {
+			event = map[string]any{"sender": map[string]string{"sender_type": "user"},
+				"message": map[string]string{"chat_id": chat, "chat_type": chatType,
+					"message_id": "om_" + id, "thread_id": "omt_" + id}}
+		} else if isMessageReactionEvent(kind) {
+			event = map[string]any{"message_id": chat}
+		}
 		payload := jsonText(map[string]any{
 			"header": map[string]string{"event_type": kind, "event_id": id},
-			"event": map[string]any{"sender": map[string]string{"sender_type": "user"},
-				"message": map[string]string{"chat_id": chat, "chat_type": chatType,
-					"message_id": "om_" + id, "thread_id": "omt_" + id}},
+			"event":  event,
 		})
 		msg := frame{service: 1001, method: 1, headers: []header{{"type", "event"}, {"message_id", id}}, payload: []byte(payload)}
 		if err := upstreamWS.Write(ctx, websocket.MessageBinary, msg.bytes()); err != nil {
@@ -596,6 +630,39 @@ func TestStaticChatEventsAndAudit(t *testing.T) {
 	read(otherWS, "unknown")
 	read(firstWS, "alpha")
 	read(otherWS, "beta")
+	for _, kind := range directChatEvents {
+		send("alpha-"+kind, kind, "oc_alpha", "")
+		send("beta-"+kind, kind, "oc_beta", "")
+		read(firstWS, "alpha-"+kind)
+		read(otherWS, "beta-"+kind)
+	}
+	send("reaction-cached", reactionAdded, "om_alpha", "")
+	read(firstWS, "reaction-cached")
+	if messageLookups.Load() != 0 || chatLookups.Load() != 0 {
+		t.Fatal("reaction with cached message and chat type queried Feishu")
+	}
+	send("reaction-cold", reactionRemoved, "om_old", "")
+	read(otherWS, "reaction-cold")
+	send("reaction-reused", reactionAdded, "om_old", "")
+	read(otherWS, "reaction-reused")
+	if messageLookups.Load() != 1 || chatLookups.Load() != 0 {
+		t.Fatal("old message should be resolved once and reuse the cached group type")
+	}
+	send("reaction-private", reactionRemoved, "om_private", "")
+	read(firstWS, "reaction-private")
+	read(otherWS, "reaction-private")
+	if messageLookups.Load() != 2 || chatLookups.Load() != 1 {
+		t.Fatal("a cold direct-message reaction should look up the message and its chat type")
+	}
+	send("reaction-unresolved", reactionAdded, "om_missing", "")
+	send("reaction-invalid", reactionRemoved, "invalid", "")
+	send("missing-chat", "im.chat.updated_v1", "", "")
+	send("marker", "example.event", "", "")
+	read(firstWS, "marker")
+	read(otherWS, "marker")
+	if messageLookups.Load() != 3 || chatLookups.Load() != 1 {
+		t.Fatal("failed lookup should skip the reaction and malformed IDs should not reach Feishu")
+	}
 	app, err := lookupApp(ctx, g.db, testApp)
 	if err != nil {
 		t.Fatal(err)
@@ -608,7 +675,7 @@ func TestStaticChatEventsAndAudit(t *testing.T) {
 	}
 	path := api + "/apps/" + testApp + "/consumers/" + first
 	for {
-		list := call(t, g, "GET", path+"/events?event_id=alpha", "maintainer", "", 200)
+		list := call(t, g, "GET", path+"/events?event_id=marker", "maintainer", "", 200)
 		if list["total"] == float64(1) {
 			break
 		}
@@ -625,12 +692,24 @@ func TestStaticChatEventsAndAudit(t *testing.T) {
 	call(t, g, "GET", path+"/events/p2p", "maintainer", "", 200)
 	call(t, g, "GET", path+"/events/unknown", "maintainer", "", 200)
 	call(t, g, "GET", path+"/events/beta", "maintainer", "", 404)
+	call(t, g, "GET", path+"/events/alpha-im.message.recalled_v1", "maintainer", "", 200)
+	call(t, g, "GET", path+"/events/beta-im.message.recalled_v1", "maintainer", "", 404)
+	for _, id := range []string{"reaction-cached", "reaction-private"} {
+		detail := call(t, g, "GET", path+"/events/"+id, "maintainer", "", 200)
+		if raw := detail["deliveries"].([]any)[0].(map[string]any)["raw_event"]; raw == nil {
+			t.Fatalf("%s: expected the delivered reaction payload", id)
+		}
+	}
+	call(t, g, "GET", path+"/events/reaction-cold", "maintainer", "", 404)
 	admin := api + "/admin/apps/" + testApp + "/consumers/" + first
 	call(t, g, "PATCH", admin, "admin", `{"allowed_chat_ids":[]}`, 200)
 	if _, _, err := firstWS.Read(ctx); err == nil || ctx.Err() != nil {
 		t.Fatal("revoked WebSocket was not disconnected")
 	}
 	call(t, g, "GET", path+"/events/alpha", "maintainer", "", 404)
+	call(t, g, "GET", path+"/events/alpha-im.message.recalled_v1", "maintainer", "", 404)
+	call(t, g, "GET", path+"/events/reaction-cached", "maintainer", "", 404)
+	call(t, g, "GET", path+"/events/reaction-private", "maintainer", "", 200)
 	call(t, g, "GET", path+"/events/p2p", "maintainer", "", 200)
 	call(t, g, "GET", path+"/events/unknown", "maintainer", "", 200)
 	call(t, g, "GET", api+"/admin/events/alpha", "admin", "", 200)
@@ -934,8 +1013,7 @@ func TestChatReadUnitValidationAndUpstreamMapping(t *testing.T) {
 		}
 	}
 
-	// Event chat scope resolution: only im.message.receive_v1 group messages check allowlist;
-	// P2P and all other events (including other IM and card events) ignore allowed_chat_ids.
+	// Group message IDs are nested, while the selected lifecycle and recall events carry a chat ID directly.
 	for _, tc := range []struct {
 		name, kind string
 		event      map[string]any
@@ -946,8 +1024,10 @@ func TestChatReadUnitValidationAndUpstreamMapping(t *testing.T) {
 		{"p2p message", messageReceiveEvent, map[string]any{"message": map[string]any{"chat_id": "oc_p2p", "chat_type": "p2p"}}, true, ""},
 		{"allowed group message", messageReceiveEvent, map[string]any{"message": map[string]any{"chat_id": "oc_alpha", "chat_type": "group"}}, true, "oc_alpha"},
 		{"denied group message", messageReceiveEvent, map[string]any{"message": map[string]any{"chat_id": "oc_beta", "chat_type": "group"}}, false, "oc_beta"},
-		{"other IM chat event ignored", "im.chat.updated_v1", map[string]any{"chat_id": "oc_beta"}, true, ""},
-		{"recalled message event ignored", "im.message.recalled_v1", map[string]any{"chat_id": "oc_beta", "message_id": "om_other"}, true, ""},
+		{"allowed group update", "im.chat.updated_v1", map[string]any{"chat_id": "oc_alpha"}, true, "oc_alpha"},
+		{"denied recall", "im.message.recalled_v1", map[string]any{"chat_id": "oc_beta", "message_id": "om_other"}, false, "oc_beta"},
+		{"invalid group event chat", "im.chat.disbanded_v1", map[string]any{"chat_id": "invalid"}, false, ""},
+		{"missing group event chat", botAddedEvent, map[string]any{}, false, ""},
 		{"card callback ignored", "card.action.trigger", map[string]any{"host": "im_message", "context": map[string]any{"open_chat_id": "oc_beta"}}, true, ""},
 	} {
 		sc := resolveEventChatScope(tc.kind, tc.event)

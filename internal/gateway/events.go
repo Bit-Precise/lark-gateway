@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"slices"
@@ -11,6 +12,7 @@ import (
 
 const (
 	ackWindow            = 3 * time.Second
+	reactionLookupLimit  = time.Second
 	reasonFieldsRedacted = "fields_redacted"
 )
 
@@ -125,25 +127,34 @@ type eventChatScope struct {
 	chatID     string
 }
 
-// Only group messages on im.message.receive_v1 are gated by allowed_chat_ids.
-// Direct messages and all other event types rely on standard event_types and scopes.
+func isMessageReactionEvent(kind string) bool {
+	return amongst(kind, "im.message.reaction.created_v1", "im.message.reaction.deleted_v1")
+}
+
+// Resolve the chat ID for events that are gated by allowed_chat_ids.
 func resolveEventChatScope(kind string, event map[string]any) eventChatScope {
-	if kind != messageReceiveEvent {
-		return eventChatScope{}
-	}
-	message := objectField(event, "message")
-	switch stringField(message, "chat_type") {
-	case "p2p":
-		return eventChatScope{}
-	case "group":
-		id := stringField(message, "chat_id")
-		if !chatIDPattern.MatchString(id) {
-			return eventChatScope{restricted: true}
+	var id string
+	switch kind {
+	case messageReceiveEvent:
+		message := objectField(event, "message")
+		switch stringField(message, "chat_type") {
+		case "p2p":
+			return eventChatScope{}
+		case "group":
+			id = stringField(message, "chat_id")
 		}
-		return eventChatScope{restricted: true, chatID: id}
+	case "im.chat.updated_v1", "im.chat.disbanded_v1",
+		botAddedEvent, "im.chat.member.bot.deleted_v1",
+		"im.chat.member.user.added_v1", "im.chat.member.user.deleted_v1", "im.chat.member.user.withdrawn_v1",
+		"im.message.recalled_v1":
+		id = stringField(event, "chat_id")
 	default:
+		return eventChatScope{restricted: isMessageReactionEvent(kind)}
+	}
+	if !chatIDPattern.MatchString(id) {
 		return eventChatScope{restricted: true}
 	}
+	return eventChatScope{restricted: true, chatID: id}
 }
 
 func (e eventChatScope) allowedFor(c consumerView) bool {
@@ -151,6 +162,53 @@ func (e eventChatScope) allowedFor(c consumerView) bool {
 		return true
 	}
 	return e.chatID != "" && c.allowsChat(e.chatID)
+}
+
+func (s *Server) resolveReactionChatScope(ctx context.Context, app appRow, kind string, event map[string]any, deadline time.Time) eventChatScope {
+	unknown := eventChatScope{restricted: true}
+	messageID := stringField(event, "message_id")
+	if !messageIDPattern.MatchString(messageID) {
+		return unknown
+	}
+	chatID, hasChat := s.chats.messages.Get(app.resourceKey(messageID))
+	mode, hasMode := s.chats.modes.Get(app.resourceKey(chatID))
+	if !hasChat || !hasMode {
+		// Leave time to enqueue the event and write the upstream ACK. The
+		// caller does not hold the event or consumer policy locks here.
+		ctx, cancel := context.WithDeadline(ctx, time.Now().Add(reactionLookupLimit))
+		defer cancel()
+		ctx, cancelACK := context.WithDeadline(ctx, deadline.Add(-200*time.Millisecond))
+		defer cancelACK()
+		var needed bool
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM consumers
+ WHERE app_uuid=$1 AND status='enabled' AND allowed_chat_ids<>'null' AND event_types::jsonb ? $2)`, app.ID, kind).
+			Scan(&needed); err != nil || !needed {
+			return unknown
+		}
+		token, err := s.upstream.accessToken(ctx, app)
+		if err != nil {
+			return unknown
+		}
+		if !hasChat {
+			var failure *apiError
+			chatID, failure = s.lookupMessageChatID(ctx, app, messageID, token)
+			if failure != nil {
+				return unknown
+			}
+		}
+		var failure *apiError
+		mode, failure = s.lookupChatMode(ctx, app, chatID, token)
+		if failure != nil {
+			return unknown
+		}
+	}
+	if mode == "p2p" {
+		return eventChatScope{}
+	}
+	if isGroupChatMode(mode) && chatIDPattern.MatchString(chatID) {
+		return eventChatScope{restricted: true, chatID: chatID}
+	}
+	return unknown
 }
 
 func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
@@ -190,13 +248,19 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 		eventID = stringField(envelope, "uuid")
 	}
 	rule := eventScopeRules[kind]
-	chatScope := resolveEventChatScope(kind, event)
-	audit := auditEvent{app: c.owner.a, id: newID(), eventType: kind, eventID: eventID,
-		messageID: f.get("message_id"), traceID: f.get("trace_id"), chatID: chatScope.chatID}
-	d := &delivery{event: audit, frame: f, deadline: group.first.Add(ackWindow - 70*time.Millisecond), delivered: make(chan struct{})}
-	if !time.Now().Before(d.deadline) {
+	deadline := group.first.Add(ackWindow - 70*time.Millisecond)
+	if !time.Now().Before(deadline) {
 		return
 	}
+	chatScope := resolveEventChatScope(kind, event)
+	reaction := isMessageReactionEvent(kind)
+	if reaction {
+		chatScope = u.s.resolveReactionChatScope(c.ctx, c.owner.a, kind, event, deadline)
+	}
+	audit := auditEvent{app: c.owner.a, id: newID(), eventType: kind, eventID: eventID,
+		messageID: f.get("message_id"), traceID: f.get("trace_id"), chatID: chatScope.chatID,
+		directChat: reaction && !chatScope.restricted}
+	d := &delivery{event: audit, frame: f, deadline: deadline, delivered: make(chan struct{})}
 	// Read current configurations while administration is excluded, so a
 	// newly revoked connection cannot be queued a frame with its old policy.
 	u.s.policyMu.Lock()

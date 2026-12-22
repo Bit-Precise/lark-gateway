@@ -115,7 +115,7 @@ func TestChatRulesFromBotAddedEvent(t *testing.T) {
 	})
 	create := func(name, rules string, want int) (string, string) {
 		t.Helper()
-		return addConsumer(t, g, `{"consumer_name":"`+name+`","event_types":["im.message.receive_v1"],"scopes":["im:message.group_msg","im:message:send_as_bot"],"allowed_chat_ids":["oc_existing"],"allowed_chat_rules":`+rules+`}`, want)
+		return addConsumer(t, g, `{"consumer_name":"`+name+`","event_types":["im.message.receive_v1","im.chat.member.bot.added_v1"],"scopes":["im:message.group_msg","im:message:send_as_bot","im:chat.members:bot_access"],"allowed_chat_ids":["oc_existing"],"allowed_chat_rules":`+rules+`}`, want)
 	}
 	id, secret := create("match", "["+testChatRule+"]", 201)
 	and := strings.Replace(testChatRule, `"ou_byteoncall"}]`, `"ou_byteoncall"},{"field":"bot_member_open_ids","operator":"contains","value":"ou_missing"}]`, 1)
