@@ -183,6 +183,7 @@ type auditEvent struct {
 	app                                        appRow
 	id, eventType, eventID, messageID, traceID string
 	chatID                                     string
+	directChat                                 bool
 }
 
 const (
@@ -257,6 +258,9 @@ func (s *Server) eventRecord(entry eventAuditEntry) {
 	}
 	if entry.code != 0 {
 		data["ack_code"] = entry.code
+	}
+	if ev.directChat {
+		data["direct_chat"] = true
 	}
 	if len(entry.redactedFields) > 0 {
 		data["redacted_fields"] = entry.redactedFields

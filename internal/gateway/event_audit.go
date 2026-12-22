@@ -118,6 +118,7 @@ type eventAuditStep struct {
 	ID, DeliveryID, AppID, EventID, EventType string
 	ChatID, BotID, RawEvent                   string
 	OriginalDelivered                         bool
+	DirectChat                                bool
 }
 
 type eventAuditDelivery struct {
@@ -163,10 +164,11 @@ func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q audi
 		stepsQuery.args = append(stepsQuery.args, consumer.ID)
 		stepsQuery.filterChats(consumer.AllowedChats)
 	}
-	fields := `(t.data - ARRAY['app_id','delivery_id','event_id','event_type']) ||
+	fields := `(t.data - ARRAY['app_id','delivery_id','event_id','event_type','direct_chat']) ||
  jsonb_strip_nulls(jsonb_build_object('consumer_name',c.name)),
  t.id,COALESCE(t.data->>'delivery_id',''),a.app_id,COALESCE(t.data->>'event_id',''),COALESCE(t.data->>'event_type',''),
  COALESCE(t.data->>'chat_id',''),COALESCE(p.bot_open_id,''),COALESCE(p.payload,''),
+ COALESCE(t.data->>'direct_chat'='true',false),
  ` + eventAuditOriginalDelivered
 	const joins = " LEFT JOIN consumers c ON c.id=t.consumer_id AND c.app_uuid=t.app_uuid" +
 		" LEFT JOIN event_audit_payloads p ON p.audit_id=t.id AND t.consumer_id IS NULL AND t.data->>'stage'='" + auditUpRX + "'"
@@ -174,7 +176,7 @@ func (s *Server) eventAuditDetail(w http.ResponseWriter, r *http.Request, q audi
 		func(row scanner) (eventAuditStep, error) {
 			var step eventAuditStep
 			err := row.Scan(&step.RawMessage, &step.ID, &step.DeliveryID, &step.AppID, &step.EventID, &step.EventType,
-				&step.ChatID, &step.BotID, &step.RawEvent, &step.OriginalDelivered)
+				&step.ChatID, &step.BotID, &step.RawEvent, &step.DirectChat, &step.OriginalDelivered)
 			return step, err
 		})
 	if err != nil {
@@ -237,7 +239,12 @@ func auditPayloadAllowed(consumer consumerView, step eventAuditStep) bool {
 		return false
 	}
 	event := objectField(envelope, "event")
-	if !resolveEventChatScope(step.EventType, event).allowedFor(consumer) {
+	chatScope := resolveEventChatScope(step.EventType, event)
+	if isMessageReactionEvent(step.EventType) {
+		// Reuse the classification saved at delivery, even after the cache expires.
+		chatScope = eventChatScope{restricted: !step.DirectChat, chatID: step.ChatID}
+	}
+	if !chatScope.allowedFor(consumer) {
 		return false
 	}
 	return eventAllowed(consumer, rule, event, step.BotID) && allowFields(consumer.Scopes, envelope, rule, "$", 0)
