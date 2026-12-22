@@ -113,10 +113,14 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	}
 	checkPolicy := func() bool {
 		var current bool
+		// A request evaluated with an older allowlist is still safe after a pure addition.
 		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM tenant_tokens t JOIN consumers c ON c.id=t.consumer_id JOIN apps a ON a.id=c.app_uuid
  WHERE t.hash=$1 AND t.expires>$2 AND t.version=c.version AND c.status='enabled' AND a.status='enabled'
-   AND a.credential_version=$3 AND c.scopes=$4 AND c.allowed_chat_ids=$5)`,
+   AND a.credential_version=$3 AND c.scopes=$4
+   AND CASE WHEN c.allowed_chat_ids=$5 THEN true
+            WHEN c.allowed_chat_ids='null' OR $5='null' THEN false
+            ELSE c.allowed_chat_ids::jsonb @> $5::jsonb END)`,
 			tokenHash, time.Now().Unix(), app.Version, jsonText(consumer.Scopes), jsonText(consumer.AllowedChats)).Scan(&current)
 		if err != nil {
 			respondError(errUnavailable, "failed", "gateway_error")

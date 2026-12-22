@@ -46,6 +46,8 @@ type Server struct {
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
 	eventAudit    chan eventAuditEntry
+	chatRuleQueue chan chatRuleJob
+	chatRuleWake  chan struct{}
 	eventRawBytes atomic.Int64
 	policyMu      sync.Mutex // Serializes persisted consumer changes and runtime connection changes.
 }
@@ -87,6 +89,8 @@ func newServer(parent context.Context, c Config, client *http.Client, transport 
 	s := &Server{config: c, db: db, client: client, transport: transport, ctx: ctx, cancel: cancel,
 		routes: http.NewServeMux(), limits: newCredentialLimits(), chats: newChatCache()}
 	s.eventAudit = make(chan eventAuditEntry, 8192)
+	s.chatRuleQueue = make(chan chatRuleJob, 256)
+	s.chatRuleWake = make(chan struct{}, 1)
 	s.upstream = newUpstreams(s)
 	if err := s.upstream.load(); err != nil {
 		s.Close()
@@ -119,6 +123,8 @@ func newServer(parent context.Context, c Config, client *http.Client, transport 
 	s.management()
 	slog.Info("loaded Feishu OpenAPI permissions", "version", permissionSetVersion, "routes", openAPIRouteCount, "event_types", supportedEventTypeCount)
 	s.wg.Go(s.writeEventAudit)
+	s.wg.Go(s.persistChatRuleJobs)
+	s.wg.Go(s.runChatRules)
 	s.wg.Go(s.maintenance)
 	return s, nil
 }

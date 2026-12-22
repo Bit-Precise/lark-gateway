@@ -327,6 +327,11 @@ func (c *upstreamConnection) receive(u *upstreams, f frame, wire []byte) {
 			c.localACK(u, d, 200, "")
 		}
 	}
+	if kind == botAddedEvent && f.get("type") == "event" {
+		if id := stringField(event, "chat_id"); chatIDPattern.MatchString(id) {
+			u.s.queueChatRuleJob(audit, id, consumers)
+		}
+	}
 }
 
 func (c *upstreamConnection) removeDelivery(id string, d *delivery) bool {

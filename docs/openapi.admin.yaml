@@ -1869,6 +1869,7 @@ components:
         - credential_version
         - allow_websocket_response
         - allowed_chat_ids
+        - allowed_chat_rules
         - event_types
         properties:
           app_id:
@@ -1924,6 +1925,62 @@ components:
           $ref: '#/components/schemas/Scopes'
         allowed_chat_ids:
           $ref: '#/components/schemas/AllowedChatIds'
+        allowed_chat_rules:
+          $ref: '#/components/schemas/AllowedChatRules'
+    AllowedChatRules:
+      type: array
+      maxItems: 32
+      default: []
+      description: |
+        同一规则的所有条件均须满足，任意一条启用的规则匹配即可追加群 ID。
+        网关收到所属应用的 im.chat.member.bot.added_v1 后，读取 event.chat_id，再查询该群当前的机器人列表。
+        该事件也可能由其他机器人进群触发。网关使用飞书应用身份读取群机器人列表。
+        启用规则时 allowed_chat_ids 必须是数组。更新时省略字段保留原规则，传数组整组替换，传空数组清空。
+        停用或清空规则后，已经添加的群仍保留在 allowed_chat_ids 中。
+      items:
+        $ref: '#/components/schemas/AllowedChatRule'
+    AllowedChatRule:
+      type: object
+      additionalProperties: false
+      required:
+      - name
+      - enabled
+      - conditions
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        enabled:
+          type: boolean
+        conditions:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            $ref: '#/components/schemas/ChatRuleCondition'
+    ChatRuleCondition:
+      type: object
+      additionalProperties: false
+      required:
+      - field
+      - operator
+      - value
+      properties:
+        field:
+          type: string
+          const: bot_member_open_ids
+        operator:
+          type: string
+          const: contains
+        value:
+          type: string
+          pattern: ^ou_[A-Za-z0-9_-]{1,128}$
+          description: 飞书群机器人列表返回的 bot_id。
+      example:
+        field: bot_member_open_ids
+        operator: contains
+        value: ou_a0553eda9014c201e6969b478895c230
     AllowedChatIds:
       type:
       - array
@@ -1963,6 +2020,8 @@ components:
           $ref: '#/components/schemas/Scopes'
         allowed_chat_ids:
           $ref: '#/components/schemas/AllowedChatIds'
+        allowed_chat_rules:
+          $ref: '#/components/schemas/AllowedChatRules'
     ResourceStatus:
       type: string
       enum:
