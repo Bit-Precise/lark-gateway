@@ -186,6 +186,7 @@ function Status({ value }: { value: string }) {
     disconnected: "离线",
     maintainer: "维护者",
     developer: "开发者",
+    mocked: "已模拟",
   }
   return (
     <Badge
@@ -975,6 +976,20 @@ function ConsumerBasics({ consumer }: { consumer?: Consumer }) {
         required
       />
       {statusField(consumer?.status)}
+      <Field>
+        <div className="flex items-center gap-3">
+          <Switch
+            name="mock_writes"
+            defaultChecked={consumer?.mock_writes}
+            id="mock-writes"
+            aria-describedby="mock-writes-description"
+          />
+          <FieldLabel htmlFor="mock-writes">Mock 写操作</FieldLabel>
+        </div>
+        <FieldDescription id="mock-writes-description">
+          发送消息、回复消息及更新卡片时返回模拟响应，无需调用飞书。
+        </FieldDescription>
+      </Field>
     </>
   )
 }
@@ -1355,6 +1370,7 @@ function consumerPolicy(data: FormData, consumer?: Consumer) {
     scopes: data.getAll("scopes").map(String),
     event_types: data.getAll("events").map(String),
     allow_websocket_response: !restricted && data.get("respond") === "on",
+    mock_writes: data.get("mock_writes") === "on",
     ...(chatIDsChanged ? { allowed_chat_ids: chatIDs } : {}),
     allowed_chat_rules: rules,
   }
@@ -2887,6 +2903,10 @@ export default function Console({
                         ? "允许"
                         : "关闭"}
                     </div>
+                  </div>
+                  <div>
+                    <div className="text-muted-foreground">Mock 写操作</div>
+                    <div>{currentConsumer.mock_writes ? "开启" : "关闭"}</div>
                   </div>
                   <div>
                     <div className="text-muted-foreground">群聊访问范围</div>

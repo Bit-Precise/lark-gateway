@@ -18,7 +18,7 @@ info:
     所有消费者使用同一套 SDK 握手及 pbbp2 二进制协议。event_types 决定订阅哪些事件，
     allow_websocket_response 决定消费者能否为实际收到的事件向飞书回 ACK 或同步回调结果。
     飞书业务 OpenAPI 根据 HTTP 方法和路径查权限。未启用群白名单时，业务请求原样流式转发。
-    例如 POST /open-apis/im/v1/messages 对应 im:message:send_as_bot 等发消息权限。
+    例如 POST /open-apis/im/v1/messages 对应 im:message:send_as_bot 等发消息权限。消费者可启用 mock_writes 来模拟发送、回复和更新卡片。
     权限表使用飞书公开文档和官方 CLI 定义，覆盖支持 tenant_access_token 且具备权限定义的业务路由。
     缺少明确权限规则的业务请求在消费者凭据认证后透传，由飞书执行原生权限校验。
     启用群白名单时，非群聊路由及单聊按原有 scopes 授权，涉及特定群聊、话题或群消息的 IM 接口及 im.message.receive_v1 群消息事件仅允许访问名单内的群聊。
@@ -161,6 +161,12 @@ x-authorization:
     网关收到 im.chat.member.bot.added_v1 后，用 event.chat_id 查询群机器人列表，评估该飞书应用下消费者的 allowed_chat_rules。
     规则命中时去重追加 allowed_chat_ids。启用规则时要求已启用群白名单，消费者无需订阅此事件。
 
+    消费者启用 mock_writes 时，凭据认证通过的 POST /open-apis/im/v1/messages、
+    POST /open-apis/im/v1/messages/{message_id}/reply 和 PATCH /open-apis/im/v1/messages/{message_id}
+    由网关返回 HTTP 200 和包含 code、msg、data 的模拟响应，code 为 0。网关不会向飞书发起该请求。
+    发送和回复返回以 om_mock_ 开头的模拟 message_id。按该 ID 发起的消息路径请求仅支持模拟回复和更新卡片。
+    更新卡片返回空 data。
+
     WebSocket 使用飞书官方文档和 CLI 事件目录中的 event_type 和订阅身份，
     根据订阅 scope 以及消费者的 event_types 和 scopes 授权。
     支持飞书事件 1.0 的 event.type 与 2.0 的 header.event_type。
@@ -240,7 +246,7 @@ x-audit:
     默认使用请求的直接对端 IP。仅当直接对端是部署侧配置的受信代理时，才使用转发头，
     从右向左跳过受信代理以确定客户端 IP。转发头缺失或无效时使用直接对端 IP。
     请求未提供 User-Agent 时记录 null。凭据缺失或无效的请求不写入请求日志。
-    HTTP 200 表示收到上游 HTTP 响应，飞书业务码仍在原样透传的响应正文中。
+    completed 表示已经透传上游 HTTP 响应，飞书业务码见响应正文。mocked 表示网关返回模拟响应。
     OpenAPI 请求审计仅保存上述 HTTP 元数据。
 
 paths:
@@ -1633,6 +1639,7 @@ paths:
                     - im.message.recalled_v1
                     - card.action.trigger
                   allow_websocket_response: true
+                  mock_writes: false
                   scopes:
                     - 'im:message'
                     - 'im:message.group_at_msg:readonly'
@@ -1650,6 +1657,7 @@ paths:
                   status: enabled
                   event_types: [im.message.receive_v1]
                   allow_websocket_response: false
+                  mock_writes: false
                   allowed_chat_ids: [oc_a0553eda9014c201e6969b478895c230]
                   scopes: ['im:chat:read', 'im:message.group_at_msg:readonly']
       responses:
@@ -1671,6 +1679,7 @@ paths:
                   credential_version: 1
                   event_types: [im.message.receive_v1, im.message.updated_v1, im.message.recalled_v1, card.action.trigger]
                   allow_websocket_response: true
+                  mock_writes: false
                   allowed_chat_ids: null
                   scopes:
                     - 'im:message'
@@ -2382,6 +2391,7 @@ components:
                 event_types: [im.message.receive_v1]
                 scopes: ['im:message.group_at_msg:readonly']
                 allow_websocket_response: false
+                mock_writes: false
                 allowed_chat_ids: [oc_a0553eda9014c201e6969b478895c230]
             total: 1
             page: 1
@@ -2403,6 +2413,7 @@ components:
                 event_types: [im.message.receive_v1]
                 scopes: ['im:message.group_at_msg:readonly']
                 allow_websocket_response: false
+                mock_writes: false
                 allowed_chat_ids: null
                 deleted_at: '2026-12-19T09:00:00Z'
     EventAuditDetails:
@@ -2908,11 +2919,12 @@ components:
           example: /open-apis/im/v1/messages/{messageId}/reply
         status:
           type: string
-          enum: [pending, rejected, completed, failed, unknown]
+          enum: [pending, rejected, completed, mocked, failed, unknown]
           description: |
             网关处理进度及结果。pending 表示请求仍在处理，rejected 表示凭据认证通过后被网关拒绝，
             failed 表示处理或透传失败，unknown 表示网关无法确认结果，例如处理时重启。
             completed 表示 HTTP 透传完成，飞书返回的 HTTP 状态见 upstream_http_status。
+            mocked 表示网关返回了模拟写入响应。
         http_status:
           type: integer
           minimum: 100
@@ -3180,12 +3192,20 @@ components:
         allow_websocket_response:
           $ref: '#/components/schemas/AllowWebSocketResponse'
           default: false
+        mock_writes:
+          $ref: '#/components/schemas/MockWrites'
         scopes:
           $ref: '#/components/schemas/Scopes'
         allowed_chat_ids:
           $ref: '#/components/schemas/AllowedChatIds'
         allowed_chat_rules:
           $ref: '#/components/schemas/AllowedChatRules'
+    MockWrites:
+      type: boolean
+      default: false
+      description: |
+        开启后，网关对发送消息、回复消息和更新卡片返回模拟响应。
+        更新时省略该字段保留原配置。
     CreateConsumer:
       allOf:
         - $ref: '#/components/schemas/ConsumerPolicy'
@@ -3220,6 +3240,8 @@ components:
           $ref: '#/components/schemas/EventTypes'
         allow_websocket_response:
           $ref: '#/components/schemas/AllowWebSocketResponse'
+        mock_writes:
+          $ref: '#/components/schemas/MockWrites'
         scopes:
           $ref: '#/components/schemas/Scopes'
         allowed_chat_ids:
@@ -3230,7 +3252,7 @@ components:
       allOf:
         - $ref: '#/components/schemas/ConsumerPolicy'
         - type: object
-          required: [app_id, consumer_id, consumer_name, status, credential_version, allow_websocket_response, allowed_chat_ids, allowed_chat_rules, event_types]
+          required: [app_id, consumer_id, consumer_name, status, credential_version, allow_websocket_response, mock_writes, allowed_chat_ids, allowed_chat_rules, event_types]
           properties:
             app_id:
               $ref: '#/components/schemas/AppId'

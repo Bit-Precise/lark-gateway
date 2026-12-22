@@ -1014,9 +1014,10 @@ export interface components {
              * @description 网关处理进度及结果。pending 表示请求仍在处理，rejected 表示凭据认证通过后被网关拒绝，
              *     failed 表示处理或透传失败，unknown 表示网关无法确认结果，例如处理时重启。
              *     completed 表示 HTTP 透传完成，飞书返回的 HTTP 状态见 upstream_http_status。
+             *     mocked 表示网关返回了模拟写入响应。
              * @enum {string}
              */
-            status: "pending" | "rejected" | "completed" | "failed" | "unknown";
+            status: "pending" | "rejected" | "completed" | "mocked" | "failed" | "unknown";
             /** @description 网关实际写出的 HTTP 状态。未写出时省略。 */
             http_status?: number;
             /** @description 飞书返回的 HTTP 状态。未收到上游响应时省略。 */
@@ -1197,10 +1198,17 @@ export interface components {
         ConsumerPolicy: {
             /** @default false */
             allow_websocket_response?: components["schemas"]["AllowWebSocketResponse"];
+            mock_writes?: components["schemas"]["MockWrites"];
             scopes: components["schemas"]["Scopes"];
             allowed_chat_ids?: components["schemas"]["AllowedChatIds"];
             allowed_chat_rules?: components["schemas"]["AllowedChatRules"];
         };
+        /**
+         * @description 开启后，网关对发送消息、回复消息和更新卡片返回模拟响应。
+         *     更新时省略该字段保留原配置。
+         * @default false
+         */
+        MockWrites: boolean;
         CreateConsumer: components["schemas"]["ConsumerPolicy"] & {
             consumer_name: components["schemas"]["ConsumerName"];
             event_types: components["schemas"]["EventTypes"];
@@ -1214,6 +1222,7 @@ export interface components {
             status?: components["schemas"]["ResourceStatus"];
             event_types?: components["schemas"]["EventTypes"];
             allow_websocket_response?: components["schemas"]["AllowWebSocketResponse"];
+            mock_writes?: components["schemas"]["MockWrites"];
             scopes?: components["schemas"]["Scopes"];
             allowed_chat_ids?: components["schemas"]["AllowedChatIds"];
             allowed_chat_rules?: components["schemas"]["AllowedChatRules"];
@@ -1411,6 +1420,7 @@ export interface components {
                  *             "im:message.group_at_msg:readonly"
                  *           ],
                  *           "allow_websocket_response": false,
+                 *           "mock_writes": false,
                  *           "allowed_chat_ids": [
                  *             "oc_a0553eda9014c201e6969b478895c230"
                  *           ]
@@ -2732,6 +2742,7 @@ export interface operations {
                      *           "card.action.trigger"
                      *         ],
                      *         "allow_websocket_response": true,
+                     *         "mock_writes": false,
                      *         "allowed_chat_ids": null,
                      *         "scopes": [
                      *           "im:message",

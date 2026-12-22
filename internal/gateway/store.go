@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS consumers (
 );
 ALTER TABLE consumers ADD COLUMN IF NOT EXISTS allowed_chat_ids TEXT NOT NULL DEFAULT 'null';
 ALTER TABLE consumers ADD COLUMN IF NOT EXISTS allowed_chat_rules TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE consumers ADD COLUMN IF NOT EXISTS mock_writes BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS consumers_app ON consumers(app_uuid,id);
 CREATE UNIQUE INDEX IF NOT EXISTS consumer_response ON consumers(app_uuid) WHERE allow_response AND status <> 'deleted';
 CREATE TABLE IF NOT EXISTS chat_rule_jobs (
@@ -221,6 +222,7 @@ type consumerRow struct {
 	Status           string           `json:"status"`
 	Version          int              `json:"credential_version"`
 	AllowResponse    bool             `json:"allow_websocket_response"`
+	MockWrites       bool             `json:"mock_writes"`
 	EventTypes       []string         `json:"event_types"`
 	Scopes           []string         `json:"scopes"`
 	AllowedChats     []string         `json:"allowed_chat_ids"`
@@ -251,13 +253,13 @@ func lookupApp(ctx context.Context, db queryer, id string) (appRow, error) {
 	return scanApp(db.QueryRowContext(ctx, `SELECT `+appColumns+` FROM apps a WHERE a.app_id=$1`, id))
 }
 
-const consumerColumns = `c.id,c.app_uuid,a.app_id,a.status,c.name,c.status,c.version,c.allow_response,c.event_types,c.scopes,c.allowed_chat_ids,c.allowed_chat_rules,c.deleted_at`
+const consumerColumns = `c.id,c.app_uuid,a.app_id,a.status,c.name,c.status,c.version,c.allow_response,c.mock_writes,c.event_types,c.scopes,c.allowed_chat_ids,c.allowed_chat_rules,c.deleted_at`
 const consumerJoin = ` FROM consumers c JOIN apps a ON a.id=c.app_uuid `
 
 func scanConsumer(row scanner) (consumerView, error) {
 	var c consumerView
 	var events, scopes, chats, rules string
-	err := row.Scan(&c.ID, &c.AppUUID, &c.AppID, &c.AppStatus, &c.Name, &c.Status, &c.Version, &c.AllowResponse, &events, &scopes, &chats, &rules, &c.DeletedAt)
+	err := row.Scan(&c.ID, &c.AppUUID, &c.AppID, &c.AppStatus, &c.Name, &c.Status, &c.Version, &c.AllowResponse, &c.MockWrites, &events, &scopes, &chats, &rules, &c.DeletedAt)
 	if err != nil {
 		return c, err
 	}
