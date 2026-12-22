@@ -105,7 +105,7 @@ x-audit:
     默认使用请求的直接对端 IP。仅当直接对端是部署侧配置的受信代理时，才使用转发头，
     从右向左跳过受信代理以确定客户端 IP。转发头缺失或无效时使用直接对端 IP。
     请求未提供 User-Agent 时记录 null。凭据缺失或无效的请求不写入请求日志。
-    HTTP 200 表示收到上游 HTTP 响应，飞书业务码仍在原样透传的响应正文中。
+    completed 表示已经透传上游 HTTP 响应，飞书业务码见响应正文。mocked 表示网关返回模拟响应。
     OpenAPI 请求审计仅保存上述 HTTP 元数据。
 paths:
   /lark-gateway/auth/login:
@@ -1078,6 +1078,7 @@ components:
                 scopes:
                 - im:message.group_at_msg:readonly
                 allow_websocket_response: false
+                mock_writes: false
                 allowed_chat_ids: null
                 deleted_at: '2026-12-19T09:00:00Z'
     ConsumerList:
@@ -1114,6 +1115,7 @@ components:
               scopes:
               - im:message.group_at_msg:readonly
               allow_websocket_response: false
+              mock_writes: false
               allowed_chat_ids:
               - oc_a0553eda9014c201e6969b478895c230
             total: 1
@@ -1251,12 +1253,14 @@ components:
           - pending
           - rejected
           - completed
+          - mocked
           - failed
           - unknown
           description: |
             网关处理进度及结果。pending 表示请求仍在处理，rejected 表示凭据认证通过后被网关拒绝，
             failed 表示处理或透传失败，unknown 表示网关无法确认结果，例如处理时重启。
             completed 表示 HTTP 透传完成，飞书返回的 HTTP 状态见 upstream_http_status。
+            mocked 表示网关返回了模拟写入响应。
         http_status:
           type: integer
           minimum: 100
@@ -1603,6 +1607,7 @@ components:
         - status
         - credential_version
         - allow_websocket_response
+        - mock_writes
         - allowed_chat_ids
         - allowed_chat_rules
         - event_types
@@ -1656,6 +1661,8 @@ components:
         allow_websocket_response:
           $ref: '#/components/schemas/AllowWebSocketResponse'
           default: false
+        mock_writes:
+          $ref: '#/components/schemas/MockWrites'
         scopes:
           $ref: '#/components/schemas/Scopes'
         allowed_chat_ids:
@@ -1733,6 +1740,12 @@ components:
         type: string
         example: im:message:send_as_bot
       description: 采用飞书原生 tenant scope 名称，用于事件投递及业务 OpenAPI 鉴权。
+    MockWrites:
+      type: boolean
+      default: false
+      description: |
+        开启后，网关对发送消息、回复消息和更新卡片返回模拟响应。
+        更新时省略该字段保留原配置。
     AllowWebSocketResponse:
       type: boolean
       description: |
@@ -1751,6 +1764,8 @@ components:
           $ref: '#/components/schemas/EventTypes'
         allow_websocket_response:
           $ref: '#/components/schemas/AllowWebSocketResponse'
+        mock_writes:
+          $ref: '#/components/schemas/MockWrites'
         scopes:
           $ref: '#/components/schemas/Scopes'
         allowed_chat_ids:

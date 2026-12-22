@@ -111,17 +111,17 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		status, result, reason = err.status, outcome, reasonCode
 		writeError(w, r, err)
 	}
-	checkPolicy := func() bool {
+	checkPolicy := func(checkWriteMode bool) bool {
 		var current bool
 		// A request evaluated with an older allowlist is still safe after a pure addition.
 		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM tenant_tokens t JOIN consumers c ON c.id=t.consumer_id JOIN apps a ON a.id=c.app_uuid
  WHERE t.hash=$1 AND t.expires>$2 AND t.version=c.version AND c.status='enabled' AND a.status='enabled'
-   AND a.credential_version=$3 AND c.scopes=$4
+   AND a.credential_version=$3 AND c.scopes=$4 AND (NOT $6 OR c.mock_writes=$7)
    AND CASE WHEN c.allowed_chat_ids=$5 THEN true
             WHEN c.allowed_chat_ids='null' OR $5='null' THEN false
             ELSE c.allowed_chat_ids::jsonb @> $5::jsonb END)`,
-			tokenHash, time.Now().Unix(), app.Version, jsonText(consumer.Scopes), jsonText(consumer.AllowedChats)).Scan(&current)
+			tokenHash, time.Now().Unix(), app.Version, jsonText(consumer.Scopes), jsonText(consumer.AllowedChats), checkWriteMode, consumer.MockWrites).Scan(&current)
 		if err != nil {
 			respondError(errUnavailable, "failed", "gateway_error")
 			return false
@@ -148,15 +148,37 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		respondError(errForbidden, "rejected", "route_denied")
 		return
 	}
-	if route != nil {
-		if route.excluded != "" {
-			respondError(errForbidden, "rejected", "route_denied")
+	if route != nil && route.excluded != "" {
+		respondError(errForbidden, "rejected", "route_denied")
+		return
+	}
+	mockableWrite := isMockableMessageWrite(r.Method, route)
+	if mockableWrite && consumer.MockWrites {
+		data, err := mockMessageWrite(r, p, route.template, consumer, started)
+		if err != nil {
+			respondError(err, "rejected", err.code)
 			return
 		}
-		if !route.allows(consumer.Scopes, p, app.AppID) {
-			respondError(errForbidden, "rejected", "scope_denied")
+		if !checkPolicy(true) {
 			return
 		}
+		noCache(w)
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+		status, result = http.StatusOK, "mocked"
+		msg := "success"
+		if r.Method == http.MethodPatch {
+			msg = "ok"
+		}
+		writeJSON(w, status, map[string]any{"code": 0, "msg": msg, "data": data})
+		return
+	}
+	if strings.HasPrefix(p, messageListPath+"/") && strings.HasPrefix(extractSegment(p, 5), mockMessageIDPrefix) {
+		respondError(errInvalid, "rejected", "mock_message_id")
+		return
+	}
+	if route != nil && !route.allows(consumer.Scopes, p, app.AppID) {
+		respondError(errForbidden, "rejected", "scope_denied")
+		return
 	}
 	var chatPlan chatAccessPlan
 	if consumer.AllowedChats != nil {
@@ -201,7 +223,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// Recheck the binding and policy after a potentially slow upstream token fetch.
-	if !checkPolicy() {
+	if !checkPolicy(false) {
 		return
 	}
 	if consumer.AllowedChats != nil && chatPlan.mode == chatAccessForward {
@@ -219,7 +241,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		} else {
 			delete(record, "chat_id")
 		}
-		if !checkPolicy() {
+		if !checkPolicy(false) {
 			return
 		}
 	}
@@ -248,7 +270,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.policyMu.Lock()
-		if !checkPolicy() {
+		if !checkPolicy(false) {
 			s.policyMu.Unlock()
 			return
 		}
@@ -289,6 +311,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 	if _, ok := up.Header["User-Agent"]; !ok {
 		up.Header["User-Agent"] = nil
 	}
+	if mockableWrite && !checkPolicy(true) {
+		return
+	}
 	response, err := s.transport.RoundTrip(up)
 	if err != nil {
 		respondError(errUnavailable, "failed", "upstream_transport")
@@ -308,7 +333,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.policyMu.Lock()
-	if !checkPolicy() {
+	if !checkPolicy(false) {
 		s.policyMu.Unlock()
 		return
 	}
