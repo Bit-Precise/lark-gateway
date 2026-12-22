@@ -155,6 +155,21 @@ def add_cli_subscriptions(routes, cli_events):
             routes.setdefault(route_key(route), route)
 
 
+def add_cli_message_batch_get(routes):
+    # mget lives in the CLI shortcut source, outside the API catalog. The
+    # gateway previously applied the single-message scope and field policy.
+    single = routes[("GET", "/open-apis/im/v1/messages/{}")]
+    route = {
+        "method": "GET",
+        "path": "/open-apis/im/v1/messages/mget",
+        "source": f"{CLI_SOURCE}shortcuts/im/im_messages_mget.go",
+    }
+    for key in ("scopes", "fields", "request_fields"):
+        if key in single:
+            route[key] = single[key]
+    routes.setdefault(route_key(route), route)
+
+
 def make_reader(cache):
     def read(url):
         file = cache / hashlib.sha256(url.encode()).hexdigest() if cache else None
@@ -585,6 +600,7 @@ def main():
             }:
                 raise RuntimeError(f"Conflicting policy for {key}: {existing} / {route}")
     routes = cli_routes | routes
+    add_cli_message_batch_get(routes)
     if ("POST", "/open-apis/im/v2/chats/search") not in routes:
         raise RuntimeError("Missing Feishu v2 chat search policy")
     events = cli_events | events

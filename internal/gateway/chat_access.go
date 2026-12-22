@@ -24,6 +24,8 @@ const (
 	chatDetailPath     = chatListPath + "/{chat_id}"
 	messageListPath    = "/open-apis/im/v1/messages"
 	messageGetPath     = messageListPath + "/{message_id}"
+	messageBatchPath   = messageListPath + "/mget"
+	maxMessageBatch    = 50
 	chatScopeDenied    = "chat_scope_denied"
 	maxJoinedChatPages = 200
 )
@@ -122,7 +124,7 @@ func classifyChatAccess(r *http.Request, p string, route *routeRule, consumer co
 	tmpl := route.template
 
 	// Intercepted JSON read endpoints that filter items or verify response payloads.
-	if (r.Method == http.MethodGet && amongst(tmpl, chatListPath, chatSearchPath, chatDetailPath, messageListPath, messageGetPath)) ||
+	if (r.Method == http.MethodGet && amongst(tmpl, chatListPath, chatSearchPath, chatDetailPath, messageListPath, messageGetPath, messageBatchPath)) ||
 		(r.Method == http.MethodPost && tmpl == chatSearchV2Path) {
 		read, err := restrictedChatRead(r, p, route, consumer)
 		if err != nil {
@@ -529,6 +531,8 @@ func restrictedChatRead(r *http.Request, p string, route *routeRule, consumer co
 		if !messageIDPattern.MatchString(read.messageID) {
 			return read, errInvalid
 		}
+	case messageBatchPath:
+		keys = []string{"message_ids", "user_id_type", "card_msg_content_type", "with_sender_name"}
 	default:
 		return read, errChatScope
 	}
@@ -537,7 +541,7 @@ func restrictedChatRead(r *http.Request, p string, route *routeRule, consumer co
 		return read, errInvalid
 	}
 	for key, values := range query {
-		if !slices.Contains(keys, key) || len(values) != 1 {
+		if !slices.Contains(keys, key) || (key != "message_ids" && len(values) != 1) {
 			return read, errInvalid
 		}
 	}
@@ -589,6 +593,13 @@ func restrictedChatRead(r *http.Request, p string, route *routeRule, consumer co
 			}
 		default:
 			return read, errChatScope
+		}
+	case messageBatchPath:
+		ids := query["message_ids"]
+		if len(ids) == 0 || len(ids) > maxMessageBatch || slices.ContainsFunc(ids, func(id string) bool {
+			return !messageIDPattern.MatchString(id)
+		}) {
+			return read, errInvalid
 		}
 	}
 	if read.template == chatDetailPath &&
@@ -888,6 +899,11 @@ func (s *Server) executeChatRead(ctx context.Context, app appRow, read chatRead,
 		}
 		return result, nil
 	}
+	if read.template == messageBatchPath {
+		chatID, err := s.verifyBatchMessages(ctx, app, consumer, token, read.query["message_ids"], data)
+		result.chatID = chatID
+		return result, err
+	}
 	items, ok := data["items"].([]any)
 	if !ok && (data["items"] != nil || read.template == messageGetPath) {
 		return result, errChatScope
@@ -953,6 +969,49 @@ func (s *Server) executeChatRead(ctx context.Context, app appRow, read chatRead,
 		}
 	}
 	return result, nil
+}
+
+func (s *Server) verifyBatchMessages(ctx context.Context, app appRow, consumer consumerView, token string, ids []string, data map[string]any) (string, *apiError) {
+	items, ok := data["items"].([]any)
+	if !ok || len(items) > len(ids) {
+		return "", errChatScope
+	}
+	messageChats := make(map[string]string, len(ids))
+	for _, id := range ids {
+		messageChats[id] = ""
+	}
+	verifiedChats := make(map[string]struct{})
+	var auditChatID string
+	for _, value := range items {
+		item, _ := value.(map[string]any)
+		messageID, chatID := stringField(item, "message_id"), stringField(item, "chat_id")
+		previous, requested := messageChats[messageID]
+		if !requested || !chatIDPattern.MatchString(chatID) || (previous != "" && previous != chatID) {
+			return "", errChatScope
+		}
+		messageChats[messageID] = chatID
+		if _, verified := verifiedChats[chatID]; !verified {
+			groupID, err := s.verifyAllowedConversation(ctx, app, consumer, chatID, token, false)
+			if err != nil {
+				return "", err
+			}
+			verifiedChats[chatID] = struct{}{}
+			if auditChatID == "" {
+				auditChatID = groupID
+			}
+		}
+	}
+	// An omitted message leaves its conversation unverified for this consumer.
+	for _, chatID := range messageChats {
+		if chatID == "" {
+			return "", errChatScope
+		}
+	}
+	for _, value := range items {
+		item := value.(map[string]any)
+		s.chats.rememberMessage(app, item, stringField(item, "chat_id"))
+	}
+	return auditChatID, nil
 }
 
 func (s *Server) listAllowedChats(ctx context.Context, app appRow, read chatRead, consumer consumerView, token string, result *chatReadResult) *apiError {

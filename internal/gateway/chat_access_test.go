@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -385,6 +386,94 @@ func TestChatSearchV2ScopesAndAllowlist(t *testing.T) {
 	data := call(t, g, "POST", target, legacy, search, 200)["data"].(map[string]any)
 	if data["total"] != float64(87) || data["page_token"] != "feishu-cursor" || len(data["items"].([]any)) != 4 {
 		t.Fatalf("expected the original v2 response for unrestricted consumers, got %v", data)
+	}
+}
+
+func TestBatchMessageRead(t *testing.T) {
+	message := func(id, chatID string) map[string]any {
+		return map[string]any{"message_id": id, "chat_id": chatID}
+	}
+	fixtures := map[string]map[string]any{
+		"om_first":      message("om_first", "oc_alpha"),
+		"om_second":     message("om_second", "oc_omega"),
+		"om_other":      message("om_other", "oc_beta"),
+		"om_direct":     message("om_direct", "oc_direct"),
+		"om_unexpected": message("om_unrequested", "oc_alpha"),
+		"om_unknown":    message("om_unknown", ""),
+	}
+	var batchCalls atomic.Int32
+	g := startTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ok := func(data map[string]any) { writeJSON(w, 200, map[string]any{"code": 0, "data": data}) }
+		switch r.URL.Path {
+		case testTenantPath:
+			writeJSON(w, 200, map[string]any{"code": 0, "tenant_access_token": "mock-token", "expire": 7200})
+		case chatListPath + "/oc_alpha", chatListPath + "/oc_beta":
+			ok(map[string]any{"chat_mode": "group"})
+		case chatListPath + "/oc_omega":
+			ok(map[string]any{"chat_mode": "topic"})
+		case chatListPath + "/oc_direct":
+			ok(map[string]any{"chat_mode": "p2p"})
+		case messageBatchPath:
+			batchCalls.Add(1)
+			query := r.URL.Query()
+			if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer mock-token" ||
+				query.Get("card_msg_content_type") != "raw_card_content" || query.Get("with_sender_name") != "true" {
+				t.Errorf("unexpected batch request: %s %s", r.Method, r.URL)
+			}
+			items := []map[string]any{}
+			for _, id := range query["message_ids"] {
+				if item := fixtures[id]; item != nil {
+					items = append(items, item)
+				}
+			}
+			ok(map[string]any{"items": items})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	register(t, g, "enabled")
+	add := func(name string, chats, scopes []string) string {
+		t.Helper()
+		_, secret := addConsumer(t, g, jsonText(map[string]any{
+			"consumer_name": name, "event_types": []string{}, "scopes": scopes, "allowed_chat_ids": chats,
+		}), 201)
+		credentials := jsonText(map[string]string{"app_id": testApp, "app_secret": secret})
+		return call(t, g, "POST", testTenantPath, "", credentials, 200)["tenant_access_token"].(string)
+	}
+	restricted := add("batch reader", []string{"oc_alpha", "oc_omega"}, []string{"im:message:readonly", "im:message.group_msg"})
+	unrestricted := add("unrestricted reader", nil, []string{"im:message"})
+	noScope := add("missing batch scope", []string{"oc_alpha"}, []string{"im:chat:read"})
+	base := messageBatchPath + "?card_msg_content_type=raw_card_content&with_sender_name=true"
+	batch := func(ids ...string) string {
+		return base + "&" + url.Values{"message_ids": ids}.Encode()
+	}
+	call(t, g, "GET", batch("om_first"), noScope, "", 403)
+	call(t, g, "GET", base, restricted, "", 400)
+	call(t, g, "GET", batch("om_first,om_second"), restricted, "", 400)
+	call(t, g, "GET", batch("om_first")+strings.Repeat("&message_ids=om_first", maxMessageBatch), restricted, "", 400)
+	call(t, g, "GET", batch("om_first")+"&user_id_type=user_id", restricted, "", 403)
+	if batchCalls.Load() != 0 {
+		t.Fatal("invalid or unauthorized requests reached Feishu")
+	}
+
+	checkItems := func(token string, ids ...string) {
+		t.Helper()
+		data := call(t, g, "GET", batch(ids...), token, "", 200)["data"].(map[string]any)
+		var got []string
+		for _, value := range data["items"].([]any) {
+			got = append(got, value.(map[string]any)["message_id"].(string))
+		}
+		if !slices.Equal(got, ids) {
+			t.Fatalf("message IDs: got %v, want %v", got, ids)
+		}
+	}
+	checkItems(restricted, "om_first", "om_second", "om_direct")
+	checkItems(unrestricted, "om_first", "om_other")
+	for _, denied := range []string{"om_other", "om_missing", "om_unexpected", "om_unknown"} {
+		res := call(t, g, "GET", batch("om_first", denied), restricted, "", 403)
+		if stringField(objectField(res, "error"), "code") != chatScopeDenied || res["data"] != nil {
+			t.Fatalf("%s: batch should be fully denied, got %v", denied, res)
+		}
 	}
 }
 
