@@ -283,6 +283,8 @@ func TestCatalogRoutesRespectLiteralSegments(t *testing.T) {
 	for _, tc := range []struct{ method, path, template string }{
 		{"GET", "/open-apis/contact/v3/users/batch", "/open-apis/contact/v3/users/batch"},
 		{"GET", "/open-apis/contact/v3/users/ou_123", "/open-apis/contact/v3/users/{user_id}"},
+		{"GET", messageBatchPath, messageBatchPath},
+		{"GET", messageListPath + "/om_123", messageGetPath},
 		{"GET", "/open-apis/approval/v4/instances/detail", "/open-apis/approval/v4/instances/detail"},
 		{"POST", "/open-apis/calendar/v4/calendars/subscription", "/open-apis/calendar/v4/calendars/subscription"},
 		{"GET", "/open-apis/calendar/v4/calendars//", ""},
