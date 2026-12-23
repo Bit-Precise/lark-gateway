@@ -152,9 +152,10 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		respondError(errForbidden, "rejected", "route_denied")
 		return
 	}
-	mockableWrite := isMockableMessageWrite(r.Method, route)
+	cotWrite := isCOTWrite(route)
+	mockableWrite := cotWrite || isMockableMessageWrite(r.Method, route)
 	if mockableWrite && consumer.MockWrites {
-		data, err := mockMessageWrite(r, p, route.template, consumer, started)
+		data, err := mockWrite(r, p, route, consumer, started)
 		if err != nil {
 			respondError(err, "rejected", err.code)
 			return
@@ -181,14 +182,23 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var chatPlan chatAccessPlan
-	if consumer.AllowedChats != nil {
-		var denied *apiError
-		chatPlan, denied = classifyChatAccess(r, p, route, consumer)
-		if denied != nil {
-			noCache(w)
-			respondError(denied, "rejected", denied.code)
+	var denied *apiError
+	if cotWrite {
+		request, failure := readCOTWrite(r, p, route.chatTarget)
+		if failure == nil && request.usesMockID() {
+			respondError(errInvalid, "rejected", "mock_message_id")
 			return
 		}
+		chatPlan, denied = request.plan, failure
+	} else if consumer.AllowedChats != nil {
+		chatPlan, denied = classifyChatAccess(r, p, route, consumer)
+	}
+	if denied != nil {
+		noCache(w)
+		respondError(denied, "rejected", denied.code)
+		return
+	}
+	if consumer.AllowedChats != nil {
 		if chatPlan.mode != chatAccessBypass {
 			noCache(w)
 		}

@@ -13,11 +13,25 @@ import (
 const (
 	messageReplyPath    = messageGetPath + "/reply"
 	mockMessageIDPrefix = "om_mock_"
+	messageCOTPath      = "/open-apis/im/v1/message_cot"
+	completeCOTPath     = messageCOTPath + "/complete/{cot_id}"
+	mockCOTIDPrefix     = "cot_mock_"
 )
+
+func isCOTWrite(route *routeRule) bool {
+	return route != nil && amongst(route.template, messageCOTPath, completeCOTPath)
+}
 
 func isMockableMessageWrite(method string, route *routeRule) bool {
 	return route != nil && ((method == http.MethodPost && amongst(route.template, messageListPath, messageReplyPath)) ||
 		(method == http.MethodPatch && route.template == messageGetPath))
+}
+
+func mockWrite(r *http.Request, path string, route *routeRule, consumer consumerView, started time.Time) (map[string]any, *apiError) {
+	if isCOTWrite(route) {
+		return mockCOTWrite(r, path, route.chatTarget, consumer.ID)
+	}
+	return mockMessageWrite(r, path, route.template, consumer, started)
 }
 
 func mockMessageWrite(r *http.Request, path, template string, consumer consumerView, started time.Time) (map[string]any, *apiError) {
