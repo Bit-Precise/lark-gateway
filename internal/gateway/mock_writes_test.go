@@ -115,3 +115,105 @@ func TestMockMessageWrites(t *testing.T) {
 		t.Fatalf("expected one real upstream write, got %d", count)
 	}
 }
+
+func TestMockCOTWrites(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	g := startTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/") {
+			http.NotFound(w, r)
+			return
+		}
+		upstreamCalls.Add(1)
+		http.NotFound(w, r)
+	}))
+	register(t, g, "enabled")
+	newConsumer := func(name string, scopes []string) (string, string) {
+		t.Helper()
+		id, secret := addConsumer(t, g, jsonText(map[string]any{
+			"consumer_name": name, "event_types": []string{}, "scopes": scopes,
+			"allowed_chat_ids": []string{}, "mock_writes": true,
+		}), 201)
+		credentials := jsonText(map[string]string{"app_id": testApp, "app_secret": secret})
+		token := call(t, g, "POST", testTenantPath, "", credentials, 200)["tenant_access_token"].(string)
+		return id, token
+	}
+	id, token := newConsumer("mock without send scope", []string{})
+	writerID, writerToken := newConsumer("mock with send scope", []string{"im:message:send_as_bot"})
+	const base = "/open-apis/im/v1/message_cot"
+	const create = base + "?receive_id_type=chat_id"
+	const createBody = `{"receive_id":"oc_example","origin_message_id":"om_example","reply_in_thread":true}`
+	adminPath := api + "/admin/apps/" + testApp + "/consumers/"
+	type request struct{ method, path, body string }
+	mock := func(req request, token string) map[string]any {
+		t.Helper()
+		r := httptest.NewRequest(req.method, req.path, strings.NewReader(req.body))
+		r.Header.Set("Authorization", "Bearer "+token)
+		if req.body != "" {
+			r.Header.Set("Content-Type", "application/json; charset=utf-8")
+		}
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, r)
+		var result map[string]any
+		if err := decodeJSON(w.Body.Bytes(), &result); err != nil || w.Code != 200 ||
+			result["code"] != float64(0) || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("expected mock success for %s: %d %s (%v)", req.path, w.Code, w.Body, err)
+		}
+		audit := call(t, g, "GET", api+"/admin/requests/"+w.Header().Get(gatewayIDHeader), "admin", "", 200)
+		if audit["status"] != "mocked" || audit["upstream_http_status"] != nil {
+			t.Fatalf("unexpected mock audit: %v", audit)
+		}
+		return objectField(result, "data")
+	}
+	update := func(cotID, messageID, event string) request {
+		return request{"PUT", base, jsonText(map[string]any{
+			"cot_id": cotID, "message_id": messageID,
+			"events": []map[string]string{{"event_type": event, "content": "{}", "timestamp": "1777279818000"}},
+		})}
+	}
+	complete := func(cotID, messageID string) request {
+		return request{"POST", base + "/complete/" + cotID + "?message_id=" + messageID + "&reason=error", ""}
+	}
+	start := request{"POST", create, createBody}
+	call(t, g, start.method, start.path, "", start.body, 401)
+	first := mock(start, token)
+	cotID, messageID := stringField(first, "cot_id"), stringField(first, "message_id")
+	second := mock(start, writerToken)
+	secondCOT, secondMessage := stringField(second, "cot_id"), stringField(second, "message_id")
+	if !strings.HasPrefix(cotID, "cot_mock_") || !strings.HasPrefix(messageID, "om_mock_") ||
+		cotID == secondCOT || messageID == secondMessage {
+		t.Fatalf("expected distinct synthetic pairs: %v, %v", first, second)
+	}
+	for _, req := range []request{update(cotID, messageID, "RUN_STARTED"), update(cotID, messageID, "RUN_FINISHED")} {
+		if data := mock(req, token); data == nil || len(data) != 0 {
+			t.Fatalf("expected empty data after %s: %v", req.path, data)
+		}
+	}
+	if data := mock(complete(secondCOT, secondMessage), writerToken); data == nil || len(data) != 0 {
+		t.Fatalf("expected empty data after explicit completion: %v", data)
+	}
+	for _, req := range []request{update(cotID, secondMessage, "RUN_STARTED"), complete(cotID, secondMessage), complete("123", "om_real")} {
+		call(t, g, req.method, req.path, token, req.body, 400)
+	}
+	req := update(cotID, messageID, "RUN_STARTED")
+	call(t, g, req.method, req.path, writerToken, req.body, 400)
+	call(t, g, "PUT", base, token, jsonText(map[string]any{
+		"cot_id": cotID, "message_id": messageID, "events": []any{},
+	}), 400)
+
+	call(t, g, "PATCH", adminPath+id, "admin", `{"mock_writes":false}`, 200)
+	call(t, g, start.method, start.path, token, start.body, 403)
+	call(t, g, "PATCH", adminPath+writerID, "admin", `{"mock_writes":false,"allowed_chat_ids":null}`, 200)
+	for _, req := range []request{
+		update(secondCOT, secondMessage, "RUN_STARTED"),
+		update("123", secondMessage, "RUN_STARTED"),
+		complete(secondCOT, "om_real"),
+		complete("123", secondMessage),
+		{"POST", create, jsonText(map[string]string{"receive_id": "oc_example", "origin_message_id": secondMessage})},
+		{"GET", "/open-apis/im/v1/messages/" + secondMessage, ""},
+	} {
+		call(t, g, req.method, req.path, writerToken, req.body, 400)
+	}
+	if got := upstreamCalls.Load(); got != 0 {
+		t.Fatalf("%d mock or rejected requests reached Feishu", got)
+	}
+}

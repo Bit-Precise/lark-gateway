@@ -1204,7 +1204,7 @@ export interface components {
             allowed_chat_rules?: components["schemas"]["AllowedChatRules"];
         };
         /**
-         * @description 开启后，网关对发送消息、回复消息和更新卡片返回模拟响应。
+         * @description 开启后，网关对发送消息、回复消息、更新卡片和 CoT 写入返回模拟响应。
          *     更新时省略该字段保留原配置。
          * @default false
          */

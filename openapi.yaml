@@ -18,7 +18,7 @@ info:
     所有消费者使用同一套 SDK 握手及 pbbp2 二进制协议。event_types 决定订阅哪些事件，
     allow_websocket_response 决定消费者能否为实际收到的事件向飞书回 ACK 或同步回调结果。
     飞书业务 OpenAPI 根据 HTTP 方法和路径查权限。未启用群白名单时，业务请求原样流式转发。
-    例如 POST /open-apis/im/v1/messages 对应 im:message:send_as_bot 等发消息权限。消费者可启用 mock_writes 来模拟发送、回复和更新卡片。
+    例如 POST /open-apis/im/v1/messages 对应 im:message:send_as_bot 等发消息权限。消费者可启用 mock_writes 来模拟发送、回复、更新卡片和 CoT 写入。
     权限表使用飞书公开文档和官方 CLI 定义，覆盖支持 tenant_access_token 且具备权限定义的业务路由。
     缺少明确权限规则的业务请求在消费者凭据认证后透传，由飞书执行原生权限校验。
     启用群白名单时，非群聊路由及单聊按原有 scopes 授权，涉及特定群聊、话题或群消息的 IM 接口及 im.message.receive_v1 群消息事件仅允许访问名单内的群聊。
@@ -162,10 +162,12 @@ x-authorization:
     规则命中时去重追加 allowed_chat_ids。启用规则时要求已启用群白名单，消费者无需订阅此事件。
 
     消费者启用 mock_writes 时，凭据认证通过的 POST /open-apis/im/v1/messages、
-    POST /open-apis/im/v1/messages/{message_id}/reply 和 PATCH /open-apis/im/v1/messages/{message_id}
+    POST /open-apis/im/v1/messages/{message_id}/reply、PATCH /open-apis/im/v1/messages/{message_id}、
+    POST 和 PUT /open-apis/im/v1/message_cot 以及 POST /open-apis/im/v1/message_cot/complete/{cot_id}
     由网关返回 HTTP 200 和包含 code、msg、data 的模拟响应，code 为 0。网关不会向飞书发起该请求。
     发送和回复返回以 om_mock_ 开头的模拟 message_id。按该 ID 发起的消息路径请求仅支持模拟回复和更新卡片。
-    更新卡片返回空 data。
+    创建 CoT 返回一对 cot_mock_ 和 om_mock_ 开头的 ID。写入和关闭由原消费者使用这对 ID，关闭 Mock 后网关拒绝带模拟 ID 的 CoT 请求。
+    更新卡片、写入 CoT 事件和关闭 CoT 返回空 data。
 
     WebSocket 使用飞书官方文档和 CLI 事件目录中的 event_type 和订阅身份，
     根据订阅 scope 以及消费者的 event_types 和 scopes 授权。
@@ -3204,7 +3206,7 @@ components:
       type: boolean
       default: false
       description: |
-        开启后，网关对发送消息、回复消息和更新卡片返回模拟响应。
+        开启后，网关对发送消息、回复消息、更新卡片和 CoT 写入返回模拟响应。
         更新时省略该字段保留原配置。
     CreateConsumer:
       allOf:

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -19,6 +20,15 @@ func TestMessageCOTWriteAuthorization(t *testing.T) {
 			writeJSON(w, 200, map[string]any{"code": 0, "tenant_access_token": "upstream-token", "expire": 7200})
 		case cotPath, completePath:
 			upstreamWrites.Add(1)
+			if r.Method == http.MethodPut {
+				body, err := io.ReadAll(r.Body)
+				if err != nil || string(body) != writeAllowed {
+					t.Errorf("expected the original COT event body, got %q (%v)", body, err)
+				}
+			}
+			if r.URL.Path == completePath && r.URL.Query().Get("message_id") != "om_allowed" {
+				t.Errorf("expected the original COT completion query, got %q", r.URL.RawQuery)
+			}
 			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"forwarded": true}})
 		case chatListPath + "/oc_allowed", chatListPath + "/oc_other":
 			writeJSON(w, 200, map[string]any{"code": 0, "data": map[string]any{"chat_mode": "group"}})
@@ -36,11 +46,11 @@ func TestMessageCOTWriteAuthorization(t *testing.T) {
 	}))
 	register(t, g, "enabled")
 
-	newToken := func(name string, scopes, chats []string, mock bool) (string, string) {
+	newToken := func(name string, scopes, chats []string) (string, string) {
 		t.Helper()
 		id, secret := addConsumer(t, g, jsonText(map[string]any{
 			"consumer_name": name, "event_types": []string{}, "scopes": scopes,
-			"allowed_chat_ids": chats, "mock_writes": mock,
+			"allowed_chat_ids": chats,
 		}), 201)
 		credentials := jsonText(map[string]string{"app_id": testApp, "app_secret": secret})
 		token := call(t, g, "POST", testTenantPath, "", credentials, 200)["tenant_access_token"].(string)
@@ -54,17 +64,15 @@ func TestMessageCOTWriteAuthorization(t *testing.T) {
 	for _, consumer := range []struct {
 		name          string
 		scopes, chats []string
-		mock          bool
 		want          int
 	}{
-		{"read-only", []string{"im:message:readonly"}, nil, false, 403},
-		{"mock ordinary messages", []string{"im:message:readonly"}, nil, true, 403},
-		{"send scope only", []string{"im:message:send"}, nil, false, 403},
-		{"application send scope", []string{"im:message:send_as_bot"}, nil, false, 200},
-		{"full IM scope in allowed group", []string{"im:message"}, []string{"oc_allowed"}, false, 200},
+		{"read-only", []string{"im:message:readonly"}, nil, 403},
+		{"send scope only", []string{"im:message:send"}, nil, 403},
+		{"application send scope", []string{"im:message:send_as_bot"}, nil, 200},
+		{"full IM scope in allowed group", []string{"im:message"}, []string{"oc_allowed"}, 200},
 	} {
 		t.Run(consumer.name, func(t *testing.T) {
-			_, token := newToken(consumer.name, consumer.scopes, consumer.chats, consumer.mock)
+			_, token := newToken(consumer.name, consumer.scopes, consumer.chats)
 			before := upstreamWrites.Load()
 			for _, action := range actions {
 				got := call(t, g, action.method, action.path, token, action.body, consumer.want)
@@ -82,7 +90,7 @@ func TestMessageCOTWriteAuthorization(t *testing.T) {
 		})
 	}
 
-	id, token := newToken("restricted writer", []string{"im:message:send_as_bot"}, []string{"oc_allowed"}, false)
+	id, token := newToken("restricted writer", []string{"im:message:send_as_bot"}, []string{"oc_allowed"})
 	for _, action := range actions {
 		call(t, g, action.method, action.path, token, action.body, 200)
 	}
