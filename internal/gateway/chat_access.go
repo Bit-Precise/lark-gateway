@@ -50,6 +50,14 @@ const (
 	chatAccessForward
 )
 
+type chatTarget string
+
+const (
+	receiveIDWithOrigin chatTarget = "receive_id_with_origin"
+	bodyMessageID       chatTarget = "body_message_id"
+	queryMessageID      chatTarget = "query_message_id"
+)
+
 type chatAccessPlan struct {
 	mode              chatAccessMode
 	read              chatRead
@@ -123,6 +131,9 @@ func classifyChatAccess(r *http.Request, p string, route *routeRule, consumer co
 		return plan, nil
 	}
 	tmpl := route.template
+	if route.chatTarget != "" {
+		return classifyChatTarget(r, route.chatTarget)
+	}
 
 	// Intercepted JSON read endpoints that filter items or verify response payloads.
 	if (r.Method == http.MethodGet && amongst(tmpl, chatListPath, chatSearchPath, chatDetailPath, messageListPath, messageGetPath, messageBatchPath)) ||
@@ -502,6 +513,73 @@ func classifyChatAccess(r *http.Request, p string, route *routeRule, consumer co
 	}
 
 	return plan, errChatScope
+}
+
+func classifyChatTarget(r *http.Request, target chatTarget) (chatAccessPlan, *apiError) {
+	plan := chatAccessPlan{mode: chatAccessForward}
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return plan, errInvalid
+	}
+	if target == queryMessageID {
+		messageID := query.Get("message_id")
+		if len(query["message_id"]) != 1 || !messageIDPattern.MatchString(messageID) ||
+			hasAlternativeFieldSpelling(query, "message_id") {
+			return plan, errInvalid
+		}
+		plan.messageIDs = []string{messageID}
+		return plan, nil
+	}
+
+	body, failure := readJSONBodyForPolicy(r)
+	if failure != nil {
+		return plan, failure
+	}
+	if target == bodyMessageID {
+		messageID := stringField(body, "message_id")
+		if !messageIDPattern.MatchString(messageID) || hasAlternativeFieldSpelling(body, "message_id") {
+			return plan, errInvalid
+		}
+		plan.messageIDs = []string{messageID}
+		return plan, nil
+	}
+
+	receiverType := query.Get("receive_id_type")
+	receiverID := stringField(body, "receive_id")
+	if len(query["receive_id_type"]) != 1 || receiverID == "" ||
+		hasAlternativeFieldSpelling(query, "receive_id_type") ||
+		hasAlternativeFieldSpelling(body, "receive_id") || hasAlternativeFieldSpelling(body, "origin_message_id") {
+		return plan, errInvalid
+	}
+	switch receiverType {
+	case "chat_id":
+		if !chatIDPattern.MatchString(receiverID) {
+			return plan, errInvalid
+		}
+		plan.chatID = receiverID
+	case "open_id", "union_id", "user_id", "email":
+		// A direct recipient may still specify an origin message in a group.
+	default:
+		return plan, errChatScope
+	}
+	if _, hasOrigin := body["origin_message_id"]; hasOrigin {
+		origin := stringField(body, "origin_message_id")
+		if !messageIDPattern.MatchString(origin) {
+			return plan, errInvalid
+		}
+		plan.messageIDs = []string{origin}
+	}
+	return plan, nil
+}
+
+// Keep the authorization view of the forwarded request unambiguous.
+func hasAlternativeFieldSpelling[V any](object map[string]V, field string) bool {
+	for key := range object {
+		if key != field && strings.EqualFold(key, field) {
+			return true
+		}
+	}
+	return false
 }
 
 func restrictedChatRead(r *http.Request, p string, route *routeRule, consumer consumerView) (chatRead, *apiError) {

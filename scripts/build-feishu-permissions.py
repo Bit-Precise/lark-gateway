@@ -63,6 +63,14 @@ BATCH_SEND_SCOPES = [
     for identity in ("im:message", "im:message:send_as_bot")
     for target in ("im:message:send_multi_depts", "im:message:send_multi_users")
 ]
+# The COT documentation is access-restricted and is not in the CLI catalog.
+COT_DOCS = "https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message_cot/"
+COT_PATH = "/open-apis/im/v1/message_cot"
+COT_ROUTES = (
+    ("POST", COT_PATH, "create", "receive_id_with_origin"),
+    ("PUT", COT_PATH, "update", "body_message_id"),
+    ("POST", COT_PATH + "/complete/{cot_id}", "complete", "query_message_id"),
+)
 # These app administration operations can change the identity or permissions
 # of the shared upstream app, or read application credentials.
 CREDENTIAL_PREFIXES = (
@@ -601,6 +609,10 @@ def main():
                 raise RuntimeError(f"Conflicting policy for {key}: {existing} / {route}")
     routes = cli_routes | routes
     add_cli_message_batch_get(routes)
+    for method, path, doc, chat_target in COT_ROUTES:
+        route = {"method": method, "path": path, "source": COT_DOCS + doc,
+                 "scopes": [["im:message"], ["im:message:send_as_bot"]]}
+        routes.setdefault(route_key(route), route)["chat_target"] = chat_target
     if ("POST", "/open-apis/im/v2/chats/search") not in routes:
         raise RuntimeError("Missing Feishu v2 chat search policy")
     events = cli_events | events
