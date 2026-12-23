@@ -19,6 +19,7 @@ type routeRule struct {
 	groups        [][]string
 	fields        []string
 	requestFields []requestFieldRule
+	chatTarget    chatTarget
 	excluded      string
 	segments      []string
 	specificity   string
@@ -138,6 +139,7 @@ func buildOpenAPIRoutes() (map[routeBucket][]routeRule, int) {
 		Scopes        [][]string
 		Fields        []string
 		RequestFields []requestFieldRule `json:"request_fields"`
+		ChatTarget    chatTarget         `json:"chat_target"`
 		Excluded      string
 	}
 	if err := json.Unmarshal(feishuPermissionJSON, &catalog); err != nil {
@@ -146,7 +148,13 @@ func buildOpenAPIRoutes() (map[routeBucket][]routeRule, int) {
 	buckets := make(map[routeBucket][]routeRule)
 	allowed := 0
 	for _, row := range catalog {
-		entry := routeRule{template: row.Path, groups: row.Scopes, fields: row.Fields, requestFields: row.RequestFields, excluded: row.Excluded}
+		entry := routeRule{template: row.Path, groups: row.Scopes, fields: row.Fields, requestFields: row.RequestFields,
+			chatTarget: row.ChatTarget, excluded: row.Excluded}
+		switch entry.chatTarget {
+		case "", receiveIDWithOrigin, bodyMessageID, queryMessageID:
+		default:
+			panic("invalid Feishu chat target: " + row.Method + " " + row.Path)
+		}
 		for _, field := range entry.requestFields {
 			if field.Name == "" || field.Scope == "" ||
 				(field.In == "query" && (!slices.Contains(field.Values, field.Value) ||
